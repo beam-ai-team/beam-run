@@ -188,8 +188,9 @@ CLI and its own sign-in; the playbooks and action list above do not cover it. Ru
 the Beam session or `beam login`. It prints readable text: relay it in your own words
 (a table for a list), and add `--json` only when you need to parse a result.
 
-- Exit 3 means sign in: run `beam discovery login`, give the user the short link it
-  prints as "Sign in to Beam Discovery" (never paste a long provider URL),
+- Exit 3 means sign in: run `beam discovery login` and give the user the
+  discovery.beam.ai link it prints as a "Sign in to Beam Discovery" link (never paste
+  the raw address),
   then repeat `beam discovery login --wait` every few seconds until it says
   "Signed in". Never loop on `login` itself.
 - "This environment blocks …" (`sandbox_blocked` with `--json`): Discovery keeps its sign-in outside the project, so a sandbox
