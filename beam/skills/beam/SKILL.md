@@ -1,6 +1,6 @@
 ---
 name: beam
-description: Beam Run — universally operate Beam workspaces, agents, tasks, flows, integrations, and analytics from any coding agent. Use for any connected Beam request except first-time setup or connection repair.
+description: Beam Run — universally operate Beam workspaces, agents, tasks, flows, integrations, and analytics, and Beam Process Discovery campaigns, from any coding agent. Use for any connected Beam request except first-time setup or connection repair.
 ---
 
 # Beam Run
@@ -32,6 +32,9 @@ parks through the host's durable approval mechanism; subagents return approval
 requests to their parent. Reconcile unknown mutation outcomes before retrying.
 
 ## Start with the session
+
+A Process Discovery request (campaigns, interviews, reports, the company map) skips
+this section: go straight to [Process Discovery](#process-discovery).
 
 Initialize the conversation before scoped work. In Codex, run `beam checkout`
 through the terminal and use the CLI mappings for the rest of that conversation.
@@ -176,3 +179,20 @@ rule. If none can do it, say so plainly and link the relevant Beam page with a
 Use the separate `setup` skill only for first-time installation, sign-in, or a
 genuinely broken Beam connection. Generic coding, web research and local file work
 belong to the host, unless a playbook step needs them.
+
+## Process Discovery
+
+Beam Process Discovery (campaigns, interviews, reports, the company map) has its own
+CLI and its own sign-in; the playbooks and action list above do not cover it. Run it as
+`beam discovery <command>`; `beam discovery --help` lists the commands. It never uses
+the Beam session or `beam login`.
+
+- Exit 3 means sign in: run `beam discovery login`, give the user the link it returns,
+  then repeat `beam discovery login --wait` every few seconds until it says
+  `signed_in`. Never loop on `login` itself.
+- `sandbox_blocked`: Discovery keeps its sign-in outside the project, so a sandbox
+  refuses it. Re-run the same command with escalated permissions. If the local
+  listener is still refused, use `beam discovery login --paste`, have the user paste
+  the address the browser ends on, and run `beam discovery login --callback '<address>'`.
+- `discovery_not_installed`: tell the user to run `pnpm install && pnpm link --global`
+  in a discovery-app checkout.
