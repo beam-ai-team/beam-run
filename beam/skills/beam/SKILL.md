@@ -185,16 +185,18 @@ belong to the host, unless a playbook step needs them.
 Beam Process Discovery (campaigns, interviews, reports, the company map) has its own
 CLI and its own sign-in; the playbooks and action list above do not cover it. Run it as
 `beam discovery <command>`; `beam discovery --help` lists the commands. It never uses
-the Beam session or `beam login`.
+the Beam session or `beam login`. It prints readable text: relay it in your own words
+(a table for a list), and add `--json` only when you need to parse a result.
 
-- Exit 3 means sign in: run `beam discovery login`, give the user the link it returns,
+- Exit 3 means sign in: run `beam discovery login`, give the user the short link it
+  prints as "Sign in to Beam Discovery" (never paste a long provider URL),
   then repeat `beam discovery login --wait` every few seconds until it says
-  `signed_in`. Never loop on `login` itself.
-- `sandbox_blocked`: Discovery keeps its sign-in outside the project, so a sandbox
+  "Signed in". Never loop on `login` itself.
+- "This environment blocks …" (`sandbox_blocked` with `--json`): Discovery keeps its sign-in outside the project, so a sandbox
   refuses it. Re-run the same command with escalated permissions. If the local
   listener is still refused, use `beam discovery login --paste`, have the user paste
   the address the browser ends on, and run `beam discovery login --callback '<address>'`.
-- `discovery_not_installed`: tell the user to run `pnpm install && pnpm link --global`
+- `discovery_not_installed` (from `beam` itself): tell the user to run `pnpm install && pnpm link --global`
   in a discovery-app checkout (`pnpm setup` first if pnpm says its global bin directory
   is not on PATH).
 - In Codex, to stop the approval prompt on every Discovery command, the user can allow
