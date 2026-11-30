@@ -1,7 +1,7 @@
 {
   "name": "beam",
   "description": "Universally operate Beam from Claude Code",
-  "version": "0.7.1-prism.6",
+  "version": "0.7.1-prism.7",
   "author": {
     "name": "Beam AI"
   },
