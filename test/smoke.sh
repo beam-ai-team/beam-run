@@ -38,6 +38,22 @@ say "unknown-command exits 2"
 set +e; "$BEAM" definitely-not-a-command >/dev/null 2>&1; rc=$?; set -e
 [ "$rc" -eq 2 ] || fail "expected exit 2 for unknown command, got $rc"
 echo "ok"
+say "discovery hands off to the installed discovery CLI"
+DISCOVERY_STUB="$(mktemp -d "${TMPDIR:-/tmp}/beam-discovery-stub.XXXXXX")" || fail "could not create discovery stub dir"
+cat > "$DISCOVERY_STUB/discovery" <<'STUB'
+#!/bin/sh
+printf 'args:'; for a in "$@"; do printf ' [%s]' "$a"; done; printf '\n'
+exit 3
+STUB
+chmod +x "$DISCOVERY_STUB/discovery"
+set +e; out="$(PATH="$DISCOVERY_STUB:$PATH" "$BEAM" discovery campaign show "Q3 hiring" --json 2>&1)"; rc=$?; set -e
+[ "$out" = "args: [campaign] [show] [Q3 hiring] [--json]" ] || fail "discovery arguments changed on the way: $out"
+[ "$rc" -eq 3 ] || fail "expected discovery's own exit 3 to pass through, got $rc"
+set +e; out="$(PATH="$ROOT/test/fixtures/stub-bin:/usr/bin:/bin" "$BEAM" discovery whoami 2>&1)"; rc=$?; set -e
+rm -rf -- "$DISCOVERY_STUB"
+[ "$rc" -eq 1 ] || fail "expected exit 1 when discovery is not installed, got $rc"
+printf '%s' "$out" | grep -q '"discovery_not_installed"' || fail "missing discovery_not_installed error: $out"
+echo "ok"
 say "unconfirmed agent deletion exits 2"
 set +e; "$BEAM" agents delete agent-demo >/dev/null 2>&1; rc=$?; set -e
 [ "$rc" -eq 2 ] || fail "expected exit 2 for unconfirmed deletion, got $rc"

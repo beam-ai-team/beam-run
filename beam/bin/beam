@@ -1141,6 +1141,8 @@ Usage:
   beam agent-builder <cmd>   bundled agent builder (design/build/patch graphs)
   beam models                live model catalog of the workspace (default, credits per run)
   beam docs <query>          search the live Beam docs (docs.beam.ai) and read a page; no sign-in
+  beam discovery <cmd>       Beam Process Discovery: runs the installed discovery CLI with the same
+                             arguments (beam discovery --help); it signs in on its own with beam discovery login
   beam mcp check [--tool n]  verify MCP auth and optionally a tool's availability
   beam mcp                   local session-aware MCP bridge
   beam uninstall
@@ -3079,6 +3081,15 @@ cmd_setup() {
   fi
 }
 
+cmd_discovery() {
+  # Beam Process Discovery ships its own CLI. beam hands every argument to it
+  # unchanged, so its sign-in, JSON and exit codes (3 = sign in) are its own.
+  if ! command -v discovery >/dev/null 2>&1; then
+    die "discovery_not_installed" "the Discovery CLI is not on PATH. In a discovery-app checkout run: pnpm install && pnpm link --global. Then retry beam discovery." 1
+  fi
+  exec discovery "$@"
+}
+
 cmd_uninstall() {
   removed=""
   # Undo the MCP registration we created, rather than leaving it to the user.
@@ -3103,7 +3114,8 @@ main() {
       fi ;;
     esac
   fi
-  case "$cmd" in -h|--help|help|--version|version) ;; *) load_session_context ;; esac
+  # Discovery signs in on its own, so it needs no Beam session.
+  case "$cmd" in -h|--help|help|--version|version|discovery) ;; *) load_session_context ;; esac
   case "$cmd" in
     -h|--help|help) cmd_help ;;
     --version|version) printf 'beam %s\n' "$VERSION" ;;
@@ -3116,6 +3128,7 @@ main() {
     checkout) cmd_checkout "$@" ;;
     whoami) cmd_whoami "$@" ;;
     workspace) cmd_workspace "$@" ;;
+    discovery) cmd_discovery "$@" ;;
     agents)
       prepare_scoped_session
       sub="${1:-}"; shift || true
