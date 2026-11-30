@@ -3085,7 +3085,7 @@ cmd_discovery() {
   # Beam Process Discovery ships its own CLI. beam hands every argument to it
   # unchanged, so its sign-in, JSON and exit codes (3 = sign in) are its own.
   if ! command -v discovery >/dev/null 2>&1; then
-    die "discovery_not_installed" "the Discovery CLI is not on PATH. In a discovery-app checkout run: pnpm install && pnpm link --global. Then retry beam discovery." 1
+    die "discovery_not_installed" "the Discovery CLI is not on PATH. In a discovery-app checkout run: pnpm install && pnpm link --global (run pnpm setup first if pnpm says its global bin directory is not on PATH). Then retry beam discovery." 1
   fi
   exec discovery "$@"
 }

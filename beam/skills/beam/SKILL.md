@@ -195,4 +195,9 @@ the Beam session or `beam login`.
   listener is still refused, use `beam discovery login --paste`, have the user paste
   the address the browser ends on, and run `beam discovery login --callback '<address>'`.
 - `discovery_not_installed`: tell the user to run `pnpm install && pnpm link --global`
-  in a discovery-app checkout.
+  in a discovery-app checkout (`pnpm setup` first if pnpm says its global bin directory
+  is not on PATH).
+- In Codex, to stop the approval prompt on every Discovery command, the user can allow
+  it in `~/.codex/config.toml`: `sandbox_workspace_write.network_access = true` and
+  `sandbox_workspace_write.writable_roots = ["~/.config/beam-discovery"]`. Offer it once;
+  never change their config yourself.

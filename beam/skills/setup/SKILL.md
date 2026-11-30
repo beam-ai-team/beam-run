@@ -1,9 +1,14 @@
 ---
 name: setup
-description: Beam setup — a guided, near-zero-prompt install. Run when the user wants to set up or connect Beam, when `beam` is not found, when `beam whoami`/`beam doctor` fails, or when Beam MCP tools error on auth or don't appear. You drive install + PATH + MCP registration; the user only approves and signs in once.
+description: Beam setup — a guided, near-zero-prompt install. Run when the user wants to set up or connect Beam, when `beam` is not found, when `beam whoami`/`beam doctor` fails, or when Beam MCP tools error on auth or don't appear. You drive install + PATH + MCP registration; the user only approves and signs in once. Not for Beam Process Discovery (campaigns, interviews, reports), which signs in on its own with `beam discovery login` — see the beam skill.
 ---
 
 # Beam setup (guided)
+
+**Process Discovery is not this flow.** A request about Discovery campaigns,
+interviews or reports, or signing in to Discovery, never needs a Beam instance or
+`beam login`: run `beam discovery login` and follow the beam skill's Process
+Discovery section.
 
 Get the user from nothing to "talking to Beam" with the fewest prompts. **You drive.** The user gives clear approval, shares any URL from their Beam workspace, opens a Connect link in their browser (signs in if asked, then clicks Connect), then selects or creates a workspace. Narrate each step in plain language with `✓` checkmarks — don't dump raw command output.
 
