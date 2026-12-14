@@ -86,6 +86,89 @@ class DraftSetup(unittest.TestCase):
             os.environ["BEAM_APP_URL"] = origin
             self.assertIsNone(beam._integration_url(self.api, "a"))
 
+    def authorize(self, resume=None, launch=False):
+        self.api.get.side_effect = lambda path, params=None: (
+            {"graphs": [{"id": "draft", "isDraft": True}]} if path.endswith("history/agent")
+            else {"graph": {"id": "draft", "nodes": self.nodes, "isDraft": True}})
+        args = argparse.Namespace(agent_id="agent", integration_id="hubspot", open=launch, resume=resume)
+        return beam.cmd_connections_authorize(self.api, args)
+
+    def test_browser_return_groups_draft_actions_and_only_offers_matching_accounts(self):
+        with patch.object(beam.webbrowser, "open", return_value=True) as browser:
+            start = self.authorize(launch=True)
+            self.assertEqual(start["status"], "authorization_required")
+            self.assertTrue(start["browserOpened"])
+            browser.assert_called_once_with(start["setupUrl"], new=2)
+            self.assertIn("workspace-full-id/integrations?activeTab=not_connected&integrationId=hubspot",
+                          start["setupUrl"])
+            account = {"id": "account", "status": "active", "connectionName": "Sales",
+                       "integrationId": "hubspot", "grantedScopes": ["companies.read"],
+                       "credentials": {"token": "do-not-print"}}
+            others = [dict(account, id="wrong", integrationId="hubspot-extended"),
+                      dict(account, id="other", workspaceId="other-workspace"),
+                      dict(account, id="waiting", status="pending"), dict(account, id="unknown", status=None)]
+            self.api.t_get.side_effect = [others, others + [account]]
+            with patch.object(beam.time, "sleep") as sleep:
+                result = self.authorize(start["setupId"])
+            sleep.assert_called_once()
+            self.assertEqual(browser.call_count, 1)
+        self.assertEqual(result["status"], "review_account")
+        self.assertEqual([a["nodeId"] for a in result["actions"]], ["company", "meetings"])
+        self.assertEqual([c["id"] for c in result["accounts"]], ["account"])
+        self.assertEqual(result["accounts"][0]["scopes"], ["companies.read"])
+        self.assertNotIn("do-not-print", json.dumps(result))
+        self.assertFalse(any(name not in ("get", "t_get") for name, _, _ in self.api.method_calls))
+
+    def test_timeout_is_resumable_and_does_not_reopen_browser(self):
+        with patch.object(beam.webbrowser, "open", side_effect=OSError) as browser:
+            start = self.authorize(launch=True)
+            self.assertFalse(start["browserOpened"])
+            with patch.object(beam.time, "monotonic", side_effect=[0, 31]):
+                pending = self.authorize(start["setupId"])
+            self.assertEqual(pending["status"], "timed_out")
+            self.assertEqual(pending["nextStep"], start["nextStep"])
+            self.assertEqual(pending["setupUrl"], start["setupUrl"])
+            browser.assert_called_once()
+
+    def test_resume_rejects_workspace_draft_and_approval_drift(self):
+        setup = self.authorize()["setupId"]
+        self.api.workspace_id = "other"
+        with self.assertRaises(beam.BeamError):
+            self.authorize(setup)
+        self.api.workspace_id = "workspace-full-id"
+        self.nodes[0]["id"] = "replacement"
+        with self.assertRaises(beam.BeamError):
+            self.authorize(setup)
+        self.nodes[0]["id"] = "company"
+        def change_approval(path):
+            self.nodes[-1]["toolConfiguration"]["requiresConsent"] = False
+            return [{"status": "active", "id": "conn", "integrationId": "hubspot"}]
+        self.api.t_get.side_effect = change_approval
+        with self.assertRaises(beam.BeamError):
+            self.authorize(setup)
+
+    def test_reuse_never_selects_a_default_or_offers_a_live_account(self):
+        self.nodes[0]["toolConfiguration"]["integrationProviderId"] = "live"
+        self.api.t_get.return_value = [{"id": c, "status": "active", "integrationId": "hubspot",
+                                        "isDefault": c == "one"} for c in ("one", "two", "live")]
+        with patch.object(beam.webbrowser, "open") as browser:
+            result = self.authorize(launch=True)
+            browser.assert_not_called()
+        self.assertEqual(result["status"], "review_account")
+        self.assertEqual([c["id"] for c in result["accounts"]], ["one", "two"])
+        self.assertIsNone(result["accounts"][0]["scopes"])
+        for node in self.nodes[:2]:
+            node["toolConfiguration"]["testIntegrationProviderId"] = "two"
+        self.assertEqual(self.authorize()["status"], "already_bound")
+
+    def test_reject_unrelated_connector_and_suppress_browser_on_managed_host(self):
+        with patch.dict(os.environ, {"BEAM_MANAGED_CONTEXT": "1"}), patch.object(beam.webbrowser, "open") as browser:
+            self.assertFalse(self.authorize(launch=True)["browserOpened"])
+            browser.assert_not_called()
+        self.nodes = self.nodes[2:]
+        with self.assertRaises(beam.BeamError):
+            self.authorize()
+
     def test_lost_approval_stops_deploy_before_publish(self):
         spec = {"agentName": "Sales Call Register", "nodes": [
             {"key": "entry", "name": "Entry", "objective": "Start", "is_entry": True,

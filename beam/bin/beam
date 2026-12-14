@@ -1113,6 +1113,8 @@ Usage:
   beam test-mode replay <agentId> --task <taskId> [--task <taskId>...] | --tasks-file <file.json> [--dry-run]
                              replay past tasks' stored inputs as test-mode runs (--dry-run starts nothing)
   beam connections summary <agentId> [--mode live|test]
+  beam connections authorize <agentId> <integrationId> [--open] [--resume <setupId>]
+                             open or share the draft setup link, then wait for an account (no writes)
   beam connections missing <agentId> [--mode live|test]
                              live connections come from the published graph, test ones from the draft
   beam connections options <agentId> --node <nodeId> [--tool <toolId>] | --trigger <triggerId>
@@ -3188,8 +3190,8 @@ main() {
       prepare_scoped_session
       sub="${1:-}"; shift || true
       case "$sub" in
-        summary|missing|set|options) cmd_agent_builder "connections-$sub" "$@" ;;
-        *) die "validation_error" "usage: beam connections <summary|missing|options|set> <agentId>" 2 ;;
+        summary|missing|set|options|authorize) cmd_agent_builder "connections-$sub" "$@" ;;
+        *) die "validation_error" "usage: beam connections <summary|missing|options|set|authorize> <agentId>" 2 ;;
       esac ;;
     inbox)
       prepare_scoped_session

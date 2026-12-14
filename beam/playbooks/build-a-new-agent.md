@@ -41,7 +41,8 @@
 7. Check `graph.readiness`. Report graph checks, saved approvals and `firstRun` separately.
    Show one clickable link per missing integration from `nextStep`. Keep distinct
    binding commands separate. Stop on unknown checks, live fallback or approval
-   mismatches. Recheck after setup. Never infer test readiness from publish checks.
+   mismatches. For setup requests follow the browser and resume steps in
+   `connect-or-fix-an-integration.md`. Never infer test readiness from publish checks.
 8. Resolve the saved entry node with `graph.nodes`. Add a trigger or webhook only
    if the user asked for one, and only after the graph
    is settled: `graph.trigger-actions`, then `graph.create-trigger` and
