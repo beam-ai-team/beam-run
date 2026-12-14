@@ -1747,7 +1747,8 @@ cmd_agents_deploy() {
   [ -n "$ws" ] || die "validation_error" "no workspace — run: beam workspace list, then beam workspace <id>" 2
   builder="$(script_dir)/../internal/agent-builder/scripts/beam.py"
   [ -f "$builder" ] || die "internal_error" "bundled graph builder not found ($builder) — reinstall the plugin (beam setup)" 1
-  BEAM_API_KEY="$key" BEAM_WORKSPACE_ID="$ws" BEAM_API_URL="$API_BASE" python3 "$builder" deploy "$spec" "$@"
+  BEAM_API_KEY="$key" BEAM_WORKSPACE_ID="$ws" BEAM_API_URL="$API_BASE" \
+    BEAM_APP_URL="${APP_URL:-$(app_url_from_api "$API_BASE")}" python3 "$builder" deploy "$spec" "$@"
 }
 
 cmd_agent_builder() {
@@ -1765,6 +1766,8 @@ cmd_agent_builder() {
   ws="$(read_workspace 2>/dev/null || true)"
   if [ -n "$key" ]; then export BEAM_API_KEY="$key" BEAM_API_URL="$API_BASE"; fi
   if [ -n "$ws" ]; then export BEAM_WORKSPACE_ID="$ws"; fi
+  BEAM_APP_URL="${APP_URL:-$(app_url_from_api "$API_BASE")}"
+  export BEAM_APP_URL
   exec python3 "$builder" "$@"
 }
 

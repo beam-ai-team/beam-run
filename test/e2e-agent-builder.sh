@@ -281,6 +281,9 @@ entry["toolConfiguration"] = {"toolFunctionName": "GPTAction_Entry", "prompt": "
 assert module._readiness_report(saved)["ready"], module._readiness_report(saved)["failures"]
 PY
 
+group "first-run draft setup and approval checks"
+python3 "$ROOT/test/test_first_run.py" && ok "draft setup and approval checks" || bad "first-run regression"
+
 group "MCP attachment preserves complete prompt-node configuration"
 python3 - "$ROOT/beam/internal/agent-builder/scripts/beam.py" "$WORK/mcp-tools.json" <<'PY' \
   && ok "MCP attachment keeps the existing node configuration" \

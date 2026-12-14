@@ -180,7 +180,7 @@ operations:
     mcp: null
     cli: beam agent-builder readiness <agentId>
     status: ready
-    notes: "Every graph change returns this report. Resolve every failure before testing or publishing."
+    notes: "Report graph validation separately from firstRun (manual draft test). Show missing connections with their exact nextStep, group repeated links and flag unknown checks or live fallback."
   model.catalog:
     execution: {"inputSchema":{"type":"object","properties":{},"required":[],"additionalProperties":false},"commands":[[{"literal":"agent-builder"},{"literal":"models"}]]}
     safety: read
@@ -629,7 +629,7 @@ operations:
     mcp: null
     cli: beam integrations connect <payloadFile>
     status: ready
-    notes: "OAuth providers must be finished by the user in the browser: link beam://integrations?provider=<name>. Never ask for a secret in chat or echo one back; credentials go only in a local payload file. A custom integration uses provider custom with identifier httpCustomAuth (token) or httpBasicAuth (basic)."
+    notes: "OAuth providers must be finished by the user in the browser: use the workspace HTTPS link from the connection report. Never ask for a secret in chat or echo one back; credentials go only in a local payload file. A custom integration uses provider custom with identifier httpCustomAuth (token) or httpBasicAuth (basic)."
   integration.update:
     execution: {"inputSchema":{"type":"object","properties":{"payloadFile":{"type":["object","array"],"description":"JSON payload staged by the host into a private file"}},"required":["payloadFile"],"additionalProperties":false},"commands":[[{"literal":"integrations"},{"literal":"update"},{"field":"payloadFile","kind":"json-file"}]]}
     safety: reversible-write
@@ -688,7 +688,7 @@ operations:
     mcp: null
     cli: beam connections missing <agentId> [--mode live|test]
     status: ready
-    notes: "Only the missing rows; exit 0 when none, 10 (connections_missing) when any. A test connection that is not set is missing even where staging still falls back to live. MCP integrations show testConnection 'not settable yet (INT-11779)', usesLiveInTest true, and are not counted. Run each row's nextStep: a beam connections set command, or a beam://integrations link when the workspace has no connection for it."
+    notes: "Only the missing rows; exit 0 when none, 10 (connections_missing) when any. A test connection that is not set is missing even where staging still falls back to live. MCP integrations show testConnection 'not settable yet (INT-11779)', usesLiveInTest true, and are not counted. Show each nextStep: a beam connections set command, or the exact workspace integration link when no connection is available."
   connection.options:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"nodeId":{"type":"string","maxLength":200000},"toolId":{"type":"string","maxLength":200000},"triggerId":{"type":"string","maxLength":200000},"mode":{"type":"string","enum":["live","test"]}},"required":["agentId"],"additionalProperties":false},"commands":[[{"literal":"connections"},{"literal":"options"},{"field":"agentId","kind":"value"},{"field":"nodeId","kind":"value","optional":true,"flag":"--node"},{"field":"toolId","kind":"value","optional":true,"flag":"--tool"},{"field":"triggerId","kind":"value","optional":true,"flag":"--trigger"},{"field":"mode","kind":"value","optional":true,"flag":"--mode"}]]}
     safety: read

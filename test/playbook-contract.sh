@@ -129,8 +129,8 @@ bt connections missing agent-1 --mode test; expect 10 "missing test connections 
 [ "$(row llm_tool test usesLiveInTest)" = true ] && [ "$(row llm_tool test reason)" = '"falls back to live until INT-11779"' ] && [ "$(row llm_tool test missing)" = true ] || fail "LLM-step tools must be missing and say they fall back to live"
 python3 -c 'import json,sys
 r=[r for r in json.load(open(sys.argv[1]))["rows"] if r["nodeId"]=="n-draft-sheet"][0]
-sys.exit(0 if r["nextStep"]=="beam://integrations?provider=google-sheets" and r["candidates"][0]["isLive"] and r.get("note") else 1)' "$tm/out" || fail "a live-only integration must link to Beam instead of suggesting the live connection"
-[ "$(row custom_api test nextStep)" = '"beam://integrations?provider=crm-api"' ] || fail "an integration without connections should link to Beam"
+sys.exit(0 if r["nextStep"]=="http://localhost:3000/ws-1/integrations?activeTab=not_connected&integrationId=int-sheets" and r["candidates"][0]["isLive"] and r.get("note") else 1)' "$tm/out" || fail "a live-only integration must link to Beam instead of suggesting the live connection"
+[ "$(row custom_api test nextStep)" = '"http://localhost:3000/ws-1/integrations?activeTab=not_connected&integrationId=int-crm"' ] || fail "an integration without connections should link to Beam"
 [ "$(row trigger test nextStep)" = '"beam test-mode start agent-1 --trigger-connection trig-1=conn-gmail-3"' ] || fail "trigger nextStep should start test mode with a non-live override"
 if grep -q must-not-leak "$tm/out"; then fail "connection credentials leaked into the report"; fi
 bt connections summary agent-1; expect 0 "summary failed"

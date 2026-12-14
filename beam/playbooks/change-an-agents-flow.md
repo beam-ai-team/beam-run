@@ -104,7 +104,7 @@ the CLI in Codex). Re-read with the re-check action after a change.
 | `graph.get` | `getAgentGraph` | `beam agent-builder get-graph <agentId>` | no | — | Large (around 136 KB). Prefer graph.nodes for structure; fetch the full graph only for a node id or when the user asks for the whole thing. |
 | `graph.node` | `getAgentGraph` | `beam agent-builder get-node <agentId> <nodeId>` | no | — | — |
 | `graph.nodes` | `getAgentGraph` | `beam agent-builder get-nodes <agentId>` | no | — | Light list of node id and objective. The entry node has the objective 'Entry Node'. |
-| `graph.readiness` | — | `beam agent-builder readiness <agentId>` | no | — | Every graph change returns this report. Resolve every failure before testing or publishing. |
+| `graph.readiness` | — | `beam agent-builder readiness <agentId>` | no | — | Report graph validation separately from firstRun (manual draft test). Show missing connections with their exact nextStep, group repeated links and flag unknown checks or live fallback. |
 | `graph.remove-node` | — | `beam agent-builder remove-node <agentId> <nodeId>` | explicit | `graph.readiness` | Rewrites the graph: node ids change and an existing trigger is deleted. Re-read nodes afterwards. |
 | `graph.search-tools` | — | `beam agent-builder search-tools <keyword> [--managed-only]` | no | — | Search before adding any integration step; never invent a toolFunctionName. Prefer nango_cloud, then pipedream; ask before choosing a custom fallback. |
 | `graph.toggle-trigger` | — | `beam agent-builder toggle-trigger <triggerId>` | explicit | `graph.triggers` | Switching a trigger on makes the agent start runs on its own; say which way it is switching. |

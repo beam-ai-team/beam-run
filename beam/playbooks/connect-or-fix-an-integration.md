@@ -51,7 +51,7 @@
 ## If it goes wrong
 
 - OAuth providers (Salesforce, Google and so on) cannot be finished from here: link
-  `beam://integrations?provider=<name>`.
+  the exact workspace URL returned by Beam. Never guess a workspace or provider.
 - "Which agents use this connection?": there is no lookup for that; say so plainly.
 - A slug such as "gmail" returns 400: use the UUID from `integration.connected`.
 
@@ -66,7 +66,7 @@ the CLI in Codex). Re-read with the re-check action after a change.
 | `agent.get` | `getAgentGraph` | `beam agents get <agentId>` | no | — | Shows activeGraphId (live) and draftGraphId (unpublished). Report the model token exactly as returned. createdAt is the default start date for analytics. |
 | `agent.list` | `listAgents` | `beam agents list` | no | — | When more than one agent matches a name, ask which one; never pick by display name alone. |
 | `integration.categories` | `beam_list_integration_categories` | `beam integrations categories` | no | — | — |
-| `integration.connect` | — | `beam integrations connect <payloadFile>` | required-if-credentials-or-external-effect | — | OAuth providers must be finished by the user in the browser: link beam://integrations?provider=<name>. Never ask for a secret in chat or echo one back; credentials go only in a local payload file. A custom integration uses provider custom with identifier httpCustomAuth (token) or httpBasicAuth (basic). |
+| `integration.connect` | — | `beam integrations connect <payloadFile>` | required-if-credentials-or-external-effect | — | OAuth providers must be finished by the user in the browser: use the workspace HTTPS link from the connection report. Never ask for a secret in chat or echo one back; credentials go only in a local payload file. A custom integration uses provider custom with identifier httpCustomAuth (token) or httpBasicAuth (basic). |
 | `integration.connected` | — | `beam integrations connected` | no | — | Only status 'active' counts as connected; pending and inactive do not. |
 | `integration.connections` | — | `beam integrations connections <integrationId>` | no | — | Needs the integration UUID from integration.connected, not a slug such as 'gmail' (that returns 400). Offer to tidy up when a provider has two or more active connections. |
 | `integration.custom-create` | — | `beam integrations custom-create <payloadFile>` | no | — | Creates an unconnected definition; follow with integration.connect. authType is none, token, basic or oauth (there is no 'apiKey'); token also needs apiKeyType. Resolve the category with integration.categories; never invent its id. |

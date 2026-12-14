@@ -1054,6 +1054,9 @@ def _validate_spec(spec):
     if dupes:
         raise BeamError(f"Duplicate node keys: {sorted(dupes)}. Keys must be unique.", code="validation_error")
     key_set = set(keys)
+    for integ in spec.get("integrations") or []:
+        if "requires_consent" in integ and not isinstance(integ["requires_consent"], bool):
+            raise BeamError("requires_consent must be a boolean.", code="validation_error")
     entries = [n for n in nodes if n.get("is_entry")]
     if len(entries) != 1:
         raise BeamError(f"Spec must have exactly one entry node (is_entry: true); found {len(entries)}.", code="validation_error")
@@ -1737,7 +1740,19 @@ def _clean_integration_param(ip):
     return p
 
 
-def do_verify(api, agent_id, node_list=None):
+def _check_consent(agent_id, graph_id, node_id, expected, saved_node):
+    saved = (saved_node.get("toolConfiguration") or {}).get("requiresConsent")
+    if saved is not expected:
+        raise BeamError(
+            f"Approval setting for node {node_id} did not persist. Stop before testing or publishing.",
+            code="validation_error",
+            extra={"agentId": agent_id, "graphId": graph_id, "nodeId": node_id,
+                   "expectedConsent": expected, "savedConsent": saved},
+            next_step=f"Review the saved draft and correct the setting with beam agent-builder "
+                      f"update-node-consent {agent_id} {node_id} {str(expected).lower()}. Verify before continuing.")
+
+
+def do_verify(api, agent_id, node_list=None, *, consent=None, graph_id=None):
     """Verify every input param across the graph is wired: linked params have a
     source, and static params have a non-empty value.
 
@@ -1748,6 +1763,11 @@ def do_verify(api, agent_id, node_list=None):
         node_list = api.get(f"/agent-graphs/{agent_id}/nodes/lite").get("nodes", []) or []
     details = _parallel(
         lambda n: api.get(f'/agent-graphs/{agent_id}/nodes/{n["id"]}'), node_list)
+    if consent:
+        # Reuse the post-relink reads so a later patch cannot silently undo approval.
+        saved = {node["id"]: node for node in details}
+        for node_id, expected in consent.items():
+            _check_consent(agent_id, graph_id, node_id, expected, saved.get(node_id, {}))
     all_ok = True
     links = []
     for detail in details:
@@ -2166,9 +2186,15 @@ def cmd_verify_links(api, args):
     return {"allOk": all_ok, "links": links}
 
 
+def _draft_readiness(api, agent_id):
+    report = evaluate_agent_readiness(api, agent_id)
+    report["firstRun"] = _draft_setup(api, agent_id, report["graphId"], report["ready"])
+    return report
+
+
 def cmd_readiness(api, args):
     """Evaluate the saved draft against deterministic publish requirements."""
-    return evaluate_agent_readiness(api, args.agent_id)
+    return _draft_readiness(api, args.agent_id)
 
 
 # ===========================================================================
@@ -2285,6 +2311,15 @@ def cmd_deploy(api, args):
     steps.append({"step": "map_nodes", "status": "ok",
                   "detail": f"Mapped {len(key_to_id)} node keys to IDs."})
     progress(f"Mapped {len(key_to_id)} nodes.")
+
+    consent = {}
+    for integ in integrations:
+        key = integ["node_key"]
+        if "requires_consent" in integ:
+            if key not in key_to_id:
+                raise BeamError(f"Cannot verify approval for unmapped step {key}.",
+                                code="validation_error", extra={"agentId": agent_id, "graphId": graph_id})
+            consent[key_to_id[key]] = integ["requires_consent"]
 
     # Step 3 - attach integration tools (parallel) -------------------------
     integ_source_ids = set()
@@ -2420,7 +2455,11 @@ def cmd_deploy(api, args):
         progress(f"Re-linked {len(relink_ops)} downstream node(s).")
 
     # Step 5 - verify (reuse the node list fetched in step 2) --------------
-    all_ok, links = do_verify(api, agent_id, nodes_data.get("nodes", []) or [])
+    all_ok, links = do_verify(api, agent_id, nodes_data.get("nodes", []) or [],
+                              consent=consent, graph_id=graph_id)
+    if consent:
+        steps.append({"step": "verify_consent", "status": "ok",
+                      "detail": f"Verified {len(consent)} saved approval setting(s)."})
     broken = [f'{l["nodeName"]}.{l["paramName"]}' for l in links if l["status"] == "BROKEN"]
     steps.append({"step": "verify", "status": "ok" if all_ok else "warning",
                   "detail": "All links OK" if all_ok else f"Broken links: {', '.join(broken)}"})
@@ -2482,6 +2521,9 @@ def cmd_attach_tool(api, args):
     }
     data = api.patch_with_body("/agent-graphs/update-node", {
         "agentId": args.agent_id, "graphId": args.graph_id, "node": node_payload})
+    if "requiresConsent" in tc:
+        _check_consent(args.agent_id, args.graph_id, args.node_id, tc["requiresConsent"],
+                       api.get(f"/agent-graphs/{args.agent_id}/nodes/{args.node_id}"))
     return {"attached": True, "agentId": args.agent_id, "node": data}
 
 
@@ -2535,6 +2577,11 @@ def cmd_update_node(api, args):
                                  node_obj.get("nodeConfigurations") or {})
     data = api.patch_with_body("/agent-graphs/update-node", {
         "agentId": args.agent_id, "graphId": args.graph_id, "node": node_obj})
+    tc = (node_obj.get("toolConfiguration") or {}) if isinstance(node_obj, dict) else {}
+    if "requiresConsent" in tc:
+        node_id = node_obj["id"]
+        _check_consent(args.agent_id, args.graph_id, node_id, tc["requiresConsent"],
+                       api.get(f"/agent-graphs/{args.agent_id}/nodes/{node_id}"))
     return {"updated": True, "agentId": args.agent_id, "node": data}
 
 
@@ -2610,13 +2657,9 @@ def cmd_update_node_consent(api, args):
     api.patch_with_body("/agent-graphs/update-node", {
         "agentId": args.agent_id, "graphId": graph_id, "node": node})
     check = api.get(f"/agent-graphs/{args.agent_id}/nodes/{args.node_id}")
-    saved = (check.get("toolConfiguration") or {}).get("requiresConsent")
-    if saved is not requires_consent:
-        raise BeamError(
-            "Consent update did not persist - toolConfiguration.requiresConsent "
-            "still differs after the update. No change was made.")
+    _check_consent(args.agent_id, graph_id, args.node_id, requires_consent, check)
     return {"updated": True, "verified": True, "nodeId": args.node_id,
-            "agentId": args.agent_id, "graphId": graph_id, "requiresConsent": saved}
+            "agentId": args.agent_id, "graphId": graph_id, "requiresConsent": requires_consent}
 
 
 def cmd_update_node_params(api, args):
@@ -2832,7 +2875,9 @@ def cmd_add_node(api, args):
             steps.append({"step": "attach_integration", "status": "ok",
                           "detail": f"Attached {integration['tool_function_name']}."})
 
-    all_ok, _ = do_verify(api, args.agent_id)
+    consent = ({actual_new_node_id: integration["requires_consent"]}
+               if integration and "requires_consent" in integration else None)
+    all_ok, _ = do_verify(api, args.agent_id, consent=consent, graph_id=graph_id)
     steps.append({"step": "verify", "status": "ok" if all_ok else "warning"})
     published = False
     if args.publish and graph_id:
@@ -3430,8 +3475,10 @@ def _load_graph(api, agent_id, graph_id):
 def _active_connections(api):
     data = api.t_get("/integration-provider/connected-integrations")
     rows = data.get("connectedIntegrations") if isinstance(data, dict) else data
+    if not isinstance(rows, list):
+        raise BeamError("Beam returned an invalid connection list.")
     connections = {}
-    for row in rows if isinstance(rows, list) else []:
+    for row in rows:
         if not isinstance(row, dict) or not row.get("id"):
             continue
         if row.get("status") and str(row.get("status")).lower() != "active":
@@ -3498,7 +3545,34 @@ def _set_command(agent_id, mode, connection_id, node_id=None, tool_id=None, trig
     return f"beam connections set {agent_id} {target} --mode {mode} --connection {connection_id}"
 
 
-def _finish_row(row, agent_id, mode, connections, integration_name, missing, reason=None, test_on=False):
+def _integration_url(api, integration_id):
+    """Use the selected instance's app origin. Never guess a custom tenant's host."""
+    origin = os.environ.get("BEAM_APP_URL", "").rstrip("/")
+    if not origin and api.base.rstrip("/") == DEFAULT_API_URL.rstrip("/"):
+        origin = "https://app.beam.ai"
+    try:
+        parts = urllib.parse.urlsplit(origin)
+    except ValueError:
+        return None
+    local = _local_development_enabled() and _is_loopback_url(origin)
+    if (not parts.hostname or parts.username is not None or parts.path or parts.query or parts.fragment
+            or (parts.scheme != "https" and not (local and parts.scheme == "http"))
+            or (_is_loopback_url(origin) and not local)
+            or not api.workspace_id or api.workspace_id in (".", "..") or not integration_id):
+        return None
+    workspace = urllib.parse.quote(api.workspace_id, safe="")
+    query = urllib.parse.urlencode({"activeTab": "not_connected", "integrationId": integration_id})
+    return f"{origin}/{workspace}/integrations?{query}"
+
+
+def _add_setup_links(api, rows):
+    for row in rows:
+        if row["missing"] and not row["nextStep"]:
+            row["nextStep"] = _integration_url(api, row["integrationId"]) or (
+                "Open Integrations in the selected Beam workspace and connect this integration.")
+
+
+def _finish_row(row, agent_id, mode, connections, missing, reason=None, test_on=False):
     live_id = (row.get("liveConnection") or {}).get("id")
     candidates = _candidates(connections, row["integrationId"], live_id)
     row["candidates"] = candidates
@@ -3506,11 +3580,9 @@ def _finish_row(row, agent_id, mode, connections, integration_name, missing, rea
     if reason:
         row["reason"] = reason
     suggested = _suggest(candidates, mode)
-    if not missing:
+    if not missing or suggested is None:
         row["nextStep"] = None
-    elif suggested is None:
-        row["nextStep"] = f"beam://integrations?provider={integration_name or row['integrationId']}"
-        if candidates:
+        if missing and candidates:
             row["note"] = ONLY_LIVE_NOTE
     elif row["kind"] == "trigger" and mode == "test" and test_on:
         row["nextStep"] = _set_command(agent_id, "test", suggested, trigger_id=row["triggerId"])
@@ -3528,6 +3600,8 @@ def _tool_row(agent_id, mode, node, tool_config, kind, connections, tool_id=None
     integration_id, integration_name, required = _tool_integration(tool_config)
     live = _connection_ref(connections, tool_config.get("integrationProviderId"))
     test = _connection_ref(connections, tool_config.get("testIntegrationProviderId"))
+    if test and connections.get(test["id"], {}).get("integrationId") != integration_id:
+        test["inactive"] = True
     row = {
         "nodeId": node.get("id"),
         "stepName": node.get("objective") or node.get("customId") or node.get("id"),
@@ -3554,7 +3628,7 @@ def _tool_row(agent_id, mode, node, tool_config, kind, connections, tool_id=None
         if missing and kind == "llm_tool":
             row["usesLiveInTest"] = True
             reason = "falls back to live until INT-11779"
-    return _finish_row(row, agent_id, mode, connections, integration_name, missing, reason)
+    return _finish_row(row, agent_id, mode, connections, missing, reason)
 
 
 def _mcp_row(agent_id, mode, node, mcp, connections):
@@ -3657,8 +3731,55 @@ def _trigger_rows(agent_id, live_triggers, test_triggers, test_on, connections, 
                 reason = None if not missing else (
                     "no test connection for this trigger in the running test session" if test_on
                     else "test mode is off; a trigger's test connection is set when test mode starts")
-            rows.append(_finish_row(row, agent_id, mode, connections, identifier, missing, reason, test_on))
+            rows.append(_finish_row(row, agent_id, mode, connections, missing, reason, test_on))
     return rows
+
+
+def _draft_setup(api, agent_id, graph_id, graph_ready):
+    """Manual draft test prerequisites. Trigger bindings belong to automatic runs."""
+    setup = {"mode": "test", "graphId": graph_id, "graphReady": graph_ready,
+             "connectionsReady": None, "ready": False, "missing": []}
+    try:
+        graph = _load_graph(api, agent_id, graph_id)
+        if not graph or not graph.get("nodes") or graph.get("isDraft") is False:
+            raise BeamError("Draft unavailable")
+        # Use the exact graph being validated, not whichever graph history now picks.
+        approvals = []
+        for node in graph["nodes"]:
+            tool = node.get("toolConfiguration") or {}
+            integration_id, _, required = _tool_integration(tool)
+            if required and not integration_id:
+                raise BeamError("Missing integration metadata")
+            if integration_id:
+                approvals.append({"nodeId": node.get("id"), "toolName": tool.get("toolName"),
+                                  "requiresConsent": tool.get("requiresConsent")})
+        setup["approvals"] = approvals
+        rows = _graph_rows(agent_id, "test", graph, _active_connections(api))
+    except BeamError:
+        # A failed advisory read must never look like a clean bill of health or
+        # encourage a caller to repeat an already successful draft write.
+        setup["summary"] = "Could not verify draft connections. Recheck before testing."
+        setup["nextStep"] = f"beam agent-builder readiness {agent_id}"
+        return setup
+
+    _add_setup_links(api, rows)
+    missing = [r for r in rows if r["missing"]]
+    fields = ("nodeId", "stepName", "toolId", "toolName", "integrationId",
+              "integrationName", "reason", "nextStep")
+    setup["missing"] = [{k: row[k] for k in fields if k in row} for row in missing]
+    setup["connectionsReady"] = not missing
+    setup["usesLiveInTest"] = any(row.get("usesLiveInTest") for row in rows)
+    setup["ready"] = graph_ready and not missing and not setup["usesLiveInTest"]
+    if missing:
+        names = dict.fromkeys(row["integrationName"] or row["integrationId"] for row in missing)
+        setup["summary"] = "Set up test connections for " + ", ".join(names) + "."
+    elif setup["usesLiveInTest"]:
+        setup["summary"] = "Review live connections used in test mode before continuing."
+    elif not graph_ready:
+        setup["summary"] = "Fix graph validation failures before testing."
+    else:
+        setup["summary"] = "Graph and connection checks passed for a manual draft test."
+    return setup
 
 
 def _connection_report(api, agent_id, modes):
@@ -3685,6 +3806,7 @@ def _connection_report(api, agent_id, modes):
         notes.append("MCP integrations on LLM steps have no test connection yet (INT-11779); "
                      "test runs use their live connection and they are not counted as missing.")
     notes.append("Test connections are separate from live ones and are never copied from them.")
+    _add_setup_links(api, rows)
     missing = [r for r in rows if r["missing"]]
     return {
         "agentId": agent_id,
@@ -3712,7 +3834,7 @@ def cmd_connections_missing(api, args):
         raise BeamError(
             f"{report['missingCount']} connection(s) missing for agent {args.agent_id}.",
             code="connections_missing", extra=report,
-            next_step="Run each row's nextStep: a `beam connections set` command, or the beam:// link "
+            next_step="Run each row's nextStep: a connection command or the workspace setup link "
                       "when the workspace has no connection for that integration yet.")
     return report
 
@@ -3797,7 +3919,7 @@ def cmd_connections_options(api, args):
               "integrationName": integration_name, "candidates": candidates}
     mode = target.get("mode", "test")
     suggested = _suggest(candidates, mode)
-    result["nextStep"] = (f"beam://integrations?provider={integration_name or integration_id}" if suggested is None
+    result["nextStep"] = (_integration_url(api, integration_id) if suggested is None
                           else _set_command(args.agent_id, mode, suggested, node_id=args.node,
                                             tool_id=args.tool, trigger_id=args.trigger))
     if not candidates:
@@ -4618,7 +4740,7 @@ def main(argv=None):
         if args.command in graph_mutations and not getattr(args, "dry_run", False):
             agent_id = result.get("agentId") or getattr(args, "agent_id", None)
             if agent_id:
-                result["readiness"] = evaluate_agent_readiness(api, agent_id)
+                result["readiness"] = _draft_readiness(api, agent_id)
         print(json.dumps({"ok": True, "command": args.command, **result}, indent=2))
         return 0
     except BeamError as exc:
