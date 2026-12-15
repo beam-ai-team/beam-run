@@ -677,6 +677,13 @@ operations:
     cli: beam integrations custom-remove <id> --confirm <id>
     status: ready
 
+  connection.authorize:
+    execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":128},"integrationId":{"type":"string","maxLength":128},"resume":{"type":"string","maxLength":64}},"required":["agentId","integrationId"],"additionalProperties":false},"commands":[[{"literal":"connections"},{"literal":"authorize"},{"field":"agentId","kind":"value"},{"field":"integrationId","kind":"value"},{"field":"resume","kind":"value","optional":true,"flag":"--resume"}]]}
+    safety: read
+    mcp: null
+    cli: beam connections authorize <agentId> <integrationId> [--resume <setupId>]
+    status: ready
+    notes: "Return the exact draft setup link or eligible accounts. Resume waits up to 30 seconds and checks the original workspace, draft and test actions. No binding or execution. Local CLI users may request --open on the first call."
   connection.summary:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"mode":{"type":"string","enum":["live","test"]}},"required":["agentId"],"additionalProperties":false},"commands":[[{"literal":"connections"},{"literal":"summary"},{"field":"agentId","kind":"value"},{"field":"mode","kind":"value","optional":true,"flag":"--mode"}]]}
     safety: read

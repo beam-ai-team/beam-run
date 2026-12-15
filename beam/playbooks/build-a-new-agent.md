@@ -41,8 +41,10 @@
 7. Check `graph.readiness`. Report graph checks, saved approvals and Test Mode
    readiness (`firstRun`) separately. Show one setup link per missing integration.
    Keep distinct binding commands separate. Stop on unknown checks, live fallback
-   or approval mismatches. Recheck after setup. For a one-off trial with real
-   accounts, follow `test-a-draft.md` and ask separately before running.
+   or approval mismatches. For browser setup and resume, follow
+   `connect-or-fix-an-integration.md`. Recheck readiness after setup.
+   For a one-off trial with real accounts, follow `test-a-draft.md` and ask
+   separately before running.
 8. Resolve the saved entry node with `graph.nodes`. Add a trigger or webhook only
    if the user asked for one, and only after the graph
    is settled: `graph.trigger-actions`, then `graph.create-trigger` and

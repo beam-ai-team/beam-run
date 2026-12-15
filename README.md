@@ -90,6 +90,28 @@ curl -fsSL https://raw.githubusercontent.com/beam-ai-team/beam-run/main/GETTING_
 
 Then follow the instructions in that document for your agent environment.
 
+## Connect an app to a draft
+
+Ask Beam Run to “Connect HubSpot for the Sales Call Register draft.” Beam Run
+uses the connector selected by the draft and groups actions that share it.
+If an account is needed, follow the workspace link and finish authorization in
+your browser. Beam Run checks for the account automatically and asks you to
+confirm which test actions should use it. This does not run or publish the agent.
+
+For manual CLI use, get the integration ID from `firstRun.missing` and use the
+setup ID returned by the second command for the third.
+
+```sh
+beam agent-builder readiness <agentId>
+beam connections authorize <agentId> <integrationId> --open
+beam connections authorize <agentId> <integrationId> --resume <setupId>
+```
+
+Omit `--open` for a copyable link on a remote machine. If the first check
+already lists accounts, review those choices directly. A resume waits up to
+30 seconds for a matching account. Repeat it after a timeout, or start over if
+the draft changed. Neither command attaches an account.
+
 ## Docs
 
 - Agent brief: [`beam/skills/beam/SKILL.md`](./beam/skills/beam/SKILL.md)

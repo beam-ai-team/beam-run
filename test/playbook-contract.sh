@@ -125,6 +125,20 @@ bt test-mode replay AGENT-1 --task past-chat --dry-run; expect 0 "a dry run with
 [ "$(field dataset.0.taskId)" = past-chat ] && [ "$(field leftOut)" = '[]' ] || fail "an upper-case agent id must match the task's agent: $(cat "$tm/out")"
 ok "replay leaves out a task the role cannot read and matches agent ids case-insensitively"
 
+bt connections authorize agent-1 int-sheets; expect 0 "browser handoff failed"
+[ "$(field status)" = authorization_required ] || fail "offered the live sheet for testing"
+[ "$(field setupUrl)" = 'http://localhost:3000/ws-1/integrations?activeTab=not_connected&integrationId=int-sheets' ] || fail "wrong connector link"
+setup_id="$(field setupId)"
+bt connections authorize agent-1 int-gmail --resume "$setup_id"; expect 2 "resume crossed connectors"
+bt connections authorize agent-1 int-gmail; expect 0 "account discovery failed"
+bt connections authorize agent-1 int-gmail --resume "$(field setupId)"; expect 0 "resume failed"
+[ "$(field status)" = review_account ] && [ "$(field actions.0.nodeId)" = n-draft-mail ] || fail "lost the draft"
+if grep -Eq 'must-not-leak|credentials|"id": "conn-gmail-1"' "$tm/out"; then fail "returned secrets or offered live account"; fi
+bt connections authorize agent-1 int-slack; expect 0 "nested tool lookup failed"
+[ "$(field actions.0.toolId)" = tool-slack ] || fail "lost the nested Slack tool"
+[ ! -s "$tm/fake/connections" ] && [ "$(posts)" = 0 ] || fail "authorization made a write"
+ok "browser setup stays on the original draft and only returns test account choices"
+
 bt connections missing agent-1 --mode test; expect 10 "missing test connections must exit 10"
 [ "$(field missingCount)" = 5 ] || fail "expected 5 missing test connections, got $(field missingCount)"
 [ "$(row step_tool test testConnection)" = null ] || fail "a test connection was pre-filled from live"

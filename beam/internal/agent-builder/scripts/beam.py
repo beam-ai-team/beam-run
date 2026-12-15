@@ -93,6 +93,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import webbrowser
 from pathlib import Path
 
 try:  # Python 3.9+; keep the CLI usable on its documented Python 3.8 floor.
@@ -3483,7 +3484,7 @@ def _load_graph(api, agent_id, graph_id):
     return graph
 
 
-def _active_connections(api):
+def _active_connections(api, *, for_authorization=False):
     data = api.t_get("/integration-provider/connected-integrations")
     rows = data.get("connectedIntegrations") if isinstance(data, dict) else data
     if not isinstance(rows, list):
@@ -3494,6 +3495,9 @@ def _active_connections(api):
             continue
         if row.get("status") and str(row.get("status")).lower() != "active":
             continue
+        if for_authorization and (str(row.get("status")).lower() != "active"
+                                  or row.get("workspaceId", api.workspace_id) != api.workspace_id):
+            continue
         name = row.get("connectionName") or row.get("integration")
         connections[row["id"]] = {
             "id": row["id"],
@@ -3501,6 +3505,8 @@ def _active_connections(api):
             "integrationId": row.get("integrationId"),
             "isDefault": bool(row.get("isDefault")),
         }
+        if for_authorization:
+            connections[row["id"]]["scopes"] = row.get("grantedScopes", row.get("scopes"))
     return connections
 
 
@@ -3786,7 +3792,7 @@ def _trigger_rows(agent_id, live_triggers, test_triggers, test_on, connections, 
     return rows
 
 
-def _connection_context(api, agent_id):
+def _connection_sources(api, agent_id):
     live_id, draft_id = _agent_graph_ids(api, agent_id)
     live = _load_graph(api, agent_id, live_id)
     draft = _load_graph(api, agent_id, draft_id)
@@ -3796,10 +3802,15 @@ def _connection_context(api, agent_id):
     live_ids = {t.get("integrationProviderId") for t in triggers}
     for graph in (live, draft):
         live_ids.update(tool.get("integrationProviderId") for _, tool, _ in _graph_tools(graph))
+    return {"live": live, "test": draft}, triggers, live_ids
+
+
+def _connection_context(api, agent_id):
+    graphs, triggers, live_ids = _connection_sources(api, agent_id)
     connections = _active_connections(api)
     for connection in connections.values():
         connection["isLive"] = connection["id"] in live_ids
-    return {"live": live, "test": draft}, triggers, connections
+    return graphs, triggers, connections
 
 
 def _test_rows(agent_id, draft, connections, graph_id=None):
@@ -3878,6 +3889,90 @@ def _connection_report(api, agent_id, modes):
 
 def _modes(value):
     return ["live", "test"] if value in (None, "all") else [value]
+
+
+def _authorization_target(api, agent_id, integration_id):
+    """Pin the original test actions without saving credentials or browser state."""
+    graphs, _, live_ids = _connection_sources(api, agent_id)
+    graph = graphs["test"]
+    if not graph or graph.get("isActive") or graph["id"] == (graphs["live"] or {}).get("id"):
+        raise BeamError("Could not verify the current draft.", code="validation_error")
+    draft_id = graph["id"]
+    rows = _graph_rows(agent_id, "test", graph, {})
+    targets = [r for r in rows if r["integrationId"] == integration_id and r["kind"] != "mcp_integration"]
+    if not targets:
+        raise BeamError("This draft has no test actions for that integration.", code="validation_error")
+    actions = []
+    for row in targets:
+        tool = _tool_in(graph, row["nodeId"], row.get("toolId"))
+        if not row["nodeId"] or not tool:
+            raise BeamError("Could not identify a draft action.", code="validation_error")
+        actions.append({"nodeId": row["nodeId"], "toolId": row.get("toolId"),
+                        "toolName": row["toolName"], "function": tool.get("toolFunctionName"),
+                        "requiresConsent": tool.get("requiresConsent"),
+                        "liveId": tool.get("integrationProviderId"),
+                        "testId": tool.get("testIntegrationProviderId")})
+    actions.sort(key=lambda a: (a["nodeId"], a["toolId"] or ""))
+    # A downstream approval (e.g. Slack posting) must also survive the handoff.
+    approvals = sorted((n.get("id"), (n.get("toolConfiguration") or {}).get("requiresConsent"))
+                       for n in graph["nodes"] if n.get("id"))
+    approvals.extend(sorted((r["nodeId"], r["toolId"], r["requiresConsent"])
+                            for r in rows if r.get("toolId")))
+    context = [api.base, api.workspace_id, agent_id, draft_id, "test", integration_id, actions, approvals]
+    setup_id = hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
+    return setup_id, draft_id, actions, live_ids
+
+
+def cmd_connections_authorize(api, args):
+    """A bounded, read-only browser handoff. Only connection.set may bind a tool."""
+    agent, integration = args.agent_id, args.integration_id
+    if not all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", v) for v in (agent, integration)):
+        raise BeamError("Use the exact agent and integration IDs.", code="validation_error")
+    setup_id, draft_id, actions, live_ids = _authorization_target(api, agent, integration)
+    if args.resume is not None and args.resume != setup_id:
+        raise BeamError("The workspace or draft actions changed. Start setup again.",
+                        code="validation_error")
+    url = _integration_url(api, integration)
+    report = {"agentId": agent, "workspaceId": api.workspace_id, "graphId": draft_id,
+              "mode": "test", "integrationId": integration, "setupId": setup_id,
+              "setupUrl": url, "browserOpened": False}
+    # One short poll window per invocation works with hosts that cap command time.
+    deadline = time.monotonic() + (30 if args.resume else 0)
+    while True:
+        connections = _active_connections(api, for_authorization=True)
+        eligible = {k: v for k, v in connections.items()
+                    if k not in live_ids and v["integrationId"] == integration}
+        if eligible or time.monotonic() >= deadline:
+            break
+        time.sleep(min(3, max(0, deadline - time.monotonic())))
+
+    if args.resume:
+        current, _, _, current_live = _authorization_target(api, agent, integration)
+        if current != setup_id or live_ids != current_live:
+            raise BeamError("The draft or live connections changed during setup. Check readiness again.",
+                            code="validation_error")
+    report["actions"] = [a for a in actions if a["testId"] not in eligible]
+    if not report["actions"]:
+        return {**report, "status": "already_bound", "nextStep": f"beam agent-builder readiness {agent}"}
+    if eligible:
+        choices = _candidates(eligible, integration)
+        for choice in choices:
+            raw = eligible[choice["id"]]["scopes"]
+            # Only return an explicit list of scope names, never credential metadata.
+            choice["scopes"] = (raw if isinstance(raw, list)
+                                and all(isinstance(s, str) for s in raw) else None)
+        return {**report, "status": "review_account", "accounts": choices,
+                "nextStep": "Confirm the account, permissions and draft actions before binding in test mode."}
+    if not url:
+        raise BeamError("No verified app URL. Open Integrations in the selected workspace.",
+                        code="validation_error")
+    if args.open and not args.resume and os.environ.get("BEAM_MANAGED_CONTEXT") != "1":
+        try:
+            report["browserOpened"] = bool(webbrowser.open(url, new=2))
+        except (OSError, webbrowser.Error):
+            pass  # The copyable link is also the fallback on a headless machine.
+    return {**report, "status": "timed_out" if args.resume else "authorization_required",
+            "nextStep": f"beam connections authorize {agent} {integration} --resume {setup_id}"}
 
 
 def cmd_connections_summary(api, args):
@@ -4682,6 +4777,13 @@ def build_parser():
         s.add_argument("agent_id")
         s.add_argument("--mode", choices=["live", "test", "all"], default="all")
 
+    s = sub.add_parser("connections-authorize", help="Connect an integration for the selected draft without writing.")
+    s.add_argument("agent_id")
+    s.add_argument("integration_id")
+    opt = s.add_mutually_exclusive_group()
+    opt.add_argument("--open", action="store_true", help="Open the workspace setup link in a local browser.")
+    opt.add_argument("--resume", metavar="SETUP_ID", help="Wait up to 30 seconds for authorization on this draft.")
+
     s = sub.add_parser("connections-set", help="Set one live or test connection on a step, LLM-step tool or trigger.")
     s.add_argument("agent_id")
     s.add_argument("--node")
@@ -4870,6 +4972,7 @@ COMMANDS = {
     "test-mode-run": _with_api_errors(cmd_test_mode_run),
     "test-mode-replay": _with_api_errors(cmd_test_mode_replay),
     "connections-summary": _with_api_errors(cmd_connections_summary),
+    "connections-authorize": _with_api_errors(cmd_connections_authorize),
     "connections-missing": _with_api_errors(cmd_connections_missing),
     "connections-set": _with_api_errors(cmd_connections_set),
     "connections-options": _with_api_errors(cmd_connections_options),
