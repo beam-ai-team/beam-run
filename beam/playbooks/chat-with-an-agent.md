@@ -57,7 +57,9 @@
   show the value and wait for a yes.
 - `task.approve` and `task.reject`: always, as the agent asked.
 - `task.abort`: always; say the run's work so far stops.
-- `task.create-draft` needs no extra question.
+- For each `task.create-draft`, follow `test-a-draft.md`. Before accessing real
+  accounts, name the accounts and effects and ask for permission for that input.
+  Recommend **Consent required** for outbound steps. Never reuse a previous yes.
 
 ## Done when
 
@@ -87,7 +89,7 @@ the CLI in Codex). Re-read with the re-check action after a change.
 | `agent.list` | `listAgents` | `beam agents list` | no | — | When more than one agent matches a name, ask which one; never pick by display name alone. |
 | `task.abort` | — | `beam tasks abort <taskId> --confirm <taskId> [--reason <text>]` | always | `task.get` | Stops a running task; different from task.cancel-wait. |
 | `task.approve` | `approveTaskExecution` | `beam tasks approve <taskId> <taskNodeId> --confirm <taskNodeId>` | always | `task.get` | Before asking, show what the agent is about to do: the tool and its parameters from the paused step. |
-| `task.create-draft` | — | `beam tasks test <agentId> <input>` | no | `task.get` | Runs the unpublished draft. For a batch, check the first task's agentGraphId before sending the rest. |
+| `task.create-draft` | — | `beam tasks test <agentId> <input> [--confirm-live <token>]` | required-if-production-side-effect | `task.get` | Test the unpublished draft once. If confirmation_required, show the real accounts and effects, then wait for explicit permission for this run before passing confirmationToken. Never reuse it. |
 | `task.create-live` | `createAgentTask` | `beam tasks create <agentId> <input>` | required-if-production-side-effect | `task.get` | Needs a concrete agent id; send the input as an object, not a pre-stringified value. Check the returned graph is the active graph. |
 | `task.get` | `getTaskDetails` | `beam tasks get <taskId>` | no | — | Fields are at the top level. agentTaskNodes[] holds each step's status; USER_CONSENT_REQUIRED and USER_INPUT_REQUIRED mark a paused step and carry its taskNodeId; the agent id is agentGraph.agentId. |
 | `task.reject` | `rejectTaskExecution` | `beam tasks reject <taskId> <taskNodeId> --confirm <taskNodeId> [--reason <text>]` | always | `task.get` | Ends the task. |

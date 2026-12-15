@@ -6,7 +6,8 @@ line), bad ("<host> <status>" probe answers), slow (hosts whose probe stalls), d
 (host key), lastcode and tokens (host key) back into <dir>.
 
 Test mode and connections (host api.test): one agent, agent-1, with a published and a draft
-graph, triggers, connections and a test-mode session, all in memory. Control files: deny403
+graph, triggers, connections and a test-mode session, all in memory. Control files: bound-tools
+(keep only mail and Slack on the draft), deny403
 (test-mode start answers 403), race409 (a test task answers 409 exhausted). Writes mints (one
 line per Bearer token minted), connections (one JSON
 body per node connection PATCH), lasttask (the last POST /agent-tasks body) and taskbodies (one
@@ -14,6 +15,7 @@ line per POST /agent-tasks body). PAST_TASKS are the past tasks GET /agent-tasks
 for test-mode replay.
 """
 import base64
+from copy import deepcopy
 import hashlib
 import http.server
 import json
@@ -193,6 +195,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                               for g in TM["graphs"].values()]})
         if path == "/agent-graphs/" + TM_AGENT and method == "GET":
             graph = TM["graphs"].get(query.get("graphId", "g-draft"))
+            if graph and graph["isDraft"] and os.path.exists(os.path.join(DIR, "bound-tools")):
+                graph = deepcopy(graph)
+                graph["nodes"] = [n for n in graph["nodes"] if n["id"] not in ("n-draft-sheet", "n-draft-api")]
+                for node in graph["nodes"]:
+                    node.pop("agentGraphNodeMcpIntegrations", None)
             return self.send(200, {"graph": graph})
         if path.startswith("/agent-graphs/%s/nodes/" % TM_AGENT) and path.endswith("/connection") and method == "PATCH":
             body = self.tm_body()

@@ -180,7 +180,7 @@ operations:
     mcp: null
     cli: beam agent-builder readiness <agentId>
     status: ready
-    notes: "Report graph validation separately from firstRun (manual draft test). Show missing connections with their exact nextStep, group repeated links and flag unknown checks or live fallback."
+    notes: "firstRun checks Test Mode connections only. Report graph validity separately. Show missing connections and their next steps. A one-off draft test uses live accounts and needs separate consent."
   model.catalog:
     execution: {"inputSchema":{"type":"object","properties":{},"required":[],"additionalProperties":false},"commands":[[{"literal":"agent-builder"},{"literal":"models"}]]}
     safety: read
@@ -246,12 +246,13 @@ operations:
     status: ready
     notes: "Rewrites the graph: node ids change and an existing trigger is deleted. Re-read nodes afterwards."
   graph.test-node:
-    execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"graphId":{"type":"string","maxLength":200000},"nodeId":{"type":"string","maxLength":200000},"paramsJson":{"type":["object","array"]}},"required":["agentId","graphId","nodeId","paramsJson"],"additionalProperties":false},"commands":[[{"literal":"agent-builder"},{"literal":"test-node"},{"field":"agentId","kind":"value"},{"field":"graphId","kind":"value"},{"field":"nodeId","kind":"value"},{"field":"paramsJson","kind":"json"}]]}
-    safety: reversible-write
-    mcp: testGraphNode
-    cli: beam agent-builder test-node <agentId> <graphId> <nodeId> <paramsJson>
+    execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"graphId":{"type":"string","maxLength":200000},"nodeId":{"type":"string","maxLength":200000},"paramsJson":{"type":["object","array"]},"confirmLive":{"type":"string","maxLength":256,"description":"One-use confirmationToken from this exact request. Provide only after the user confirms real account access."}},"required":["agentId","graphId","nodeId","paramsJson"],"additionalProperties":false},"commands":[[{"literal":"agent-builder"},{"literal":"test-node"},{"field":"agentId","kind":"value"},{"field":"graphId","kind":"value"},{"field":"nodeId","kind":"value"},{"field":"paramsJson","kind":"json"},{"field":"confirmLive","kind":"value","optional":true,"flag":"--confirm-live"}]]}
+    safety: external-effect
+    confirmation: required-if-production-side-effect
+    mcp: null
+    cli: beam agent-builder test-node <agentId> <graphId> <nodeId> <paramsJson> [--confirm-live <token>]
     status: ready
-    notes: "Runs one step with explicit inputs; needs agentId, graphId, nodeId and a JSON params object."
+    notes: "Test one draft step with a JSON object. If confirmation_required, show the real accounts and effects, then wait for explicit permission for this run before passing confirmationToken. Never reuse it."
   graph.triggers:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"entryNodeId":{"type":"string","maxLength":200000}},"required":["agentId","entryNodeId"],"additionalProperties":false},"commands":[[{"literal":"agent-builder"},{"literal":"get-triggers"},{"field":"agentId","kind":"value"},{"field":"entryNodeId","kind":"value"}]]}
     safety: read
@@ -432,13 +433,14 @@ operations:
     status: ready
     notes: "Needs a concrete agent id; send the input as an object, not a pre-stringified value. Check the returned graph is the active graph."
   task.create-draft:
-    execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"input":{"type":"string","maxLength":200000}},"required":["agentId","input"],"additionalProperties":false},"commands":[[{"literal":"tasks"},{"literal":"test"},{"field":"agentId","kind":"value"},{"field":"input","kind":"value"}]]}
-    safety: reversible-write
+    execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"input":{"type":"string","maxLength":200000},"confirmLive":{"type":"string","maxLength":256,"description":"One-use confirmationToken from this exact request. Provide only after the user confirms real account access."}},"required":["agentId","input"],"additionalProperties":false},"commands":[[{"literal":"tasks"},{"literal":"test"},{"field":"agentId","kind":"value"},{"field":"input","kind":"value"},{"field":"confirmLive","kind":"value","optional":true,"flag":"--confirm-live"}]]}
+    safety: external-effect
+    confirmation: required-if-production-side-effect
     mcp: null
-    cli: beam tasks test <agentId> <input>
+    cli: beam tasks test <agentId> <input> [--confirm-live <token>]
     postRead: task.get
     status: ready
-    notes: "Runs the unpublished draft. For a batch, check the first task's agentGraphId before sending the rest."
+    notes: "Test the unpublished draft once. If confirmation_required, show the real accounts and effects, then wait for explicit permission for this run before passing confirmationToken. Never reuse it."
   testmode.start:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"maxRuns":{"type":"integer","minimum":2,"maximum":200},"triggerConnection":{"type":"array","items":{"type":"string","maxLength":200000},"description":"triggerId=connectionId, one per trigger"},"toolConnection":{"type":"array","items":{"type":"string","maxLength":200000},"description":"nodeOrToolId=connectionId, one per step or LLM-step tool"}},"required":["agentId"],"additionalProperties":false},"commands":[[{"literal":"test-mode"},{"literal":"start"},{"field":"agentId","kind":"value"},{"field":"maxRuns","kind":"value","optional":true,"flag":"--max-runs"},{"field":"triggerConnection","kind":"repeated-value","optional":true,"flag":"--trigger-connection"},{"field":"toolConnection","kind":"repeated-value","optional":true,"flag":"--tool-connection"}]]}
     safety: external-effect
@@ -474,7 +476,7 @@ operations:
     cli: beam test-mode run <agentId> --input <text>... | --inputs-file <file>
     postRead: task.get
     status: ready
-    notes: "One test-mode run per input against the draft graph; needs test mode on. Returns the task ids, runsUsed and runsRemaining, and refuses before starting when the inputs exceed the runs left. Exit 7 when test mode is off, 8 when its runs are used. Test runs can still reach real integrations, and LLM-step tools without a test connection fall back to live until INT-11779."
+    notes: "One test-mode run per input against the draft graph; needs test mode on. Returns the task ids, runsUsed and runsRemaining, and refuses before starting when the inputs exceed the runs left. Exit 7 when test mode is off, 8 when its runs are used. Resolve missing or shared connections and live fallback before running. For one trial with real accounts, use the draft test flow with explicit consent."
   task.replay-test:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"task":{"type":"array","items":{"type":"string","maxLength":200000},"description":"Past task id to replay, one test-mode run each"},"tasksFile":{"type":"array","description":"JSON array of past task ids staged by the host into a private file"},"dryRun":{"type":"boolean"}},"required":["agentId"],"additionalProperties":false},"commands":[[{"literal":"test-mode"},{"literal":"replay"},{"field":"agentId","kind":"value"},{"field":"task","kind":"repeated-value","optional":true,"flag":"--task"},{"field":"tasksFile","kind":"json-file","optional":true,"flag":"--tasks-file"},{"field":"dryRun","kind":"boolean","optional":true,"flag":"--dry-run"}]]}
     safety: external-effect
