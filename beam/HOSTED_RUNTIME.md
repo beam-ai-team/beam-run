@@ -5,6 +5,12 @@ A host supplies `BEAM_MANAGED_CONTEXT=1`, `BEAM_API_KEY`, `BEAM_API_URL`,
 must authenticate the caller, enforce workspace membership, validate operation
 arguments, park required approvals, and reconcile ambiguous mutations before retry.
 
+A draft test can return `confirmation_required` with the actions and accounts
+it would use. Ask for explicit permission for that input. Pass `confirmationToken`
+as `confirmLive` only for the approved request. The token expires after ten minutes
+and is tied to the session, workspace, draft, actions and input. Since workers are
+ephemeral, the host must consume each approval once and prevent duplicate dispatch.
+
 Managed mode never reads a local profile. Checkout is read-only and locked;
 login, logout, registration, local MCP and instance/workspace selection are
 unavailable. Credential values must remain outside command arguments, persistent

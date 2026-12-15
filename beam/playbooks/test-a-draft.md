@@ -5,7 +5,8 @@
 - "Test it with this email", "try the new prompt on these three examples",
   "does step 3 work with this input?"
 - Right after building or changing a draft, or whenever the user wants a trial run
-  that does not touch the live version.
+  of the unpublished flow. A one-off test can use real accounts. For separate
+  test accounts, use `use-test-mode.md`.
 - Not for real runs: use `run-an-agent.md`.
 
 ## What you need first
@@ -33,9 +34,24 @@
 
 ## Stop and ask
 
-- A draft test can still reach real integrations. If a step sends, posts or writes
-  outside Beam, it will pause for consent if consent is switched on; otherwise warn
-  the user before running and get their OK.
+- For `task.create-draft` and `graph.test-node`, "test it" picks the draft.
+  It does not authorize real account access. Test Mode readiness covers a
+  different run. Never switch to a live account to get past a missing connection.
+- On `confirmation_required`, read each affected `graph.node`. Check attached
+  tools and destinations. Name the real accounts and what this input can do.
+  Say when a destination is determined at runtime. Keep raw parameters private.
+- For steps that send, post, or change data, recommend **Consent required** if
+  it is off. “This test can post to #sales through Ops Slack. I recommend turning
+  on Consent required so you can review the message first. Turn it on, run
+  once as configured, or cancel?” Clarify an ambiguous “yes” before acting.
+- Change the setting only if requested, using `change-an-agents-flow.md`.
+  Verify it on the exact action. A parent step's setting cannot confirm an
+  attached tool is protected. If unsure, explain the gap. After a change, ask
+  separately to run the updated draft. Never approve a later action for the user.
+- Only after a clear yes to this run, repeat the same request with
+  `--confirm-live <confirmationToken>`. Keep the token private. On a change,
+  expiry, or a new input, ask again. On refusal, stop. If checks fail, stop
+  and explain what needs fixing. Never retry via another command or the API.
 
 ## Done when
 
@@ -62,8 +78,9 @@ the CLI in Codex). Re-read with the re-check action after a change.
 | --- | --- | --- | --- | --- | --- |
 | `agent.get` | `getAgentGraph` | `beam agents get <agentId>` | no | — | Shows activeGraphId (live) and draftGraphId (unpublished). Report the model token exactly as returned. createdAt is the default start date for analytics. |
 | `agent.list` | `listAgents` | `beam agents list` | no | — | When more than one agent matches a name, ask which one; never pick by display name alone. |
-| `graph.test-node` | `testGraphNode` | `beam agent-builder test-node <agentId> <graphId> <nodeId> <paramsJson>` | no | — | Runs one step with explicit inputs; needs agentId, graphId, nodeId and a JSON params object. |
+| `graph.node` | `getAgentGraph` | `beam agent-builder get-node <agentId> <nodeId>` | no | — | — |
+| `graph.test-node` | — | `beam agent-builder test-node <agentId> <graphId> <nodeId> <paramsJson> [--confirm-live <token>]` | required-if-production-side-effect | — | Test one draft step with a JSON object. If confirmation_required, show the real accounts and effects, then wait for explicit permission for this run before passing confirmationToken. Never reuse it. |
 | `graph.validate` | — | `beam agent-builder validate` | no | — | Run before the first builder read or write. Exit 3 means sign in with beam login; exit 2 means a workspace is needed; exit 5 is a network problem (suggest beam doctor). Read the JSON next field on any failure. |
-| `task.create-draft` | — | `beam tasks test <agentId> <input>` | no | `task.get` | Runs the unpublished draft. For a batch, check the first task's agentGraphId before sending the rest. |
+| `task.create-draft` | — | `beam tasks test <agentId> <input> [--confirm-live <token>]` | required-if-production-side-effect | `task.get` | Test the unpublished draft once. If confirmation_required, show the real accounts and effects, then wait for explicit permission for this run before passing confirmationToken. Never reuse it. |
 | `task.get` | `getTaskDetails` | `beam tasks get <taskId>` | no | — | Fields are at the top level. agentTaskNodes[] holds each step's status; USER_CONSENT_REQUIRED and USER_INPUT_REQUIRED mark a paused step and carry its taskNodeId; the agent id is agentGraph.agentId. |
 | `user.current` | `getCurrentUser` | `beam whoami` | no | — | Gives the user id that Learning Hub writes need. Never invent a user id. |

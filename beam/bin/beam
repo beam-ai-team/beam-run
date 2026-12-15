@@ -1103,7 +1103,8 @@ Usage:
   beam agents publish <gid>  publish a draft graph (graphId from deploy output)
   beam agents delete <id> --confirm <id>
                               delete an agent (irreversible; requires exact confirmation)
-  beam tasks test <id> <q>   run a task against the agent's draft graph
+  beam tasks test <id> <q> [--confirm-live <token>]
+                             test a draft once. Confirm any real account use first.
   beam test-mode start <agentId> [--max-runs N] [--trigger-connection triggerId=connId]... [--tool-connection nodeOrToolId=connId]...
   beam test-mode stop <agentId>
   beam test-mode status <agentId>
@@ -1119,7 +1120,7 @@ Usage:
   beam connections set <agentId> --node <nodeId> [--tool <toolId>] | --trigger <triggerId> --mode live|test --connection <connectionId> [--confirm-live|--confirm-restart]
                              --connection is the connection row id (integrationProviderId)
   beam tasks list [flags]    list/search workspace tasks
-  beam tasks create <id> <q> [--draft]
+  beam tasks create <id> <q> [--draft [--confirm-live <token>]]
                              run a live task (or a draft test with --draft)
   beam tasks get <id>        inspect a task or draft test task
   beam tasks wait <id> [--timeout s]
@@ -1747,7 +1748,8 @@ cmd_agents_deploy() {
   [ -n "$ws" ] || die "validation_error" "no workspace — run: beam workspace list, then beam workspace <id>" 2
   builder="$(script_dir)/../internal/agent-builder/scripts/beam.py"
   [ -f "$builder" ] || die "internal_error" "bundled graph builder not found ($builder) — reinstall the plugin (beam setup)" 1
-  BEAM_API_KEY="$key" BEAM_WORKSPACE_ID="$ws" BEAM_API_URL="$API_BASE" python3 "$builder" deploy "$spec" "$@"
+  BEAM_API_KEY="$key" BEAM_WORKSPACE_ID="$ws" BEAM_API_URL="$API_BASE" \
+    BEAM_APP_URL="${APP_URL:-$(app_url_from_api "$API_BASE")}" python3 "$builder" deploy "$spec" "$@"
 }
 
 cmd_agent_builder() {
@@ -1765,6 +1767,8 @@ cmd_agent_builder() {
   ws="$(read_workspace 2>/dev/null || true)"
   if [ -n "$key" ]; then export BEAM_API_KEY="$key" BEAM_API_URL="$API_BASE"; fi
   if [ -n "$ws" ]; then export BEAM_WORKSPACE_ID="$ws"; fi
+  BEAM_APP_URL="${APP_URL:-$(app_url_from_api "$API_BASE")}"
+  export BEAM_APP_URL BEAM_SESSION_ID="$SESSION_ID" BEAM_CONFIG_DIR="$CONFIG_DIR"
   exec python3 "$builder" "$@"
 }
 
@@ -1894,13 +1898,17 @@ cmd_tasks_latest() {
 cmd_tasks_create() {
   agent_id="${1:-}"; task_query="${2:-}"
   if [ -z "$agent_id" ] || [ -z "$task_query" ]; then
-    die "validation_error" "usage: beam tasks create <agentId> <task input> [--draft]" 2
+    die "validation_error" "usage: beam tasks create <agentId> <task input> [--draft [--confirm-live <token>]]" 2
   fi
   shift 2
   is_draft=false
+  confirm_live=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --draft) is_draft=true; shift ;;
+      --confirm-live)
+        [ -n "${2:-}" ] && [ -z "$confirm_live" ] || die "validation_error" "provide one --confirm-live token" 2
+        confirm_live="$2"; shift 2 ;;
       *) die "validation_error" "unknown flag for beam tasks create: $1" 2 ;;
     esac
   done
@@ -1908,6 +1916,16 @@ cmd_tasks_create() {
   aid_json="$(json_quote "$agent_id")"
   query_json="$(json_quote "$task_query")"
   body="{\"agentId\":$aid_json,\"taskQuery\":{\"query\":$query_json},\"isDraftTask\":$is_draft}"
+  if [ "$is_draft" = true ]; then
+    if [ -n "$confirm_live" ]; then set -- --confirm-live "$confirm_live"; fi
+    check="$(printf '%s' "$body" | cmd_agent_builder draft-test-check "$@" -- "$agent_id")" || {
+      rc=$?
+      printf '%s\n' "$check"
+      return "$rc"
+    }
+  elif [ -n "$confirm_live" ]; then
+    die "validation_error" "--confirm-live is only for a draft test" 2
+  fi
   set +e; resp="$(api_write POST "/agent-tasks" "$body")"; rc=$?; set -e
   if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
   if [ "$rc" -eq 5 ]; then die "network_error" "task could not be created; reconcile with beam tasks list before retrying" 5; fi
@@ -1915,20 +1933,8 @@ cmd_tasks_create() {
 }
 
 cmd_tasks_test() {
-  agent_id="${1:-}"; task_query="${2:-}"
-  if [ -z "$agent_id" ] || [ -z "$task_query" ]; then
-    die "validation_error" "usage: beam tasks test <agentId> <task input>" 2
-  fi
-
-  # `isDraftTask` is the API's graph-selection flag. `isTestTask` is returned
-  # by some task APIs but is ignored when supplied during task creation.
-  aid_json="$(json_quote "$agent_id")"
-  query_json="$(json_quote "$task_query")"
-  body="{\"agentId\":$aid_json,\"taskQuery\":{\"query\":$query_json},\"isDraftTask\":true}"
-  set +e; resp="$(api_write POST "/agent-tasks" "$body")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "draft test task could not be created" 5; fi
-  printf '%s\n' "$resp"
+  [ "$#" -ge 2 ] || die "validation_error" "usage: beam tasks test <agentId> <task input> [--confirm-live <token>]" 2
+  cmd_tasks_create "$@" --draft
 }
 
 cmd_tasks_retry() {

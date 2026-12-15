@@ -23,6 +23,10 @@ printf '\n=== high-risk actions keep their confirmation ===\n'
 op() { awk -v id="  $1:" '$0==id{f=1;next} /^  [a-z]/{f=0} f' beam/contracts/operations.yaml; }
 op graph.publish | grep -q 'confirmation: explicit-publish-intent' || fail "publish confirmation missing"
 op task.create-live | grep -q 'confirmation: required-if-production-side-effect' || fail "live task confirmation missing"
+for action in task.create-draft graph.test-node; do
+  op "$action" | grep -q 'confirmation: required-if-production-side-effect' || fail "$action lost the real-account check"
+  op "$action" | grep -q 'safety: external-effect' || fail "$action ignores external effects"
+done
 op task.approve | grep -q 'confirmation: always' || fail "consent approval confirmation missing"
 op agent.delete | grep -q 'confirmation: explicit-agent-name-and-id' || fail "agent deletion confirmation missing"
 op learning.approve-job | grep -q 'confirmation: always-two-turn' || fail "live prompt approval confirmation missing"
@@ -129,8 +133,8 @@ bt connections missing agent-1 --mode test; expect 10 "missing test connections 
 [ "$(row llm_tool test usesLiveInTest)" = true ] && [ "$(row llm_tool test reason)" = '"falls back to live until INT-11779"' ] && [ "$(row llm_tool test missing)" = true ] || fail "LLM-step tools must be missing and say they fall back to live"
 python3 -c 'import json,sys
 r=[r for r in json.load(open(sys.argv[1]))["rows"] if r["nodeId"]=="n-draft-sheet"][0]
-sys.exit(0 if r["nextStep"]=="beam://integrations?provider=google-sheets" and r["candidates"][0]["isLive"] and r.get("note") else 1)' "$tm/out" || fail "a live-only integration must link to Beam instead of suggesting the live connection"
-[ "$(row custom_api test nextStep)" = '"beam://integrations?provider=crm-api"' ] || fail "an integration without connections should link to Beam"
+sys.exit(0 if r["nextStep"]=="http://localhost:3000/ws-1/integrations?activeTab=not_connected&integrationId=int-sheets" and r["candidates"][0]["isLive"] and r.get("note") else 1)' "$tm/out" || fail "a live-only integration must link to Beam instead of suggesting the live connection"
+[ "$(row custom_api test nextStep)" = '"http://localhost:3000/ws-1/integrations?activeTab=not_connected&integrationId=int-crm"' ] || fail "an integration without connections should link to Beam"
 [ "$(row trigger test nextStep)" = '"beam test-mode start agent-1 --trigger-connection trig-1=conn-gmail-3"' ] || fail "trigger nextStep should start test mode with a non-live override"
 if grep -q must-not-leak "$tm/out"; then fail "connection credentials leaked into the report"; fi
 bt connections summary agent-1; expect 0 "summary failed"
@@ -169,6 +173,13 @@ bt connections set agent-1 --node n-live-mail --mode live --connection conn-gmai
 bt connections set agent-1 --node n-live-mail --mode live --connection conn-gmail-1 --confirm-live; expect 0 "restoring the live connection failed"
 ok "connections set sends only the connection field, re-reads it, and leaves params, output examples and live connections alone"
 
+bt test-mode start agent-1 --trigger-connection trig-1=conn-gmail-2; expect 10 "unsafe tools must block automatic testing"
+bt test-mode start agent-1; expect 0 "a manual session can open for setup"
+bt test-mode run agent-1 --input first; expect 10 "test mode must stop on live fallback"
+bt test-mode replay agent-1 --task past-mail; expect 10 "replay must stop on live fallback"
+[ "$(posts)" = 0 ] || fail "a test with unsafe connections started a task"
+bt test-mode stop agent-1; expect 0 "setup session did not stop"
+touch "$tm/fake/bound-tools"
 bt test-mode start agent-1 --max-runs 3 --trigger-connection trig-1=conn-gmail-2; expect 0 "test mode start failed"
 [ "$(field testMode.runsRemaining)" = 3 ] || fail "start should report 3 runs remaining"
 bt test-mode start agent-1; expect 6 "a second start must exit test_mode_active"
@@ -222,6 +233,24 @@ assert "query" not in bodies[0]["taskQuery"] and bodies[0]["taskQuery"]["attachm
 assert bodies[1]["taskQuery"] == {"query": "Where is my order?"}, bodies[1]' "$tm/out" "$tm/fake/taskbodies" || fail "the replay did not start one test task per row with the stripped input: $(cat "$tm/out")"
 bt test-mode stop agent-1; expect 0 "stop after the replay failed"
 ok "replay starts one test task per row with the stored input as sent, and lists the ids it left out"
+
+before="$(posts)"
+bt tasks test agent-1 'Review this reply'; expect 2 "a draft with real accounts must pause"
+[ "$(field code)" = confirmation_required ] || fail "missing real account warning"
+grep -q 'Ops Slack' "$tm/out" || fail "missing nested Slack account"
+grep -q 'Support inbox' "$tm/out" || fail "missing mail account"
+if grep -q must-not-leak "$tm/out"; then fail "the consent prompt leaked credentials"; fi
+token="$(field confirmationToken)"
+bt tasks create agent-1 'Different reply' --draft --confirm-live "$token"; expect 2 "a new input needs a fresh decision"
+bt tasks create agent-1 'Review this reply' --draft; expect 2 "the draft alias skipped consent"
+[ "$(posts)" = "$before" ] || fail "an unconfirmed draft test created a task"
+token="$(field confirmationToken)"
+bt tasks create agent-1 'Review this reply' --draft --confirm-live "$token"; expect 0 "confirmed draft did not run"
+python3 -c 'import json,sys
+assert json.load(open(sys.argv[1])) == {"agentId":"agent-1","taskQuery":{"query":"Review this reply"},"isDraftTask":True}' "$tm/fake/lasttask" || fail "draft request changed or forwarded confirmation data"
+bt tasks test agent-1 'Review this reply' --confirm-live "$token"; expect 2 "a second test reused an earlier confirmation"
+[ "$(posts)" = "$((before + 1))" ] || fail "expected exactly one approved draft task"
+ok "both draft commands pause before using real accounts and share one single-use confirmation"
 
 kill "$TM_PID" 2>/dev/null || true
 

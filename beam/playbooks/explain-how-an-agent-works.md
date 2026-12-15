@@ -61,7 +61,7 @@ the CLI in Codex). Re-read with the re-check action after a change.
 | `graph.get` | `getAgentGraph` | `beam agent-builder get-graph <agentId>` | no | — | Large (around 136 KB). Prefer graph.nodes for structure; fetch the full graph only for a node id or when the user asks for the whole thing. |
 | `graph.node` | `getAgentGraph` | `beam agent-builder get-node <agentId> <nodeId>` | no | — | — |
 | `graph.nodes` | `getAgentGraph` | `beam agent-builder get-nodes <agentId>` | no | — | Light list of node id and objective. The entry node has the objective 'Entry Node'. |
-| `graph.readiness` | — | `beam agent-builder readiness <agentId>` | no | — | Every graph change returns this report. Resolve every failure before testing or publishing. |
+| `graph.readiness` | — | `beam agent-builder readiness <agentId>` | no | — | firstRun checks Test Mode connections only. Report graph validity separately. Show missing connections and their next steps. A one-off draft test uses live accounts and needs separate consent. |
 | `graph.triggers` | `getAgentGraph` | `beam agent-builder get-triggers <agentId> <entryNodeId>` | no | — | Needs the entry node id from graph.nodes as well as the agent id. |
 | `graph.validate` | — | `beam agent-builder validate` | no | — | Run before the first builder read or write. Exit 3 means sign in with beam login; exit 2 means a workspace is needed; exit 5 is a network problem (suggest beam doctor). Read the JSON next field on any failure. |
 | `graph.verify-links` | `getAgentGraph` | `beam agent-builder verify-links <agentId>` | no | — | Report any broken link by node. Changes are checked with graph.readiness, which includes links. |

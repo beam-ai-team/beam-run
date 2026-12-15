@@ -1,0 +1,353 @@
+"""Offline regression tests for draft setup. No real credentials or writes."""
+import argparse
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+BUILDER = Path(__file__).resolve().parents[1] / "beam/internal/agent-builder"
+spec = importlib.util.spec_from_file_location("builder", BUILDER / "scripts/beam.py")
+beam = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(beam)
+
+
+def step(node_id, integration, approval=False):
+    return {"id": node_id, "objective": node_id, "toolConfiguration": {
+        "toolName": node_id, "requiresConsent": approval,
+        "originalTool": {"integrationId": integration, "isIntegrationRequired": True,
+                         "integration": {"systemIntegrationIdentifier": integration}}}}
+
+
+class DraftSetup(unittest.TestCase):
+    def setUp(self):
+        config = tempfile.TemporaryDirectory()
+        self.addCleanup(config.cleanup)
+        self.config = Path(config.name)
+        env = patch.dict(os.environ, {"BEAM_APP_URL": "https://app.example.org", "BEAM_LOCAL_DEV": "0",
+                                     "BEAM_SESSION_ID": "session", "BEAM_CONFIG_DIR": config.name,
+                                     "BEAM_MANAGED_CONTEXT": "0"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.api = Mock(base="https://api.example.org", workspace_id="workspace-full-id", api_key="fixture-key")
+        self.nodes = [step("company", "hubspot"), step("meetings", "hubspot"), step("send", "slack", True)]
+        self.graphs = {"draft": {"id": "draft", "nodes": self.nodes, "isDraft": True}}
+        self.connections = []
+        self.triggers = []
+        self.api.get.side_effect = self.get
+        self.api.t_get.side_effect = self.t_get
+
+    def get(self, path, params=None):
+        if path == "/agent-graphs/history/agent":
+            return {"graphs": list(self.graphs.values())}
+        if path.startswith("/agent-tasks/"):
+            return {"id": "old", "agentGraph": {"agentId": "agent"}, "originalTaskQuery": {"query": "retry"}}
+        self.assertEqual(path, "/agent-graphs/agent")
+        return {"graph": self.graphs.get(params["graphId"])}
+
+    def t_get(self, path, params=None):
+        if path == "/agent-trigger/agent":
+            return self.triggers
+        if path == "/agents/agent/test-mode/status":
+            return {"isTestModeEnabled": True, "maxTestRuns": 5}
+        self.assertEqual(path, "/integration-provider/connected-integrations")
+        return {"connectedIntegrations": self.connections}
+
+    def setup_report(self, valid=True):
+        return beam._draft_setup(self.api, "agent", "draft", valid)
+
+    def test_graph_passes_while_two_apps_are_missing(self):
+        with patch.object(beam, "evaluate_agent_readiness", return_value={"ready": True, "graphId": "draft"}):
+            report = beam.cmd_readiness(self.api, argparse.Namespace(agent_id="agent"))
+        self.api.get.assert_called_with("/agent-graphs/agent", params={"graphId": "draft"})
+        self.assertTrue(report["ready"])
+        setup = report["firstRun"]
+        self.assertEqual(setup["mode"], "test-mode")
+        self.assertFalse(setup["ready"])
+        self.assertFalse(setup["connectionsReady"])
+        self.assertEqual(len(setup["missing"]), 3)
+        self.assertEqual(len({r["nextStep"] for r in setup["missing"]}), 2)
+        self.assertEqual(setup["missing"][0]["nextStep"],
+                         "https://app.example.org/workspace-full-id/integrations?activeTab=not_connected&integrationId=hubspot")
+        self.assertTrue(setup["approvals"][-1]["requiresConsent"])
+
+    def test_manual_setup_uses_only_active_draft_bindings(self):
+        self.connections = [{"id": "test-" + name, "integrationId": name, "secret": "never-print"}
+                            for name in ("hubspot", "slack")]
+        for node in self.nodes:
+            tc = node["toolConfiguration"]
+            tc["testIntegrationProviderId"] = "test-" + tc["originalTool"]["integrationId"]
+        self.assertTrue(self.setup_report()["ready"])
+        self.assertFalse(self.setup_report(False)["ready"])
+        tc["testIntegrationProviderId"] = "test-hubspot"
+        self.assertFalse(self.setup_report()["ready"])
+        tc.pop("testIntegrationProviderId")
+        tc["integrationProviderId"] = "test-slack"
+        report = self.setup_report()
+        self.assertFalse(report["ready"])
+        self.assertEqual([r["nodeId"] for r in report["missing"]], ["send"])
+        self.assertNotIn("never-print", json.dumps(report))
+
+    def test_live_fallback_is_flagged_even_without_missing_rows(self):
+        self.nodes[:] = [{"id": "assistant", "agentGraphNodeMcpIntegrations": [
+            {"id": "tool", "integrationId": "crm", "integrationProviderId": "live"}]}]
+        report = self.setup_report()
+        self.assertEqual(report["missing"], [])
+        self.assertTrue(report["usesLiveInTest"])
+        self.assertFalse(report["ready"])
+
+    def test_unavailable_or_changed_draft_is_unknown(self):
+        self.graphs["draft"]["id"] = "live"
+        self.assertIsNone(self.setup_report()["connectionsReady"])
+        self.graphs["draft"]["id"] = "draft"
+        self.api.t_get.side_effect = beam.BeamError("forbidden")
+        self.assertIsNone(self.setup_report()["connectionsReady"])
+        self.assertFalse(self.setup_report()["ready"])
+
+    def test_live_accounts_are_excluded_across_graphs_nested_tools_and_triggers(self):
+        self.connections = [{"id": name, "integrationId": "hubspot", "connectionName": name}
+                            for name in ("a-draft", "b-published", "c-trigger", "d-test")]
+        self.triggers = [{"id": "inbound", "integrationProviderId": "c-trigger"}]
+        nested = step("find", "hubspot")["toolConfiguration"]
+        nested.update(id="tool", integrationProviderId="a-draft", testIntegrationProviderId="b-published")
+        self.nodes[:] = [step("company", "hubspot"), {"id": "assistant", "agentGraphNodeTools": [nested]}]
+        published = step("archive", "hubspot")
+        published["toolConfiguration"]["integrationProviderId"] = "b-published"
+        self.graphs["live"] = {"id": "live", "isActive": True, "nodes": [published]}
+        args = argparse.Namespace(agent_id="agent", mode="test", trigger=None, node="company", tool=None)
+        for account in ("a-draft", "b-published", "c-trigger"):
+            self.nodes[0]["toolConfiguration"]["testIntegrationProviderId"] = account
+            report = self.setup_report()
+            self.assertFalse(report["ready"])
+            self.assertTrue(report["usesLiveInTest"])
+            self.assertEqual(len(report["missing"]), 2)
+            self.assertTrue(all(r["nextStep"].endswith("--connection d-test") for r in report["missing"]))
+        options = beam.cmd_connections_options(self.api, args)
+        self.assertEqual([c["isLive"] for c in options["candidates"]], [True, True, True, False])
+        self.assertTrue(options["nextStep"].endswith("--connection d-test"))
+        summary = beam.cmd_connections_summary(self.api, args)
+        self.assertEqual(summary["missingCount"], 2)
+        self.assertTrue(all(r["usesLiveInTest"] for r in summary["rows"]))
+        args.connection = "b-published"
+        with self.assertRaises(beam.BeamError):
+            beam.cmd_connections_set(self.api, args)
+        self.api.patch_with_body.assert_not_called()
+        nested["testIntegrationProviderId"] = "d-test"
+        self.nodes[0]["toolConfiguration"]["testIntegrationProviderId"] = "d-test"
+        self.assertTrue(self.setup_report()["ready"])
+
+    def test_missing_nested_identity_and_unreadable_published_graph_are_unknown(self):
+        nested = step("find", None)["toolConfiguration"]
+        self.nodes[:] = [{"id": "assistant", "agentGraphNodeTools": [nested]}]
+        self.assertIsNone(self.setup_report()["connectionsReady"])
+        with self.assertRaises(beam.BeamError):
+            self.check_draft()
+        self.nodes[:] = [step("company", "hubspot")]
+        self.graphs["live"] = {"id": "live", "isActive": True, "nodes": []}
+        self.assertIsNone(self.setup_report()["connectionsReady"])
+
+    def test_test_mode_run_and_replay_stop_before_live_fallback(self):
+        self.nodes[:] = [{"id": "assistant", "agentGraphNodeMcpIntegrations": [
+            {"id": "tool", "integrationId": "crm", "integrationProviderId": "live"}]}]
+        args = argparse.Namespace(agent_id="agent", input=["test"], inputs_file=None, dry_run=False,
+                                  task=["old"], tasks_file=None)
+        for command in (beam.cmd_test_mode_run, beam.cmd_test_mode_replay):
+            with self.assertRaises(beam.BeamError) as err:
+                command(self.api, args)
+            self.assertEqual(err.exception.code, "connections_missing")
+        self.api.post.assert_not_called()
+        args.dry_run = True
+        self.assertEqual(beam.cmd_test_mode_replay(self.api, args)["runsNeeded"], 1)
+
+    def check_draft(self, token=None, query="private input"):
+        args = argparse.Namespace(agent_id="agent", confirm_live=token)
+        body = {"agentId": "agent", "isDraftTask": True, "taskQuery": {"query": query}}
+        with patch("sys.stdin", io.StringIO(json.dumps(body))):
+            return beam.cmd_draft_test_check(self.api, args)
+
+    def require_confirmation(self, *args):
+        with self.assertRaises(beam.BeamError) as err:
+            self.check_draft(*args)
+        self.assertEqual(err.exception.code, "confirmation_required")
+        self.assertIn("Consent required", err.exception.next_step)
+        self.assertNotIn("never-print", json.dumps(err.exception.extra))
+        return err.exception.extra
+
+    def bind_live(self):
+        self.nodes[:] = [self.nodes[-1]]
+        self.nodes[0]["toolConfiguration"].update(integrationProviderId="live", testIntegrationProviderId="safe")
+        self.connections = [{"id": "live", "connectionName": "Team Slack", "integrationId": "slack",
+                             "credentials": {"secret": "never-print"}}]
+
+    def test_draft_test_uses_only_the_live_binding_and_consumes_approval_once(self):
+        self.bind_live()
+        preview = self.require_confirmation()
+        action = preview["actions"][0]
+        self.assertEqual(action["liveConnection"], {"id": "live", "name": "Team Slack"})
+        self.assertTrue(action["requiresConsent"])
+        token = preview["confirmationToken"]
+        record, = (self.config / "test-confirmations").iterdir()
+        self.assertEqual(record.stat().st_mode & 0o777, 0o600)
+        self.assertRegex(record.read_text(), "^[0-9a-f]{64}$")
+        self.assertEqual(self.check_draft(token)["graphId"], "draft")
+        self.assertFalse(record.exists())
+        self.require_confirmation(token)
+        self.api.post.assert_not_called()
+
+    def test_confirmation_does_not_transfer_to_another_input_workspace_action_or_session(self):
+        self.bind_live()
+        token = self.require_confirmation()["confirmationToken"]
+        token = self.require_confirmation(token, "changed input")["confirmationToken"]
+        token = self.require_confirmation(token)["confirmationToken"]
+        self.api.workspace_id = "different"
+        token = self.require_confirmation(token)["confirmationToken"]
+        self.nodes[0]["toolConfiguration"]["requiresConsent"] = False
+        token = self.require_confirmation(token)["confirmationToken"]
+        os.environ["BEAM_SESSION_ID"] = "different"
+        token = self.require_confirmation(token)["confirmationToken"]
+        with patch.object(beam.time, "time", return_value=beam.time.time() + 601):
+            self.require_confirmation(token)
+
+    def test_managed_confirmation_scoped_and_verifiable_without_local_files(self):
+        self.bind_live()
+        os.environ["BEAM_MANAGED_CONTEXT"] = "1"
+        with patch.object(beam, "_config_dir", side_effect=AssertionError("managed read")):
+            token = self.require_confirmation()["confirmationToken"]
+            self.assertEqual(self.check_draft(token)["graphId"], "draft")
+            self.require_confirmation(token, "different input")
+            self.require_confirmation("invalid")
+            with patch.dict(os.environ, {"BEAM_SESSION_ID": "other"}):
+                self.require_confirmation(token)
+            with patch.object(beam.time, "time", return_value=beam.time.time() + 601):
+                self.require_confirmation(token)
+        self.assertEqual(list(self.config.iterdir()), [])
+
+    def test_unbound_inactive_or_wrong_account_blocks_the_draft(self):
+        self.bind_live()
+        for provider in (None, "unknown", "inactive", "wrong"):
+            self.connections.extend([{"id": "inactive", "integrationId": "slack", "status": "disabled"},
+                                     {"id": "wrong", "integrationId": "hubspot"}])
+            self.nodes[0]["toolConfiguration"]["integrationProviderId"] = provider
+            with self.assertRaises(beam.BeamError) as err:
+                self.check_draft()
+            self.assertEqual(err.exception.code, "connections_missing")
+        self.api.post.assert_not_called()
+
+    def test_tool_free_draft_and_node_need_no_confirmation(self):
+        self.nodes[:] = [{"id": "plain", "toolConfiguration": {"toolFunctionName": "GPTAction_Answer"}}]
+        self.assertEqual(self.check_draft()["graphId"], "draft")
+        self.api.t_get.assert_not_called()
+        self.nodes.append(step("send", "slack"))
+        args = argparse.Namespace(agent_id="agent", graph_id="draft", node_id="plain", params="{}")
+        beam.cmd_test_node(self.api, args)
+        self.api.post.assert_called_once()
+
+    def test_test_node_cannot_bypass_nested_tool_consent(self):
+        self.bind_live()
+        nested = self.nodes[0]["toolConfiguration"]
+        nested["id"] = "tool"
+        self.nodes[:] = [{"id": "assistant", "agentGraphNodeTools": [nested]}]
+        args = argparse.Namespace(agent_id="agent", graph_id="draft", node_id="assistant", params="{}")
+        with self.assertRaises(beam.BeamError) as err:
+            beam.cmd_test_node(self.api, args)
+        self.assertEqual(err.exception.extra["actions"][0]["toolId"], "tool")
+        args.confirm_live = err.exception.extra["confirmationToken"]
+        args.params = '{"to":"changed"}'
+        with self.assertRaises(beam.BeamError) as err:
+            beam.cmd_test_node(self.api, args)
+        self.api.post.assert_not_called()
+        args.confirm_live = err.exception.extra["confirmationToken"]
+        beam.cmd_test_node(self.api, args)
+        self.api.post.assert_called_once()
+
+    def test_unverified_external_actions_cannot_pass_as_tool_free(self):
+        for tool in ({"originalTool": {"integration": {"systemIntegrationIdentifier": "slack"}}},
+                     {"originalTool": {"type": "custom_integration_tool"}},
+                     {"toolFunctionName": "CustomApiTool_Crm"},
+                     {"toolFunctionName": "BeamSystemAction_TriggerAgent"}):
+            self.nodes[:] = [{"id": "external", "toolConfiguration": tool}]
+            with self.subTest(tool=tool):
+                self.assertIsNone(self.setup_report()["connectionsReady"])
+                with self.assertRaises(beam.BeamError):
+                    self.check_draft()
+        self.api.post.assert_not_called()
+
+    def test_auto_start_checks_proposed_bindings_and_restart_checks_before_stop(self):
+        self.bind_live()
+        tool = self.nodes[0]["toolConfiguration"]
+        tool.update(id="send-config", testIntegrationProviderId="live")
+        self.triggers = [{"id": "trigger", "agentGraphNodeId": "entry", "integrationProviderId": "live",
+                          "configuration": {"beamAction": "NewMessage", "integrationIdentifier": "slack"},
+                          "integrationData": {"id": "slack"}}]
+        self.connections.append({"id": "safe", "integrationId": "slack"})
+        args = argparse.Namespace(agent_id="agent", max_runs=3, trigger_connection=["trigger=safe"],
+                                  tool_connection=[])
+        with patch.object(beam, "_test_mode_status", return_value={"testMode": "off"}):
+            with self.assertRaises(beam.BeamError) as err:
+                beam.cmd_test_mode_start(self.api, args)
+            self.assertEqual(err.exception.code, "connections_missing")
+            self.api.t_post.assert_not_called()
+            args.tool_connection = ["send=safe"]
+            result = beam.cmd_test_mode_start(self.api, args)
+            self.assertEqual(result["toolOverrides"], [{"agentToolConfigurationId": "send-config",
+                                                       "integrationProviderId": "safe"}])
+        self.assertEqual(tool["testIntegrationProviderId"], "live")
+        args = argparse.Namespace(agent_id="agent", trigger="trigger", connection="safe", mode="test",
+                                  node=None, tool=None, confirm_restart=True)
+        with self.assertRaises(beam.BeamError) as err:
+            beam.cmd_connections_set(self.api, args)
+        self.assertEqual(err.exception.code, "connections_missing")
+        self.api.t_delete.assert_not_called()
+        self.api.t_post.assert_called_once()
+
+    def test_mcp_preview_lists_actions_without_credentials(self):
+        self.bind_live()
+        self.nodes[:] = [{"id": "assistant", "agentGraphNodeMcpIntegrations": [
+            {"id": "mcp", "integrationId": "slack", "integrationProviderId": "live",
+             "integration": {"name": "Slack"}, "tools": [{"toolId": "post", "secret": "never-print"}]}]}]
+        action = self.require_confirmation()["actions"][0]
+        self.assertEqual(action["tools"], [{"toolId": "post"}])
+        self.assertEqual(action["liveConnection"]["name"], "Team Slack")
+
+    def test_setup_link_escapes_ids_and_never_guesses_a_host(self):
+        self.assertTrue(beam._integration_url(self.api, "a&b").endswith("integrationId=a%26b"))
+        for origin in ("", "http://app.example.org", "https://a:b@app.example.org", "https://app.example.org/?token=x"):
+            os.environ["BEAM_APP_URL"] = origin
+            self.assertIsNone(beam._integration_url(self.api, "a"))
+
+    def test_lost_approval_stops_deploy_before_publish(self):
+        spec = {"agentName": "Sales Call Register", "nodes": [
+            {"key": "entry", "name": "Entry", "objective": "Start", "is_entry": True,
+             "edges": [{"target": "send"}]},
+            {"key": "send", "name": "Post", "objective": "send"}],
+            "integrations": [{"node_key": "send", "tool_function_name": "slack_v2-post-message",
+                              "tool_name": "Post", "requires_consent": True}]}
+        args = argparse.Namespace(spec_file="unused", agent_id=None, dry_run=False, publish=True)
+        self.api.post.return_value = {"agentId": "agent", "draftGraphId": "draft"}
+        self.api.get.side_effect = [{"nodes": [self.nodes[-1]]}, step("send", "slack", False)]
+        with patch.object(beam, "_read_json_file", return_value=spec), patch.object(beam, "_prepare_models"), \
+                patch.object(beam, "_http") as save, self.assertRaises(beam.BeamError) as err:
+            beam.cmd_deploy(self.api, args)
+        self.assertTrue(save.call_args.kwargs["body"]["node"]["toolConfiguration"]["requiresConsent"])
+        self.assertEqual(err.exception.extra["nodeId"], "send")
+        self.assertIs(err.exception.extra["savedConsent"], False)
+        self.api.patch.assert_not_called()
+
+    def test_approval_edits_are_read_back(self):
+        self.api.get.side_effect = None
+        args = argparse.Namespace(node_file="unused", agent_id="agent", graph_id="draft")
+        for expected in (True, False):
+            node = step("send", "slack", expected)
+            with patch.object(beam, "_read_json_file", return_value=node):
+                self.api.get.return_value = node
+                self.assertTrue(beam.cmd_update_node(self.api, args)["updated"])
+                self.api.get.return_value = step("send", "slack", not expected)
+                with self.assertRaises(beam.BeamError):
+                    beam.cmd_update_node(self.api, args)
+
+
+if __name__ == "__main__":
+    unittest.main()
