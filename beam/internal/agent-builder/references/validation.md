@@ -100,15 +100,11 @@ Prefer the CLI, which selects the draft graph correctly:
 beam tasks test AGENT_ID "<task input text>"
 ```
 
-The API equivalent must include `isDraftTask: true`:
-
-```bash
-curl -X POST "$BEAM_API_URL/agent-tasks" \
-  -H "x-api-key: $BEAM_API_KEY" \
-  -H "current-workspace-id: $BEAM_WORKSPACE_ID" \
-  -H "Content-Type: application/json" \
-  -d '{"agentId":"<id>","taskQuery":{"query":"<task input text>"},"isDraftTask":true}'
-```
+If the CLI returns `confirmation_required`, describe the real accounts and what
+the test can do. Recommend **Consent required** on steps that send or change
+data. Wait for explicit approval of this run before repeating the same command
+with `--confirm-live <confirmationToken>`. Never bypass the check with an API call.
+Changing a setting needs its own approval and a fresh test check.
 
 `USER_INPUT_REQUIRED` on an integration node usually means its connector needs
 authorization. Preserve and report valid upstream node outputs instead of

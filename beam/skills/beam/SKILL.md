@@ -159,14 +159,18 @@ rule. If none can do it, say so plainly and link the relevant Beam page with a
   conversation. Report names, ids, statuses, model tokens, dates and counts exactly as
   returned. If a field is missing, say so; if a lookup is empty, say it is empty.
   Never invent a failure or an access error to cover a missing capability.
-- **Stop and ask.** Before any action whose confirmation in the action list is not
-  `none`, show the user exactly what will happen and wait for a clear yes. Use the
+- **Stop and ask.** When the action list requires confirmation, show the user
+  exactly what will happen and wait for a clear yes. Use the
   host's own question or confirmation feature when it has one, with the concrete
   choices as options. A status message is not a confirmation. Approval covers that
   action only. Ask other questions only when a required target or value cannot be
   resolved from the request or the workspace.
 - **Draft versus live.** New and changed flows stay drafts unless the user clearly
   asks to publish. Resolve the live (active) and draft graph before any run or test.
+  A one-off draft or step test can use real accounts. Name the accounts and effects,
+  then wait for explicit permission for that input. Recommend **Consent required**
+  for any step that sends a message or changes data. Enabling it and running the
+  test are separate decisions. Follow `test-a-draft.md` for the confirmation flow.
 - **Answers.** Lead with the result, summarise raw output, and use a table only
   when it makes comparison clearer. Keep graph/node UUIDs internal unless asked;
   say "verified against the unpublished draft" and use task labels or links for runs.

@@ -151,9 +151,10 @@ ok "onboarding selects a sole workspace and prompts before choosing among many"
 
 env $fallback_env sh "$BEAM" tasks create agent-1 'do the work' >/dev/null || fail "live task fallback failed"
 grep -q '"isDraftTask":false' "$tmp/body" || fail "live task fallback selected wrong graph mode"
-env $fallback_env sh "$BEAM" tasks create agent-1 'test the work' --draft >/dev/null || fail "draft task fallback failed"
-grep -q '"isDraftTask":true' "$tmp/body" || fail "draft task fallback selected wrong graph mode"
-ok "task fallback preserves live versus draft mode"
+if env $fallback_env sh "$BEAM" tasks create agent-1 'test the work' --confirm-live wrong >/dev/null 2>&1; then
+  fail "a draft confirmation must never authorize a live task"
+fi
+ok "live task fallback rejects draft confirmations"
 
 workspace_create="$(env $fallback_env BEAM_TEST_CAPTURE_URL="$tmp/url" sh "$BEAM" workspace create 'New Workspace' --domain example.test --icon-src https://example.test/icon.png)" || fail "workspace create fallback failed"
 printf '%s' "$workspace_create" | grep -q '"id":"workspace-new"' || fail "workspace creation response was not returned"

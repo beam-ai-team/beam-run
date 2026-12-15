@@ -38,11 +38,13 @@
    `../internal/agent-builder/assets/example-specs/`, and check it against
    `../internal/agent-builder/templates/lint-checklist.md`.
 6. Dry-run, then create the draft with `graph.deploy` (no `--publish`).
-7. Check `graph.readiness`. Report graph checks, saved approvals and `firstRun` separately.
-   Show one clickable link per missing integration from `nextStep`. Keep distinct
-   binding commands separate. Stop on unknown checks, live fallback or approval
-   mismatches. For setup requests follow the browser and resume steps in
-   `connect-or-fix-an-integration.md`. Never infer test readiness from publish checks.
+7. Check `graph.readiness`. Report graph checks, saved approvals and Test Mode
+   readiness (`firstRun`) separately. Show one setup link per missing integration.
+   Keep distinct binding commands separate. Stop on unknown checks, live fallback
+   or approval mismatches. For browser setup and resume, follow
+   `connect-or-fix-an-integration.md`. Recheck readiness after setup.
+   For a one-off trial with real accounts, follow `test-a-draft.md` and ask
+   separately before running.
 8. Resolve the saved entry node with `graph.nodes`. Add a trigger or webhook only
    if the user asked for one, and only after the graph
    is settled: `graph.trigger-actions`, then `graph.create-trigger` and
@@ -50,6 +52,8 @@
 
 ## Stop and ask
 
+- When a step sends, posts, or changes data, recommend **Consent required**
+  so the user can review the action before it happens. Ask before enabling it.
 - Before creating the draft, show the flow proposal:
   1. A Mermaid diagram of the proposed flow.
   2. A list of the integrations and triggers it will use (only ones confirmed by
@@ -95,7 +99,7 @@ the CLI in Codex). Re-read with the re-check action after a change.
 | `graph.create-webhook` | — | `beam agent-builder create-webhook <agentId>` | explicit | `graph.webhook-readiness` | Anyone with the URL can start runs; treat it as a secret. |
 | `graph.deploy` | — | `beam agent-builder deploy <specFile>` | no | `graph.readiness` | Lint and run with --dry-run --summary first. With --agent-id it rewrites the whole graph: include every node to keep; node ids change and an existing trigger is deleted. Stays a draft unless --publish is passed, which needs graph.publish's confirmation. Returns a readiness report; resolve every failure before testing or publishing. |
 | `graph.nodes` | `getAgentGraph` | `beam agent-builder get-nodes <agentId>` | no | — | Light list of node id and objective. The entry node has the objective 'Entry Node'. |
-| `graph.readiness` | — | `beam agent-builder readiness <agentId>` | no | — | Report graph validation separately from firstRun (manual draft test). Show missing connections with their exact nextStep, group repeated links and flag unknown checks or live fallback. |
+| `graph.readiness` | — | `beam agent-builder readiness <agentId>` | no | — | firstRun checks Test Mode connections only. Report graph validity separately. Show missing connections and their next steps. A one-off draft test uses live accounts and needs separate consent. |
 | `graph.search-agents` | — | `beam agent-builder search-agents <keyword>` | no | — | Use before building, to avoid duplicating an existing agent. |
 | `graph.search-tools` | — | `beam agent-builder search-tools <keyword> [--managed-only]` | no | — | Search before adding any integration step; never invent a toolFunctionName. Prefer nango_cloud, then pipedream; ask before choosing a custom fallback. |
 | `graph.trigger-actions` | — | `beam agent-builder trigger-actions <integrationIdentifier>` | no | — | Actions differ per workspace; always look them up. Gives the integrationProviderId for an integration trigger; a timer needs none. |
