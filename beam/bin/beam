@@ -281,9 +281,12 @@ write_session() {
   mkdir -p "$SESSIONS_DIR"
   chmod 700 "$SESSIONS_DIR" 2>/dev/null || true
   umask 077
-  tmp="$SESSION_FILE.tmp.$$"
+  tmp="$(mktemp "$SESSION_FILE.tmp.XXXXXXXXXX")"
   {
     printf 'BEAM_INSTANCE_ID=%s\n' "$instance"
+    [ -z "${5:-}" ] || printf 'BEAM_ACCOUNT_ID=%s\n' "$5"
+    # A new selection invalidates pending draft approvals, even on a return trip.
+    printf 'BEAM_SELECTION_ID=%s\n' "${tmp##*.}"
     [ -z "$workspace" ] || printf 'BEAM_WORKSPACE_ID=%s\n' "$workspace"
     [ -z "$workspace_name" ] || printf 'BEAM_WORKSPACE_NAME=%s\n' "$workspace_name"
     printf 'BEAM_SESSION_LOCKED=%s\n' "$locked"
@@ -362,7 +365,8 @@ read_key() {
 
 read_workspace() {
   if [ -n "$ACTIVE_INSTANCE_ID" ]; then
-    value="$(file_value "$SESSION_FILE" BEAM_WORKSPACE_ID 2>/dev/null || true)"
+    if [ "$scope_pinned" = 1 ]; then value="$scoped_workspace"
+    else value="$(file_value "$SESSION_FILE" BEAM_WORKSPACE_ID 2>/dev/null || true)"; fi
     [ -n "$value" ] || return 1
     printf '%s' "$value"
     return 0
@@ -377,7 +381,7 @@ write_creds() {
   if [ -n "$ACTIVE_INSTANCE_ID" ]; then
     workspace_name="$(file_value "$SESSION_FILE" BEAM_WORKSPACE_NAME 2>/dev/null || creds_value BEAM_WORKSPACE_NAME 2>/dev/null || true)"
     write_profile "$ACTIVE_INSTANCE_ID" "$ACTIVE_INSTANCE_NAME" "$API_BASE" "$MCP_URL" "$key" "$workspace" "$workspace_name" "$APP_URL" "$(creds_value BEAM_CONNECT 2>/dev/null || true)"
-    write_session "$ACTIVE_INSTANCE_ID" "$workspace" "$workspace_name" "$(file_value "$SESSION_FILE" BEAM_SESSION_LOCKED 2>/dev/null || printf '0')"
+    write_session "$ACTIVE_INSTANCE_ID" "$workspace" "$workspace_name" "$(file_value "$SESSION_FILE" BEAM_SESSION_LOCKED 2>/dev/null || printf '0')" "${3:-}"
     return
   fi
 }
@@ -387,7 +391,10 @@ write_creds() {
 workspaces_tsv() {
   # reads /v2/user/me JSON on stdin, prints one "id<TAB>name" line per workspace
   if command -v jq >/dev/null 2>&1; then
-    jq -r '(.workspaces // [.workspace] // []) | .[]? | select(.id) | "\(.id)\t\(.name // "")"' 2>/dev/null || true
+    jq -r '(.workspaces // [.workspace] // []) | .[]? | select(.id) |
+      select(.id | test("[[:cntrl:]]") | not) |
+      (.name // "" | if test("[[:cntrl:]]") then "" else . end) as $name |
+      "\(.id)\t\($name)"' 2>/dev/null || true
   elif command -v python3 >/dev/null 2>&1; then
     python3 -c 'import json,sys
 try:
@@ -398,8 +405,9 @@ ws=d.get("workspaces") or d.get("workspace") or []
 if isinstance(ws, dict):
     ws=[ws]
 for w in ws:
-    if isinstance(w, dict) and w.get("id"):
-        print("%s\t%s" % (w["id"], w.get("name") or ""))' 2>/dev/null || true
+    if isinstance(w, dict) and w.get("id") and str(w["id"]).isprintable():
+        name=w.get("name") or ""
+        print("%s\t%s" % (w["id"], name if name.isprintable() else ""))' 2>/dev/null || true
   fi
 }
 
@@ -491,7 +499,7 @@ select_workspace() {
   SELECTED_WORKSPACE_ID=""; SELECTED_WORKSPACE_NAME=""
 
   if [ -n "$selector" ]; then
-    match="$(printf '%s\n' "$workspace_rows" | awk -F '\t' -v q="$selector" 'tolower($1)==tolower(q) || tolower($2)==tolower(q) {print}')"
+    match="$(printf '%s\n' "$workspace_rows" | BEAM_QUERY="$selector" awk -F '\t' 'BEGIN {q=tolower(ENVIRON["BEAM_QUERY"])} tolower($1)==q || tolower($2)==q {print}')"
     match_count=0; [ -n "$match" ] && match_count="$(printf '%s\n' "$match" | grep -c .)"
     [ "$match_count" -eq 1 ] || return 4
     SELECTED_WORKSPACE_ID="$(printf '%s' "$match" | cut -f1)"
@@ -888,16 +896,23 @@ lock_session_context() {
   [ "$(file_value "$SESSION_FILE" BEAM_SESSION_LOCKED 2>/dev/null || printf '0')" = "1" ] && return 0
   write_session "$ACTIVE_INSTANCE_ID" \
     "$(file_value "$SESSION_FILE" BEAM_WORKSPACE_ID 2>/dev/null || true)" \
-    "$(file_value "$SESSION_FILE" BEAM_WORKSPACE_NAME 2>/dev/null || true)" 1
+    "$(file_value "$SESSION_FILE" BEAM_WORKSPACE_NAME 2>/dev/null || true)" 1 \
+    "$(file_value "$SESSION_FILE" BEAM_ACCOUNT_ID 2>/dev/null || true)"
 }
 
+scope_pinned=0
+selection_id=""
 prepare_scoped_session() {
   require_instance_checkout
   lock_session_context
   if [ -n "$ACTIVE_INSTANCE_ID" ]; then
-    workspace_name="$(file_value "$SESSION_FILE" BEAM_WORKSPACE_NAME 2>/dev/null || true)"
-    workspace_id="$(read_workspace 2>/dev/null || true)"
-    printf 'Beam context: %s / %s\n' "$ACTIVE_INSTANCE_NAME" "${workspace_name:-${workspace_id:-not selected}}" >&2
+    # Read one atomic checkout for every step, including draft check followed by POST.
+    snapshot="$(cat "$SESSION_FILE" 2>/dev/null || true)"
+    scoped_workspace="$(printf '%s\n' "$snapshot" | sed -n 's/^BEAM_WORKSPACE_ID=//p')"
+    workspace_name="$(printf '%s\n' "$snapshot" | sed -n 's/^BEAM_WORKSPACE_NAME=//p')"
+    selection_id="$(printf '%s\n' "$snapshot" | sed -n 's/^BEAM_SELECTION_ID=//p')"
+    scope_pinned=1
+    printf 'Beam context: %s / %s\n' "$ACTIVE_INSTANCE_NAME" "${workspace_name:-${scoped_workspace:-not selected}}" >&2
   fi
 }
 
@@ -971,6 +986,13 @@ cmd_instance() {
   printf 'Add another: beam login <instance>\n' >&2
 }
 
+verify_checkout_account() {
+  key="$(read_key)" || die "auth_missing" "the saved key for $ACTIVE_INSTANCE_NAME is missing — run: beam login --replace" 3
+  if user_profile="$(verify_key "$key")"; then return 0; else rc=$?; fi
+  [ "$rc" -eq 3 ] && die "auth_invalid" "the saved key for $ACTIVE_INSTANCE_NAME was rejected — run: beam login --replace" 3
+  die "network_error" "could not reach $ACTIVE_INSTANCE_NAME; this session was not changed" 5
+}
+
 cmd_checkout() {
   if [ "${BEAM_MANAGED_CONTEXT:-}" = "1" ]; then
     [ $# -eq 0 ] || die "managed_context_locked" "the host owns this session's Beam target" 2
@@ -1034,15 +1056,11 @@ cmd_checkout() {
       cmd_checkout
       return 0
     fi
-    [ -z "$current_ws" ] || die "session_locked" "this session is locked to its current Beam workspace. Start a new session to use another workspace." 2
+    [ -z "$current_ws" ] || die "session_locked" "checkout keeps the current workspace. To change it explicitly, run: beam workspace switch <name-or-id>" 2
   fi
 
   activate_profile_file "$profile"
-  key="$(read_key)" || die "auth_missing" "the saved key for $ACTIVE_INSTANCE_NAME is missing — run: beam login --replace" 3
-  if user_profile="$(verify_key "$key")"; then :; else
-    rc=$?; [ "$rc" -eq 3 ] && die "auth_invalid" "the saved key for $ACTIVE_INSTANCE_NAME was rejected — run: beam login --replace" 3
-    die "network_error" "could not reach $ACTIVE_INSTANCE_NAME; this session was not changed" 5
-  fi
+  verify_checkout_account
 
   if select_workspace "$user_profile" "$workspace_selector" "$previous_workspace"; then select_rc=0; else select_rc=$?; fi
   if [ "$select_rc" -eq 4 ]; then die "workspace_not_found" "choose one workspace available in $ACTIVE_INSTANCE_NAME" 2; fi
@@ -1069,7 +1087,7 @@ cmd_checkout() {
   workspace="$SELECTED_WORKSPACE_ID"; workspace_name="$SELECTED_WORKSPACE_NAME"
 
   write_profile "$ACTIVE_INSTANCE_ID" "$ACTIVE_INSTANCE_NAME" "$API_BASE" "$MCP_URL" "$key" "$workspace" "$workspace_name" "$APP_URL" "$(file_value "$profile" BEAM_CONNECT 2>/dev/null || true)"
-  write_session "$ACTIVE_INSTANCE_ID" "$workspace" "$workspace_name" 1
+  write_session "$ACTIVE_INSTANCE_ID" "$workspace" "$workspace_name" 1 "$(printf '%s' "$user_profile" | extract_user_id)"
   printf '{"ok":true,"instanceId":"%s","instanceName":"%s","workspaceId":"%s","workspaceName":%s,"locked":%s}\n' \
     "$ACTIVE_INSTANCE_ID" "$ACTIVE_INSTANCE_NAME" "$workspace" "$(if [ -n "$workspace_name" ]; then json_quote "$workspace_name"; else printf null; fi)" \
     true
@@ -1094,6 +1112,8 @@ Usage:
                              choose one instance + workspace for this session
   beam whoami [--raw]          compact identity summary (use --raw only when needed)
   beam workspace [ID]        show/set current workspace
+  beam workspace switch <name-or-id>
+                             change only this chat's workspace on the current instance
   beam workspace list [q]    list/search your workspaces (filter by name or id)
   beam workspace create <name> [--domain domain] [--icon-src url]
                               create a workspace; it does not change the current workspace
@@ -1283,7 +1303,9 @@ login_save() {
 
   write_profile "$DETECTED_INSTANCE_ID" "$DETECTED_INSTANCE_NAME" "$DETECTED_API_URL" "$DETECTED_MCP_URL" "$key" "$SELECTED_WORKSPACE_ID" "$SELECTED_WORKSPACE_NAME" "$DETECTED_APP_URL" "$connect"
   if [ "$current_locked" != "1" ] || [ "$current_instance" = "$DETECTED_INSTANCE_ID" ]; then
-    write_session "$DETECTED_INSTANCE_ID" "$SELECTED_WORKSPACE_ID" "$SELECTED_WORKSPACE_NAME" "$(if [ -n "$SELECTED_WORKSPACE_ID" ]; then printf 1; else printf 0; fi)"
+    write_session "$DETECTED_INSTANCE_ID" "$SELECTED_WORKSPACE_ID" "$SELECTED_WORKSPACE_NAME" \
+      "$(if [ -n "$SELECTED_WORKSPACE_ID" ]; then printf 1; else printf 0; fi)" \
+      "$(printf '%s' "$DETECTED_PROFILE" | extract_user_id)"
     activate_profile_file "$target_profile"
   fi
   emit_event auth_ok
@@ -1545,7 +1567,49 @@ cmd_whoami() {
   fi
 }
 
+cmd_workspace_switch() {
+  [ "$#" -eq 1 ] && [ -n "${1:-}" ] || die "validation_error" "usage: beam workspace switch <name-or-id>" 2
+  require_instance_checkout
+  before="$(cat "$SESSION_FILE" 2>/dev/null || true)"
+  current_ws="$(read_workspace 2>/dev/null || true)"
+  if [ -z "$ACTIVE_INSTANCE_ID" ] || [ -z "$current_ws" ] ||
+     [ "$(file_value "$SESSION_FILE" BEAM_SESSION_LOCKED 2>/dev/null || true)" != 1 ]; then
+    die "checkout_required" "select an instance and workspace first with: beam checkout <instance> <workspace>" 2
+  fi
+
+  # Resolve against fresh membership on this instance, without the old workspace header.
+  verify_checkout_account
+  owner="$(file_value "$SESSION_FILE" BEAM_ACCOUNT_ID 2>/dev/null || true)"
+  account="$(printf '%s' "$user_profile" | extract_user_id 2>/dev/null || true)"
+  if [ -z "$account" ] || { [ -n "$owner" ] && [ "$account" != "$owner" ]; }; then
+    die "account_changed" "the original Beam account could not be verified. Check beam whoami before continuing." 2
+  fi
+  # Older checkouts have no account binding. Require an explicit selection of
+  # the current workspace by ID before accepting a different destination.
+  if [ -z "$owner" ] && [ "$1" != "$current_ws" ]; then
+    die "checkout_required" "verify the signed-in account with beam whoami, then confirm this older checkout with: beam workspace switch $current_ws" 2
+  fi
+  if ! select_workspace "$user_profile" "$1" ""; then
+    [ "$match_count" -le 1 ] || die "workspace_ambiguous" "multiple workspaces match. Use the exact workspace ID." 2
+    die "workspace_not_found" "no accessible workspace matches that name or ID on $ACTIVE_INSTANCE_NAME" 2
+  fi
+  if [ "$before" != "$(cat "$SESSION_FILE" 2>/dev/null || true)" ] || [ "$key" != "$(read_key 2>/dev/null || true)" ]; then
+    die "checkout_changed" "the checkout changed during verification. Check the current target with: beam checkout" 2
+  fi
+  # Never update the shared instance profile or another conversation's default.
+  current_name="$(file_value "$SESSION_FILE" BEAM_WORKSPACE_NAME 2>/dev/null || true)"
+  if [ -z "$owner" ] || [ "$SELECTED_WORKSPACE_ID" != "$current_ws" ] || [ "$SELECTED_WORKSPACE_NAME" != "$current_name" ]; then
+    write_session "$ACTIVE_INSTANCE_ID" "$SELECTED_WORKSPACE_ID" "$SELECTED_WORKSPACE_NAME" 1 "$account"
+  fi
+  cmd_checkout
+}
+
 cmd_workspace() {
+  if [ "${1:-}" = "switch" ]; then
+    shift
+    cmd_workspace_switch "$@"
+    return
+  fi
   if [ "${1:-}" = "create" ]; then
     shift
     cmd_workspace_create "$@"
@@ -1639,7 +1703,7 @@ cmd_agents_list() {
   printf '%s\n' "$resp"
   if printf '%s' "$resp" | json_collection_empty; then
     ws="$(read_workspace 2>/dev/null || true)"
-    printf 'No agents found in workspace %s. To check another workspace, start a new session.\n' "$ws" >&2
+    printf 'No agents found in workspace %s.\n' "$ws" >&2
   fi
 }
 
@@ -1650,7 +1714,7 @@ cmd_agents_get() {
   if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
   if [ "$rc" -eq 4 ]; then
     ws="$(read_workspace 2>/dev/null || true)"
-    die "agent_not_found" "agent $id was not found in workspace $ws. To check another workspace, start a new session." 2
+    die "agent_not_found" "agent $id was not found in workspace $ws." 2
   fi
   if [ "$rc" -eq 5 ]; then die "network_error" "agents get failed (network/timeout)" 5; fi
   printf '%s\n' "$resp"
@@ -1771,6 +1835,7 @@ cmd_agent_builder() {
   if [ -n "$ws" ]; then export BEAM_WORKSPACE_ID="$ws"; fi
   BEAM_APP_URL="${APP_URL:-$(app_url_from_api "$API_BASE")}"
   export BEAM_APP_URL BEAM_SESSION_ID="$SESSION_ID" BEAM_CONFIG_DIR="$CONFIG_DIR"
+  export BEAM_SELECTION_ID="$selection_id"
   exec python3 "$builder" "$@"
 }
 
@@ -3029,7 +3094,7 @@ cmd_setup() {
     previous_workspace="$(read_workspace 2>/dev/null || true)"
     resolve_workspace_from_profile "$profile" "$previous_workspace" 0
     if [ "$previous_workspace" != "$resolved_workspace" ]; then
-      write_creds "$key" "$resolved_workspace"
+      write_creds "$key" "$resolved_workspace" "$(printf '%s' "$profile" | extract_user_id)"
     fi
     ws="$resolved_workspace"
     ws_name="$resolved_workspace_name"

@@ -66,18 +66,16 @@ Instance and workspace choice happen per coding-agent conversation:
 1. If only one instance is saved, use it and select a workspace.
 2. If multiple instances are saved, let the user choose one or add another.
 3. Let the user choose an existing workspace or create one in the selected instance.
-4. State the selected instance and workspace before work begins. Checkout locks
-   immediately; use a new conversation to work elsewhere.
+4. State the selected instance and workspace before work begins. Checkout pins
+   the workspace until the user explicitly requests a switch.
 
 Do not list every workspace automatically: accounts can have thousands. If the user asks to see them, use `beam workspace list <search>` to narrow by name or ID; the CLI shows a bounded set of matches.
 
 If an agent or resource is missing, do not search or switch silently. Name the
-current context and offer to continue in a new conversation:
-
-```bash
-beam instance list
-beam checkout <instance> [workspace]
-```
+current context. For an explicit request to change workspaces on the same
+instance in a standalone CLI conversation, follow the Beam skill's
+`get-oriented.md` playbook for `beam workspace switch <name-or-id>`. Use a new
+conversation to change instances or move a managed or MCP target.
 
 ### 4 · Confirm
 Once a workspace is selected, first send the exact four-line checklist printed by

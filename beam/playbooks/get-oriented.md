@@ -12,14 +12,18 @@
 
 ## What you need first
 
-- A session checkout (see the brief). The instance and workspace it picks are locked
-  for this conversation.
+- A session checkout (see the brief). It stays pinned until an explicit switch.
 
 ## Steps
 
 1. Read the signed-in user and current workspace with `user.current`.
-2. If the user wants another workspace, explain that it needs a new conversation,
-   started with `beam checkout <instance> [workspace]`. Never switch this one.
+2. Switch only on a direct request from the user. For a standalone CLI checkout
+   on the same instance, finish or reconcile pending operations first. Run
+   `beam workspace switch "<exact name or ID>"`, then confirm with `beam checkout`
+   and show the session-ready block before continuing. Reset the working context
+   for agents, tasks, drafts, connections and approvals. If the switch fails,
+   stop the requested work and name the current workspace. For another instance,
+   a host-managed session or an MCP conversation, start a new conversation.
 3. List agents with `agent.list` when the question is about agents. Group or filter
    by what was asked; report the total.
 4. To create a workspace, run `workspace.create` with the exact name (and domain or
@@ -32,12 +36,17 @@
 - `workspace.create`: confirm the exact name before creating; a workspace is
   visible to the account and is not deleted from here.
 - If more than one workspace matches a name, ask which one.
+- An older checkout may need a one-time account check. Run `beam whoami`
+  and ask the user to confirm the displayed account and current workspace.
+  Only after confirmation, select the current workspace by ID as instructed
+  and retry the requested switch. If the account changed, stop.
 
 ## Done when
 
 - The answer names the workspace it came from.
 - After `workspace.create`, `user.current` shows the new workspace in the list, and
-  the user is told whether they want to switch to it.
+   the original checkout remains active. Offer to switch unless the user already
+   requested the switch, in which case use the returned ID in step 2.
 
 ## If it goes wrong
 

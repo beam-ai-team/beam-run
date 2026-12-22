@@ -211,6 +211,14 @@ class DraftSetup(unittest.TestCase):
         with patch.object(beam.time, "time", return_value=beam.time.time() + 601):
             self.require_confirmation(token)
 
+    def test_returning_to_the_same_workspace_requires_a_new_confirmation(self):
+        self.bind_live()
+        with patch.dict(os.environ, {"BEAM_SELECTION_ID": "first-visit"}):
+            token = self.require_confirmation()["confirmationToken"]
+        with patch.dict(os.environ, {"BEAM_SELECTION_ID": "second-visit"}):
+            replacement = self.require_confirmation(token)["confirmationToken"]
+            self.assertEqual(self.check_draft(replacement)["graphId"], "draft")
+
     def test_managed_confirmation_scoped_and_verifiable_without_local_files(self):
         self.bind_live()
         os.environ["BEAM_MANAGED_CONTEXT"] = "1"

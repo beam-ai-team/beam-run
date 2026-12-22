@@ -35,10 +35,11 @@ with tempfile.TemporaryDirectory(prefix="beam-response-") as tmp:
             encoding="utf-8",
         )
 
-    assert_copy(beam.context_text(beam.load_context()), "Paste a Beam workspace URL")
-    assert_copy(beam.context_text(beam.load_context()), "Enter the API key in the hidden prompt")
-    assert_copy(beam.context_text(beam.load_context()), "Select or create a workspace")
-    print("ok  first connection: URL → hidden key → workspace")
+    setup = beam.context_text(beam.load_context())
+    assert_copy(setup, "beam login <instance>")
+    assert_copy(setup, "Connect link")
+    assert_copy(setup, "ask which one to use")
+    print("ok  first connection: instance → browser sign-in → workspace")
 
     profile("app", "Beam App", "app-key")
     assert_copy(beam.context_text(beam.load_context()), "Which workspace would you like to use?")

@@ -35,6 +35,20 @@ done
 if printf '%s' "$url" | grep -q '/v2/user/me'; then
   case "$url|$key" in
     https://api.beamstudio.ai/*\|prod-key)
+      case "${TEST_MEMBERSHIP:-}" in
+        denied) printf '{}' > "$out"; printf 401; exit 0 ;;
+        offline) exit 7 ;;
+        changed-account)
+          printf '%s' '{"id":"other","workspaces":[{"id":"prod-a","name":"Alpha"},{"id":"prod-b","name":"Beta"}]}' > "$out"; printf 200; exit 0 ;;
+        renamed)
+          printf '%s' '{"id":"u","workspaces":[{"id":"prod-b","name":"Beta Team"}]}' > "$out"; printf 200; exit 0 ;;
+        multiline)
+          printf '%s' '{"id":"u","workspaces":[{"id":"prod-a","name":"Alpha\nTeam"},{"id":"prod-b","name":"Beta"}]}' > "$out"; printf 200; exit 0 ;;
+        duplicate)
+          printf '%s' '{"id":"u","workspaces":[{"id":"prod-a","name":"Alpha"},{"id":"prod-b","name":"Beta"},{"id":"prod-c","name":"ALPHA"}]}' > "$out"; printf 200; exit 0 ;;
+        revoked)
+          printf '%s' '{"id":"u","workspaces":[{"id":"prod-b","name":"Beta"}]}' > "$out"; printf 200; exit 0 ;;
+      esac
       printf '%s' '{"id":"u","workspaces":[{"id":"prod-a","name":"Alpha"},{"id":"prod-b","name":"Beta"}]}' > "$out"; printf 200 ;;
     https://api.enterprise.beamstudio.ai/*\|enterprise-key)
       printf '%s' '{"id":"u","workspaces":[{"id":"ent-a","name":"Enterprise Demo"}]}' > "$out"; printf 200 ;;
@@ -79,6 +93,63 @@ run BEAM_SESSION_ID=another-login BEAM_WORKSPACE_URL=https://app.enterprise.beam
 run BEAM_SESSION_ID=region-login BEAM_WORKSPACE_URL=https://app.anz.beam.ai/anz-a/agents BEAM_API_KEY=anz-key sh "$BEAM" login >/dev/null 2>&1 || fail "regional login"
 if [ ! -f "$tmp/config/instances/anz" ] || ! grep -q 'BEAM_INSTANCE_NAME=Beam ANZ' "$tmp/config/instances/anz"; then fail "regional profile was not derived dynamically"; fi
 ok "workspace URLs resolve instances dynamically and duplicates fail safely"
+
+printf '\n=== explicit workspace switching ===\n'
+in_chat() { run BEAM_SESSION_ID= CODEX_THREAD_ID=switch-chat "$@"; }
+in_chat sh "$BEAM" checkout app Alpha >/dev/null 2>&1 || fail "initial checkout"
+run BEAM_SESSION_ID=other-chat sh "$BEAM" checkout app Alpha >/dev/null 2>&1 || fail "parallel checkout"
+cp "$tmp/config/instances/app" "$tmp/profile-before"
+selection() { sed -n 's/^BEAM_SELECTION_ID=//p' "$tmp/config/sessions/switch-chat"; }
+first_selection="$(selection)"
+in_chat sh "$BEAM" agents list >/dev/null || fail "initial scoped read"
+switched="$(in_chat sh "$BEAM" workspace switch bEtA)" || fail "explicit switch by full name after scoped work"
+printf '%s' "$switched" | grep -q '"workspaceId":"prod-b".*"Beta"' || fail "switch did not identify Beta"
+in_chat sh "$BEAM" checkout | grep -q '"workspaceId":"prod-b".*"locked":1' || fail "new workspace did not stay locked"
+in_chat sh "$BEAM" agents list >/dev/null || fail "read after switch"
+tail -1 "$tmp/requests" | grep -q 'api.beamstudio.ai.*prod-b.*prod-key' || fail "request missed new workspace"
+run BEAM_SESSION_ID=other-chat sh "$BEAM" workspace | grep -q '"prod-a"' || fail "switch changed another chat"
+cmp -s "$tmp/profile-before" "$tmp/config/instances/app" || fail "switch rewrote the shared profile"
+ok "explicit switch changes only this chat and its subsequent requests"
+beta_selection="$(selection)"
+in_chat sh "$BEAM" workspace switch prod-b >/dev/null || fail "repeat selection"
+[ -n "$beta_selection" ] && [ "$(selection)" = "$beta_selection" ] || fail "repeat selection reset approvals"
+
+reject_switch() {
+  expected="$1"; shift
+  if in_chat "$@" >/dev/null 2>&1; then rc=0; else rc=$?; fi
+  [ "$rc" -eq "$expected" ] || fail "expected exit $expected, got $rc for $*"
+  in_chat sh "$BEAM" checkout | grep -q '"workspaceId":"prod-b".*"locked":1' || fail "failed switch changed checkout"
+}
+reject_switch 2 sh "$BEAM" checkout app Alpha
+reject_switch 2 sh "$BEAM" checkout enterprise
+reject_switch 2 sh "$BEAM" workspace switch
+reject_switch 2 sh "$BEAM" workspace switch Alpha extra
+reject_switch 2 sh "$BEAM" workspace switch Alp
+reject_switch 2 sh "$BEAM" workspace switch ent-a
+reject_switch 2 TEST_MEMBERSHIP=duplicate sh "$BEAM" workspace switch Alpha
+reject_switch 2 TEST_MEMBERSHIP=changed-account sh "$BEAM" workspace switch Alpha
+reject_switch 2 TEST_MEMBERSHIP=multiline sh "$BEAM" workspace switch Alpha
+reject_switch 2 TEST_MEMBERSHIP=revoked sh "$BEAM" workspace switch prod-a
+reject_switch 3 TEST_MEMBERSHIP=denied sh "$BEAM" workspace switch prod-a
+reject_switch 5 TEST_MEMBERSHIP=offline sh "$BEAM" workspace switch prod-a
+reject_switch 2 BEAM_MANAGED_CONTEXT=1 BEAM_SESSION_ID=switch-chat BEAM_API_KEY=prod-key \
+  BEAM_API_URL=https://api.beamstudio.ai BEAM_WORKSPACE_ID=prod-b sh "$BEAM" workspace switch prod-a
+if run BEAM_SESSION_ID=unselected sh "$BEAM" workspace switch prod-b >/dev/null 2>&1; then fail "switch without checkout"; fi
+ok "only explicit switches to a unique accessible workspace on the current instance succeed"
+
+in_chat TEST_MEMBERSHIP=renamed sh "$BEAM" workspace switch prod-b | grep -q '"Beta Team"' || fail "stale name after workspace rename"
+grep -v '^BEAM_ACCOUNT_ID=' "$tmp/config/sessions/switch-chat" > "$tmp/config/sessions/older-cli"
+if run BEAM_SESSION_ID=older-cli sh "$BEAM" workspace switch Alpha >/dev/null 2>&1; then fail "unverified legacy account"; fi
+run BEAM_SESSION_ID=older-cli sh "$BEAM" workspace switch prod-b >/dev/null || fail "older checkout confirmation"
+run BEAM_SESSION_ID=older-cli sh "$BEAM" workspace switch Alpha >/dev/null || fail "switch after confirmation"
+ok "renames refresh and older checkouts require account confirmation"
+
+in_chat sh "$BEAM" workspace create 'Prospect Demo' >/dev/null || fail "create during checkout"
+in_chat sh "$BEAM" workspace | grep -q '"prod-b"' || fail "creation implicitly switched the chat"
+in_chat TEST_MEMBERSHIP=duplicate sh "$BEAM" workspace switch prod-a >/dev/null || fail "switch back by ID"
+in_chat sh "$BEAM" checkout | grep -q '"workspaceId":"prod-a".*"locked":1' || fail "switch back lost its lock"
+[ "$(selection)" != "$first_selection" ] && [ "$(selection)" != "$beta_selection" ] || fail "old draft approval scope reused"
+ok "creation leaves the chat in place and an ID resolves duplicate names"
 
 printf '\n=== structured session initialization ===\n'
 mkdir -p "$tmp/empty-config"
