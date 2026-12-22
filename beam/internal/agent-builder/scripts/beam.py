@@ -4808,6 +4808,8 @@ def build_parser():
 
 def _test_confirmation(api, scope, supplied):
     session = os.environ.get("BEAM_SESSION_ID")
+    if os.environ.get("BEAM_SELECTION_ID") and os.environ.get("BEAM_MANAGED_CONTEXT") != "1":
+        scope = [os.environ["BEAM_SELECTION_ID"], scope]
     fingerprint = hashlib.sha256(json.dumps([session, scope], sort_keys=True).encode()).digest()
     if os.environ.get("BEAM_MANAGED_CONTEXT") == "1":
         if not session:

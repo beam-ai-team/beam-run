@@ -54,7 +54,7 @@ Never call it a skill or narrate loading its instructions.
   Beam presents the instance selector and includes “Add another.”
 - Offer “Create new workspace” when asking for a workspace. Never dump the
   workspace list; ask for an exact name or use a narrow search when needed.
-- A successful checkout has a mandatory confirmation boundary. Before any agent
+- A successful checkout or explicit switch has a mandatory confirmation boundary. Before any agent
   lookup or other Beam operation, send this exact four-line block as its own
   user-facing message, using the names returned by checkout:
 
@@ -127,11 +127,14 @@ rule. If none can do it, say so plainly and link the relevant Beam page with a
 
 ## Standing rules
 
-- **Workspace.** The session checkout picks the instance and workspace, and once
-  scoped Beam work begins they are locked for this conversation. Never silently scan
-  or switch workspaces. A missing resource can mean the wrong workspace: name the
-  current one and explain that a different workspace needs a new conversation, using
-  `beam checkout <instance> [workspace]` there. Parallel conversations stay isolated.
+- **Workspace.** Never silently scan or switch workspaces. A missing resource
+  is a reason to name the current workspace and ask. Only a direct user request
+  can change the selection. For a standalone CLI conversation on the same
+  instance, follow `get-oriented.md` and use `beam workspace switch <name-or-id>`.
+  Treat project defaults as initial choices only. After a switch, discard prior
+  resource IDs, drafts and approvals from working context. Resolve targets again
+  and obtain fresh approval for actions that require it. Keep parallel chats
+  isolated. Use a new conversation for another instance or a managed or MCP target.
 - **Ids.** Never invent an id or pick one from a display name when more than one
   thing matches. Look it up, or ask.
 - **Transport.** In Codex, use the mapped CLI command for every action so the

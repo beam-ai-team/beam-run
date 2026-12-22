@@ -1,7 +1,7 @@
 # Testing Beam Run locally (dev)
 
 `v0.7.0`. `beam login <instance or workspace URL>` derives the instance, connects through the
-browser, then selects and locks one workspace for the session. See
+browser, then pins a workspace until an explicit CLI switch. See
 [`specs/browser-connect.md`](specs/browser-connect.md); the key flow it falls back to
 is in [`specs/api-key-login.md`](specs/api-key-login.md).
 
@@ -75,6 +75,8 @@ beam login --wait app        # repeat until it says connected
 beam whoami
 beam checkout          # choose and lock this session
 beam workspace list    # narrow by name or ID when needed
+beam workspace switch "QA"  # substitute an accessible workspace on this instance
+beam checkout          # confirm this conversation's new workspace
 beam agents list
 ```
 

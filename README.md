@@ -62,8 +62,21 @@ available at [Beam API docs](https://api.beamstudio.ai/public-docs).
 `beam login <instance>` (`app`, `staging`, `enterprise`, a region such as `anz`, or a workspace URL) selects Beam App, Beam Staging, Beam Enterprise, or Beam `{Region}`,
 prints a Connect link to approve in the browser (no API key to copy), and saves
 that connection locally. `beam logout` deletes the key in Beam. Each
-conversation checks out and locks one instance and workspace; parallel
-conversations can use different contexts without sharing active state.
+conversation has its own checkout. Ordinary commands keep using that workspace.
+
+### Switch workspaces in a CLI conversation
+
+After checkout, ask Beam to switch to an exact workspace name or ID, or run
+`beam workspace switch "QA"`. The CLI checks your access on the current instance,
+then shows the selected workspace. Duplicate names require an ID. If the check
+fails, the current workspace stays selected. Switching back works the same way.
+Older checkouts may ask you to verify your account with `beam whoami` and
+confirm the current workspace by ID once before switching.
+
+The switch affects only this conversation. Other conversations and the saved
+default stay as they were. Finish pending work first. Select resources again and
+confirm new actions in the destination. Changing instances or moving a managed
+or MCP conversation still requires a new conversation.
 
 ## Set up
 
