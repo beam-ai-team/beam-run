@@ -18,6 +18,12 @@
 
 ## Steps
 
+For a broken test connection, inspect `connection.health`. A missing active
+record can mean removal or expiry. Use the affected action's setupUrl for
+reauthorization. Never delete or replace a live account. After repair, check
+health again. If the binding still appears active, choose the new account
+with `connection.options` and confirm before `connection.set`.
+
 For all missing integrations, use `connection.plan` and work through the groups
 below in order. Recheck the plan after each group. In a local terminal the user
 can run `beam agent setup <agentId>` for interactive setup. Never pipe answers
@@ -96,6 +102,8 @@ the CLI in Codex). Re-read with the re-check action after a change.
 | `agent.get` | `getAgentGraph` | `beam agents get <agentId>` | no | — | Shows activeGraphId (live) and draftGraphId (unpublished). Report the model token exactly as returned. createdAt is the default start date for analytics. |
 | `agent.list` | `listAgents` | `beam agents list` | no | — | When more than one agent matches a name, ask which one; never pick by display name alone. |
 | `connection.authorize` | — | `beam connections authorize <agentId> <integrationId> [--resume <setupId>]` | no | — | Return the exact draft setup link or eligible accounts. Resume waits up to 30 seconds and checks the original workspace, draft and test actions. No binding or execution. Local CLI users may request --open on the first call. |
+| `connection.health` | — | `beam agent health <agentId>` | no | — | Inspect draft test bindings and saved Slack consent. Account status alone cannot verify provider permissions. |
+| `connection.options` | — | `beam connections options <agentId> --node <nodeId> [--tool <toolId>] \| --trigger <triggerId>` | no | — | Lists the active connections that can fill one slot. Pass --tool for an LLM-step tool. --mode defaults to test. |
 | `connection.plan` | — | `beam agent setup <agentId> --dry-run` | no | — | Group missing draft test actions by integration. This preview never opens a browser or writes connections. |
 | `connection.set` | — | `beam connections set <agentId> --node <nodeId> [--tool <toolId>] \| --trigger <triggerId> --mode live\|test --connection <connectionId> [--confirm-live\|--confirm-restart]` | always | `connection.summary` | Sends only the connection field (PATCH /agent-graphs/:agentId/nodes/:nodeId/connection) and re-reads it; input params and output examples are untouched and no empty connection is sent. --mode live changes the published agent: the first call explains and changes nothing; repeat with --confirm-live only after the user agrees. It also writes the same connection to the draft so the next publish keeps it, and says nextPublishReverts: true when it could not. Never suggest the live connection as a test connection. A trigger's test connection restarts test mode and resets runsUsed to 0: the first call explains and changes nothing; repeat with --confirm-restart only after the user agrees. A trigger's live connection is changed in Beam, not here. |
 | `connection.summary` | — | `beam connections summary <agentId> [--mode live\|test]` | no | — | One row per step tool, LLM-step tool, custom API tool, MCP integration and trigger, with liveConnection, testConnection, candidates, missing and nextStep, plus missingCount. Test mode runs the draft graph and test connections are read from the draft; live connections are read from the active (published) graph. integrationProviderId and --connection are a connection row id, not an integration id. |

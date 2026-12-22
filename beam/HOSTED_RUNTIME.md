@@ -17,6 +17,14 @@ Managed mode also forces a preview when the flag is omitted. Use the existing
 each `connection.set`. A successful preview only means the check completed.
 Inspect `status` and `firstRun.ready` before reporting readiness for Test Mode.
 
+Use `connection.health` for Beam metadata. `connection.check-slack` requires
+separate consent because provider rejection can disconnect a credential.
+Show the `testmode.preview` result before requesting approval for `task.first-test`.
+Forward the unchanged input and confirmationToken as `confirm` only after that
+approval. The host must consume the approval exactly once, including across
+workers, and reconcile uncertain submissions using the existing task list.
+A test approval never authorizes a Slack post or a live run.
+
 Managed mode never reads a local profile. Checkout is read-only and locked;
 login, logout, registration, local MCP and instance/workspace selection are
 unavailable. Credential values must remain outside command arguments, persistent

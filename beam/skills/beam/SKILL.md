@@ -105,7 +105,7 @@ consent state before any write, test, publish, approval or other external effect
 | Start a real run of a published agent | `run-an-agent.md` |
 | Chat with an agent: send a message, see its reply, keep the conversation going | `chat-with-an-agent.md` |
 | Try unpublished changes once, or test one step, without publishing (runs on live connections) | `test-a-draft.md` |
-| Turn test mode on or off, run a batch of test-mode runs (`beam test-mode run`), replay past tasks as test runs (`beam test-mode replay`), runs left, or which test or live connections are missing | `use-test-mode.md` |
+| Guide a first test, check Slack channel access, turn test mode on or off, run a batch of test-mode runs (`beam test-mode run`), replay past tasks as test runs (`beam test-mode replay`), runs left, or which test or live connections are missing | `use-test-mode.md` |
 | What ran, what failed and why — for one agent or across agents; counts by status | `find-out-what-happened.md` |
 | Retry, stop, cancel a wait, rate or delete runs | `retry-stop-or-clean-up-runs.md` |
 | Notifications; approve or reject a consent request; answer a question a run is waiting on | `clear-whats-waiting-on-me.md` |
@@ -113,7 +113,7 @@ consent state before any write, test, publish, approval or other external effect
 | Build a brand-new agent | `build-a-new-agent.md` |
 | Change an existing agent's flow: steps, prompts, inputs, routing, integrations, consent, model, triggers or webhook | `change-an-agents-flow.md` |
 | Make a draft live | `publish-a-draft.md` |
-| Set up all missing draft integrations, connect an app, resume browser authorization, check, rename, set default, remove or create integrations | `connect-or-fix-an-integration.md` |
+| Check connection health, reconnect or set up missing draft integrations, connect an app, resume browser authorization, check, rename, set default, remove or create integrations | `connect-or-fix-an-integration.md` |
 | Find a template, check what it needs, create an agent from it | `start-from-a-template.md` |
 | Agent name, description, starter prompts, enabled tools, sub-agents, memory files; delete an agent | `manage-agent-settings-and-files.md` |
 | Volume, success rate, score, run time, export; why a number moved | `check-how-an-agent-is-doing.md` |
