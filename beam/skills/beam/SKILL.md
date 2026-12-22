@@ -113,7 +113,7 @@ consent state before any write, test, publish, approval or other external effect
 | Build a brand-new agent | `build-a-new-agent.md` |
 | Change an existing agent's flow: steps, prompts, inputs, routing, integrations, consent, model, triggers or webhook | `change-an-agents-flow.md` |
 | Make a draft live | `publish-a-draft.md` |
-| Connect an app for a draft, resume browser authorization, check, rename, set default, remove or create integrations | `connect-or-fix-an-integration.md` |
+| Set up all missing draft integrations, connect an app, resume browser authorization, check, rename, set default, remove or create integrations | `connect-or-fix-an-integration.md` |
 | Find a template, check what it needs, create an agent from it | `start-from-a-template.md` |
 | Agent name, description, starter prompts, enabled tools, sub-agents, memory files; delete an agent | `manage-agent-settings-and-files.md` |
 | Volume, success rate, score, run time, export; why a number moved | `check-how-an-agent-is-doing.md` |

@@ -98,7 +98,25 @@ If an account is needed, follow the workspace link and finish authorization in
 your browser. Beam Run checks for the account automatically and asks you to
 confirm which test actions should use it. This does not run or publish the agent.
 
-For manual CLI use, get the integration ID from `firstRun.missing` and use the
+To set up all missing integrations for a draft in a local terminal, run
+
+```sh
+beam agent setup <agentId>
+```
+
+Beam groups missing actions by integration ID. If there is no eligible test
+account, it opens the workspace integration page, prints a fallback link and
+waits up to 90 seconds. Choose a numbered account and type `yes` for the
+listed actions. Check access in Beam if permissions are unavailable. Each
+confirmed group is saved separately. After cancellation or a timeout, rerun
+the command to pick up the remaining actions.
+
+Use `--dry-run` for a read-only preview. Managed hosts and redirected input
+also get a preview. Check `status` and `firstRun.ready` in the JSON result.
+Readiness covers manual Test Mode only. It does not install a bot, configure
+triggers, start a test, publish or send messages.
+
+For one integration, get the integration ID from `firstRun.missing` and use the
 setup ID returned by the second command for the third.
 
 ```sh

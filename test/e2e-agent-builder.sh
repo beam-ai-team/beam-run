@@ -282,6 +282,8 @@ assert module._readiness_report(saved)["ready"], module._readiness_report(saved)
 PY
 
 group "first-run draft setup and approval checks"
+"$BEAM" agent setup --help 2>&1 | grep -q -- '--dry-run' && ok "guided setup supports preview" || bad "missing setup CLI"
+if "$BEAM" agent setup agent --mode live >/dev/null 2>&1; then bad "setup allows live mode"; else ok "setup rejects live mode"; fi
 python3 "$ROOT/test/test_first_run.py" && ok "draft setup and approval checks" || bad "first-run regression"
 
 group "MCP attachment preserves complete prompt-node configuration"
