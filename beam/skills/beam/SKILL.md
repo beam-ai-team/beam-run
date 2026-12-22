@@ -192,8 +192,8 @@ CLI and its own sign-in; the playbooks and action list above do not cover it. Ru
 the Beam session or `beam login`.
 
 - Exit 3 means sign in: run `beam discovery login`, give the user the link it returns,
-  then repeat `beam discovery login --wait` every few seconds until it says
-  `signed_in`. Never loop on `login` itself.
+  then repeat the `discovery login --wait` command it printed, exactly as printed but
+  through `beam`, every few seconds until it says `signed_in`. Never loop on `login` itself.
 - `sandbox_blocked`: Discovery keeps its sign-in outside the project, so a sandbox
   refuses it. Re-run the same command with escalated permissions. If the local
   listener is still refused, use `beam discovery login --paste`, have the user paste
