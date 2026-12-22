@@ -1113,6 +1113,8 @@ Usage:
                              start test-mode runs (test mode must be on; each uses one run)
   beam test-mode replay <agentId> --task <taskId> [--task <taskId>...] | --tasks-file <file.json> [--dry-run]
                              replay past tasks' stored inputs as test-mode runs (--dry-run starts nothing)
+  beam agent setup <agentId> [--dry-run]
+                             guide test connection setup in a terminal, or preview without writes
   beam connections summary <agentId> [--mode live|test]
   beam connections authorize <agentId> <integrationId> [--open] [--resume <setupId>]
                              open or share the draft setup link, then wait for an account (no writes)
@@ -3189,6 +3191,11 @@ main() {
         start|stop|status|run|replay) cmd_agent_builder "test-mode-$sub" "$@" ;;
         *) die "validation_error" "usage: beam test-mode <start|stop|status|run|replay> <agentId>" 2 ;;
       esac ;;
+    agent)
+      [ "${1:-}" = setup ] || die "validation_error" "usage: beam agent setup <agentId> [--dry-run]" 2
+      shift
+      prepare_scoped_session
+      cmd_agent_builder agent-setup "$@" ;;
     connections)
       prepare_scoped_session
       sub="${1:-}"; shift || true

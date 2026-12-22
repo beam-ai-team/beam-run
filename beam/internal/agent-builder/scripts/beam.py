@@ -3805,9 +3805,9 @@ def _connection_sources(api, agent_id):
     return {"live": live, "test": draft}, triggers, live_ids
 
 
-def _connection_context(api, agent_id):
+def _connection_context(api, agent_id, *, strict=False):
     graphs, triggers, live_ids = _connection_sources(api, agent_id)
-    connections = _active_connections(api)
+    connections = _active_connections(api, for_authorization=strict)
     for connection in connections.values():
         connection["isLive"] = connection["id"] in live_ids
     return graphs, triggers, connections
@@ -3819,15 +3819,18 @@ def _test_rows(agent_id, draft, connections, graph_id=None):
     return _graph_rows(agent_id, "test", draft, connections)
 
 
-def _draft_setup(api, agent_id, graph_id, graph_ready):
+def _draft_setup(api, agent_id, graph_id, graph_ready, *, strict=False):
     """Test-mode prerequisites for manual inputs. Trigger bindings belong to automatic runs."""
     setup = {"mode": "test-mode", "graphId": graph_id, "graphReady": graph_ready,
              "connectionsReady": None, "ready": False, "missing": []}
     try:
         if not graph_id:
             raise BeamError("Draft unavailable")
-        graphs, _, connections = _connection_context(api, agent_id)
+        graphs, _, connections = _connection_context(api, agent_id, strict=strict)
         rows = _test_rows(agent_id, graphs["test"], connections, graph_id)
+        if strict:
+            setup["setupIds"] = {key: _authorization_snapshot(api, agent_id, key, graphs)[0]
+                                 for key in {r["integrationId"] for r in rows if r["missing"]}}
         setup["approvals"] = [{k: row[k] for k in ("nodeId", "toolId", "toolName", "requiresConsent") if k in row}
                               for row in rows]
     except BeamError:
@@ -3894,6 +3897,10 @@ def _modes(value):
 def _authorization_target(api, agent_id, integration_id):
     """Pin the original test actions without saving credentials or browser state."""
     graphs, _, live_ids = _connection_sources(api, agent_id)
+    return (*_authorization_snapshot(api, agent_id, integration_id, graphs), live_ids)
+
+
+def _authorization_snapshot(api, agent_id, integration_id, graphs, *, binding=None):
     graph = graphs["test"]
     if not graph or graph.get("isActive") or graph["id"] == (graphs["live"] or {}).get("id"):
         raise BeamError("Could not verify the current draft.", code="validation_error")
@@ -3912,6 +3919,11 @@ def _authorization_target(api, agent_id, integration_id):
                         "requiresConsent": tool.get("requiresConsent"),
                         "liveId": tool.get("integrationProviderId"),
                         "testId": tool.get("testIntegrationProviderId")})
+    if binding:
+        node, tool, account = binding
+        for action in actions:
+            if (action["nodeId"], action["toolId"]) == (node, tool):
+                action["testId"] = account
     actions.sort(key=lambda a: (a["nodeId"], a["toolId"] or ""))
     # A downstream approval (e.g. Slack posting) must also survive the handoff.
     approvals = sorted((n.get("id"), (n.get("toolConfiguration") or {}).get("requiresConsent"))
@@ -3920,7 +3932,17 @@ def _authorization_target(api, agent_id, integration_id):
                             for r in rows if r.get("toolId")))
     context = [api.base, api.workspace_id, agent_id, draft_id, "test", integration_id, actions, approvals]
     setup_id = hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
-    return setup_id, draft_id, actions, live_ids
+    return setup_id, draft_id, actions
+
+
+def _review_accounts(eligible, integration):
+    choices = _candidates(eligible, integration)
+    for choice in choices:
+        raw = eligible[choice["id"]]["scopes"]
+        # Only return an explicit list of scope names, never credential metadata.
+        choice["scopes"] = (raw if isinstance(raw, list)
+                            and all(isinstance(s, str) for s in raw) else None)
+    return choices
 
 
 def cmd_connections_authorize(api, args):
@@ -3929,7 +3951,8 @@ def cmd_connections_authorize(api, args):
     if not all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", v) for v in (agent, integration)):
         raise BeamError("Use the exact agent and integration IDs.", code="validation_error")
     setup_id, draft_id, actions, live_ids = _authorization_target(api, agent, integration)
-    if args.resume is not None and args.resume != setup_id:
+    expected = args.resume if args.resume is not None else getattr(args, "expected_setup_id", None)
+    if expected is not None and expected != setup_id:
         raise BeamError("The workspace or draft actions changed. Start setup again.",
                         code="validation_error")
     url = _integration_url(api, integration)
@@ -3955,12 +3978,7 @@ def cmd_connections_authorize(api, args):
     if not report["actions"]:
         return {**report, "status": "already_bound", "nextStep": f"beam agent-builder readiness {agent}"}
     if eligible:
-        choices = _candidates(eligible, integration)
-        for choice in choices:
-            raw = eligible[choice["id"]]["scopes"]
-            # Only return an explicit list of scope names, never credential metadata.
-            choice["scopes"] = (raw if isinstance(raw, list)
-                                and all(isinstance(s, str) for s in raw) else None)
+        choices = _review_accounts(eligible, integration)
         return {**report, "status": "review_account", "accounts": choices,
                 "nextStep": "Confirm the account, permissions and draft actions before binding in test mode."}
     if not url:
@@ -3973,6 +3991,125 @@ def cmd_connections_authorize(api, args):
             pass  # The copyable link is also the fallback on a headless machine.
     return {**report, "status": "timed_out" if args.resume else "authorization_required",
             "nextStep": f"beam connections authorize {agent} {integration} --resume {setup_id}"}
+
+
+def _setup_plan(api, agent):
+    report = evaluate_agent_readiness(api, agent)
+    first = _draft_setup(api, agent, report["graphId"], report["ready"], strict=True)
+    groups = {}
+    setup_ids = first.pop("setupIds", {})
+    for row in first["missing"]:
+        key = row["integrationId"]
+        group = groups.setdefault(key, {"integrationId": key, "setupId": setup_ids[key], "name": row["integrationName"],
+                                        "setupUrl": _integration_url(api, key), "actions": []})
+        group["actions"].append({k: row[k] for k in ("nodeId", "toolId", "toolName") if k in row})
+    return {"agentId": agent, "workspaceId": api.workspace_id, "firstRun": first,
+            "groups": list(groups.values()), "status": "ready" if first["ready"] else
+            "review_required" if groups and first["graphReady"] else "blocked"}
+
+
+def _choose_test_account(report):
+    """Prompts belong on stderr so stdout stays a single JSON document."""
+    def ask(text):
+        print(text, file=sys.stderr, end="", flush=True)
+        return input().strip()
+
+    for action in report["actions"]:
+        name = action["toolName"] or action["function"] or action["nodeId"]
+        target = action["nodeId"] + ("/" + action["toolId"] if action["toolId"] else "")
+        print(f"  {ascii(name)} ({ascii(target)})  requiresConsent={action['requiresConsent']!r}",
+              file=sys.stderr)
+    for i, account in enumerate(report["accounts"], 1):
+        scopes = ascii(account["scopes"]) if account["scopes"] else "unknown, check access in Beam"
+        print(f"  {i}. {ascii(account['name'] or 'Unnamed')} ({ascii(account['id'])})  Permissions: {scopes}",
+              file=sys.stderr)
+    choice = ask("Choose a test account by number, or press Enter to cancel: ")
+    if choice not in {str(n) for n in range(1, len(report["accounts"]) + 1)}:
+        return None
+    account = report["accounts"][int(choice) - 1]
+    if ask(f"Bind {ascii(account['id'])} to the listed draft actions in Test Mode? Type yes to confirm: ") == "yes":
+        return account
+
+
+def _bind_setup_group(api, report, account, updated):
+    """Check the reviewed snapshot before each PATCH, allowing only our own prior edits."""
+    agent, integration = report["agentId"], report["integrationId"]
+    expected = report["setupId"]
+    for action in report["actions"]:
+        graphs, _, live_ids = _connection_sources(api, agent)
+        current, _, _ = _authorization_snapshot(api, agent, integration, graphs)
+        connections = _active_connections(api, for_authorization=True)
+        eligible = {k: v for k, v in connections.items()
+                    if k not in live_ids and v["integrationId"] == integration}
+        if (current != expected or account not in _review_accounts(eligible, integration)
+                or action["testId"] in eligible):
+            raise BeamError("The draft or account changed. Review setup again.", code="validation_error")
+        node, tool = action["nodeId"], action["toolId"]
+        args = argparse.Namespace(agent_id=agent, node=node, tool=tool, mode="test", connection=account["id"])
+        # Predict the next snapshot before the API can mutate the saved draft.
+        expected = _authorization_snapshot(api, agent, integration, graphs,
+                                           binding=(node, tool, account["id"]))[0]
+        _set_tool_connection(api, args, graphs, eligible)
+        updated.append({"nodeId": node, "toolId": tool, "connectionId": account["id"]})
+    if _authorization_target(api, agent, integration)[0] != expected:
+        raise BeamError("The draft changed while saving. Check actions and approvals.", code="validation_error")
+
+
+def cmd_agent_setup(api, args):
+    """Guide a local user through missing test connections only. Never run the draft."""
+    agent = args.agent_id
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", agent):
+        raise BeamError("Use the exact agent ID.", code="validation_error")
+    plan = _setup_plan(api, agent)
+    updated = []
+    interactive = (not args.dry_run and os.environ.get("BEAM_MANAGED_CONTEXT") != "1"
+                   and sys.stdin.isatty() and sys.stderr.isatty())
+    if not interactive or plan["status"] != "review_required":
+        return {**plan, "updated": updated}
+
+    print(f"Test connections for draft {ascii(agent)} in workspace {ascii(api.workspace_id)}", file=sys.stderr)
+    status = None
+    try:
+        for i, group in enumerate(plan["groups"], 1):
+            integration = group["integrationId"]
+            print(f"\n[{i}/{len(plan['groups'])}] {ascii(group['name'] or integration)} ({ascii(integration)})",
+                  file=sys.stderr)
+            request = argparse.Namespace(agent_id=agent, integration_id=integration, open=True,
+                                         resume=None, expected_setup_id=group["setupId"])
+            report = cmd_connections_authorize(api, request)
+            if report["status"] == "authorization_required":
+                print("Connect in Beam. Waiting up to 90 seconds.\n" + report["setupUrl"], file=sys.stderr)
+                request.open, request.resume = False, report["setupId"]
+                for _ in range(3):
+                    report = cmd_connections_authorize(api, request)
+                    if report["status"] != "timed_out":
+                        break
+            if report["status"] == "already_bound":
+                continue
+            if report["status"] != "review_account":
+                status = report["status"]
+                break
+            account = _choose_test_account(report)
+            if not account:
+                status = "cancelled"
+                break
+            _bind_setup_group(api, report, account, updated)
+    except (EOFError, KeyboardInterrupt):
+        status = "cancelled"
+    except BeamError as exc:
+        exc.extra["updated"] = updated
+        exc.next_step = f"Check saved connections with beam agent setup {agent} --dry-run before retrying."
+        raise
+    try:
+        final = _setup_plan(api, agent)
+    except BeamError as exc:
+        exc.extra["updated"] = updated
+        raise
+    if (final["workspaceId"], final["firstRun"]["graphId"]) != (plan["workspaceId"], plan["firstRun"]["graphId"]):
+        raise BeamError("Draft changed. Check setup again.", code="validation_error", extra={"updated": updated})
+    if status:
+        final.update(status=status, nextStep=f"beam agent setup {agent}")
+    return {**final, "updated": updated}
 
 
 def cmd_connections_summary(api, args):
@@ -4777,6 +4914,10 @@ def build_parser():
         s.add_argument("agent_id")
         s.add_argument("--mode", choices=["live", "test", "all"], default="all")
 
+    s = sub.add_parser("agent-setup", help="Guide draft test connection setup in a local terminal.")
+    s.add_argument("agent_id")
+    s.add_argument("--dry-run", action="store_true", help="Preview only. Never open a browser or change the draft.")
+
     s = sub.add_parser("connections-authorize", help="Connect an integration for the selected draft without writing.")
     s.add_argument("agent_id")
     s.add_argument("integration_id")
@@ -4972,6 +5113,7 @@ COMMANDS = {
     "test-mode-run": _with_api_errors(cmd_test_mode_run),
     "test-mode-replay": _with_api_errors(cmd_test_mode_replay),
     "connections-summary": _with_api_errors(cmd_connections_summary),
+    "agent-setup": cmd_agent_setup,
     "connections-authorize": _with_api_errors(cmd_connections_authorize),
     "connections-missing": _with_api_errors(cmd_connections_missing),
     "connections-set": _with_api_errors(cmd_connections_set),
