@@ -3430,9 +3430,15 @@ def _with_api_errors(handler):
 
 def _test_mode_status(api, agent_id):
     raw = api.t_get(f"/agents/{agent_id}/test-mode/status")
-    used = raw.get("currentTestRuns") or 0
+    if not isinstance(raw, dict):
+        raise BeamError("Could not verify Test Mode.", code="api_error")
+    used = raw.get("currentTestRuns")
     max_runs = raw.get("maxTestRuns")
-    enabled = bool(raw.get("isTestModeEnabled"))
+    enabled = raw.get("isTestModeEnabled")
+    if (type(enabled) is not bool or type(used) is not int or used < 0
+            or (max_runs is not None and (type(max_runs) is not int or max_runs < 0))
+            or (enabled and max_runs is None)):
+        raise BeamError("Could not verify Test Mode and the remaining runs.", code="api_error")
     remaining = max(max_runs - used, 0) if isinstance(max_runs, int) else None
     return {
         "agentId": agent_id,
@@ -3496,7 +3502,8 @@ def _active_connections(api, *, for_authorization=False):
         if row.get("status") and str(row.get("status")).lower() != "active":
             continue
         if for_authorization and (str(row.get("status")).lower() != "active"
-                                  or row.get("workspaceId", api.workspace_id) != api.workspace_id):
+                                  or row.get("workspaceId", api.workspace_id) != api.workspace_id
+                                  or row.get("workspace", api.workspace_id) != api.workspace_id):
             continue
         name = row.get("connectionName") or row.get("integration")
         connections[row["id"]] = {
@@ -4123,6 +4130,214 @@ def cmd_agent_setup(api, args):
     if status:
         final.update(status=status, nextStep=f"beam agent setup {agent}")
     return {**final, "updated": updated}
+
+
+def _slack_destination(tool):
+    for param in tool.get("inputParams") or []:
+        if param.get("paramName") not in ("channel", "channel_id", "channelId"):
+            continue
+        value = param.get("staticValue")
+        if param.get("fillType") == "static" and isinstance(value, str):
+            name = value.strip().lstrip("#")
+            if re.fullmatch(r"[\w.-]{1,100}", name):
+                return name
+    return None
+
+
+def _slack_visibility(api, agent, account_id, channel):
+    """Beam's picker searches names by substring. Only accept one exact result."""
+    params = {"integrationProviderId": account_id}
+    by_id = bool(re.fullmatch(r"[CG][A-Z0-9]{3,}", channel))
+    if not by_id:
+        params["search"] = channel
+    try:
+        data = api.t_get(f"/agent-trigger/{agent}/integration/actions/GetSlackChannelMessages/channelId",
+                         params=params)
+    except BeamError:
+        # A provider rejection can invalidate this connection. Do not retry.
+        return "failed"
+    rows = data.get("dropDownData") if isinstance(data, dict) else None
+    if not isinstance(rows, list) or not all(isinstance(r, dict) and isinstance(r.get("value"), str)
+                                             and isinstance(r.get("label"), str) for r in rows):
+        return "unknown"
+    matches = {r["value"] for r in rows if r["value"] and
+               (r["value"] == channel if by_id else r["label"].lstrip("#").casefold() == channel.casefold())}
+    return "visible" if len(matches) == 1 else "unknown" if matches else "not_found"
+
+
+def _slack_check(api, agent, tool, account, probe, cache):
+    channel = _slack_destination(tool)
+    visibility = "unchecked" if channel else "unknown"
+    if probe and channel and account:
+        key = (account["id"], channel)
+        if account["id"] not in cache["failed"] and key not in cache["channels"]:
+            outcome = _slack_visibility(api, agent, *key)
+            if outcome == "failed":
+                cache["failed"].add(account["id"])
+            else:
+                cache["channels"][key] = outcome
+        visibility = cache["channels"].get(key, "unknown")
+    scopes = (account or {}).get("scopes")
+    known = isinstance(scopes, list) and bool(scopes) and all(isinstance(s, str) for s in scopes)
+    write = "chat:write" in scopes if known else None
+    # Channel picker results are not membership evidence. Even a visible channel
+    # and chat:write together don't guarantee the bot can deliver a message.
+    sender = next((p.get("staticValue") for p in tool.get("inputParams") or []
+                   if p.get("paramName") == "sendAsBot" and p.get("fillType") == "static"), None)
+    result = {"channel": channel, "visibility": visibility, "chatWrite": write,
+              "sendAsBot": {"true": True, "false": False}.get(str(sender).lower()),
+              "botMembership": "unverified", "canPost": False if write is False else None,
+              "postingPermission": "missing_scope" if write is False else "unverified"}
+    if not account:
+        result["nextStep"] = "Connect a separate Slack test account first."
+    elif write is False:
+        result["nextStep"] = "Reconnect Slack with chat:write and select the new test account."
+    elif not channel:
+        result["nextStep"] = "Verify the resolved destination at the Slack approval step."
+    elif visibility == "unchecked":
+        result["nextStep"] = f"beam agent health {agent} --check-slack"
+    elif visibility == "not_found":
+        result["nextStep"] = "Check the exact channel, Slack workspace and app invitation."
+    elif visibility == "unknown":
+        result["nextStep"] = "Channel access is unverified. Recheck the connection and Slack app access."
+    else:
+        result["nextStep"] = "Verify the Slack app's membership and posting permissions in Slack."
+    return result
+
+
+def _health_action(api, agent, graph, row, connections, probe, cache):
+    action = {key: row[key] for key in ("nodeId", "toolId", "toolName", "integrationId",
+                                        "integrationName", "requiresConsent") if key in row}
+    integration = row["integrationId"]
+    action["setupUrl"] = _integration_url(api, integration)
+    if row["kind"] == "mcp_integration":
+        return {**action, "health": "unsupported",
+                "nextStep": "This MCP action uses its live connection. Remove it from the test draft."}
+    tool = _tool_in(graph, row["nodeId"], row.get("toolId"))
+    function = tool.get("toolFunctionName") or (tool.get("originalTool") or {}).get("toolFunctionName")
+    action["function"] = function
+    account_id = tool.get("testIntegrationProviderId")
+    account = connections.get(account_id)
+    if not account_id:
+        health = "missing"
+    elif not account:
+        health = "inactive"
+    elif account["integrationId"] != integration:
+        health = "wrong_integration"
+    elif account["isLive"]:
+        health = "shared_live"
+    else:
+        health = "active"
+    action["health"] = health
+    if health != "active":
+        account = None
+        action["nextStep"] = f"beam agent setup {agent}"
+        if health == "inactive":
+            action["reason"] = "The saved account is absent from Beam's active workspace connections."
+    else:
+        action["account"] = {"id": account_id, "name": account["name"]}
+    identifier = (row["integrationName"] or "").lower()
+    # Identify actions by function, never by a user-editable label.
+    slack_read = function in {"SlackAction_SearchChannels", "SlackAction_GetChannelMessages",
+                              "SlackAction_SearchMessages", "slack_v2-list-channels", "slack_v2-search-messages"}
+    if not slack_read and (identifier in ("slack", "slack_v2", "slack-v2")
+                           or (function or "").lower().startswith("slack")):
+        action["slack"] = _slack_check(api, agent, tool, account, probe, cache)
+        if row["requiresConsent"] is not True:
+            action["approvalMissing"] = True
+            action["nextStep"] = "Enable Consent required on this Slack step before testing."
+    return action
+
+
+def _agent_health(api, agent, *, probe=False):
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", agent):
+        raise BeamError("Use the exact agent ID.", code="validation_error")
+    readiness = evaluate_agent_readiness(api, agent)
+    graphs, _, connections = _connection_context(api, agent, strict=True)
+    draft = graphs["test"]
+    if (not draft or draft.get("isActive") or draft["id"] == (graphs["live"] or {}).get("id")
+            or readiness.get("graphId") != draft["id"]):
+        raise BeamError("Could not verify the current draft. Recheck readiness.", code="validation_error")
+    rows = _test_rows(agent, draft, connections)
+    cache = {"channels": {}, "failed": set()}
+    actions = [_health_action(api, agent, draft, row, connections, probe, cache) for row in rows]
+    for action in actions:
+        if action.get("account", {}).get("id") in cache["failed"]:
+            action.update(health="unverified", nextStep=f"Recheck accounts with beam agent health {agent}")
+    issues = []
+    if not readiness["ready"]:
+        issues.append(f"Check draft validation with beam agent-builder readiness {agent}")
+    if any(a["health"] == "unsupported" for a in actions):
+        issues.append("MCP actions would use live connections.")
+    if cache["failed"]:
+        issues.append(f"Slack lookup failed. Recheck accounts with beam agent health {agent}")
+    if any(a["health"] not in ("active", "unsupported", "unverified") for a in actions):
+        issues.append(f"Repair test connections with beam agent setup {agent}")
+    if any(a.get("approvalMissing") for a in actions):
+        issues.append("Enable Consent required for Slack writes.")
+    if any(a.get("slack", {}).get("canPost") is False for a in actions):
+        issues.append("Check Slack write permissions before testing.")
+    slack = any("slack" in a for a in actions)
+    status = "blocked" if issues else "review_required" if slack else "ready"
+    report = {"agentId": agent, "workspaceId": api.workspace_id, "graphId": draft["id"],
+              "status": status, "actions": actions, "blockers": issues,
+              "summary": "Account status comes from Beam. Active does not guarantee provider access."}
+    if issues:
+        report["nextStep"] = issues[0]
+    elif slack:
+        report["nextStep"] = "Review the Slack destination and verify app permissions before approving a test."
+    else:
+        report["nextStep"] = f"beam agent first-test {agent}"
+    return report, draft
+
+
+def cmd_agent_health(api, args):
+    return _agent_health(api, args.agent_id, probe=args.check_slack)[0]
+
+
+def cmd_agent_first_test(api, args):
+    """Preview a single Test Mode task. Only a matching approval can start it."""
+    agent = args.agent_id
+    plan, draft = _agent_health(api, agent)
+    session = _test_mode_status(api, agent)
+    query = args.input
+    if query is None:
+        query = "Synthetic test for Example Co. Review the sample and summarize the next step."
+        if any((a["integrationName"] or "").lower().startswith("hubspot") for a in plan["actions"]):
+            query = ("Synthetic sales call for Example Co. The buyer requested a demo next week. "
+                     "Summarize the call and flag any missing CRM identifiers.")
+    if not query.strip():
+        raise BeamError("Provide non-empty sample text.", code="validation_error")
+    plan.update(input=query, testMode=session, runsRequested=1,
+                warning="One test run can access real services and change data. Slack sends require separate approval.")
+    if session["testMode"] != "on":
+        plan["blockers"].append(f"After approval, start Test Mode with beam test-mode start {agent}")
+    elif not session["runsRemaining"] or session["runsRemaining"] < 1:
+        plan["blockers"].append("Check the Test Mode run budget before starting a task.")
+    if plan["blockers"]:
+        return {**plan, "status": "blocked", "nextStep": plan["blockers"][0]}
+
+    scope = ["guided-first-test", api.base, plan, draft]
+    token = _test_confirmation(api, scope, args.confirm, namespace="first-test")
+    if token:
+        if args.confirm is not None:
+            raise BeamError("The approval expired, was used or no longer matches. Preview the test again.",
+                            code="validation_error")
+        return {**plan, "status": "approval_required", "confirmationToken": token,
+                "nextStep": "Review the exact input, actions and accounts. After approval, repeat the same "
+                            "command with --confirm <confirmationToken> within ten minutes."}
+
+    # The approval is consumed before dispatch. Do not retry an ambiguous write.
+    reconcile = f"Check beam tasks list --agent-id {agent} before retrying. Do not retry automatically."
+    try:
+        task = api.post("/agent-tasks", {"agentId": agent, "taskQuery": {"query": query}, "isTestTask": True})
+    except (BeamError, OSError) as exc:
+        raise BeamError("Could not verify submission. The test may already have started.",
+                        code=getattr(exc, "code", "network_error"), next_step=reconcile) from exc
+    if not isinstance(task, dict) or not task.get("id"):
+        raise BeamError("Could not verify task creation.", code="api_error", next_step=reconcile)
+    return {"agentId": agent, "graphId": draft["id"], "status": "started", "taskId": task["id"],
+            "taskStatus": task.get("status"), "nextStep": f"beam tasks get {task['id']}"}
 
 
 def cmd_connections_summary(api, args):
@@ -4927,6 +5142,16 @@ def build_parser():
         s.add_argument("agent_id")
         s.add_argument("--mode", choices=["live", "test", "all"], default="all")
 
+    s = sub.add_parser("agent-health", allow_abbrev=False, help="Check the draft's test accounts and Slack approval settings.")
+    s.add_argument("agent_id")
+    s.add_argument("--check-slack", action="store_true",
+                   help="Look up Slack channels through test accounts. Beam may disconnect rejected credentials.")
+
+    s = sub.add_parser("agent-first-test", allow_abbrev=False, help="Preview one test task or confirm a matching preview.")
+    s.add_argument("agent_id")
+    s.add_argument("--input", help="Sample query. Defaults to synthetic text.")
+    s.add_argument("--confirm", metavar="TOKEN", help="Confirm the exact preview within ten minutes.")
+
     s = sub.add_parser("agent-setup", help="Guide draft test connection setup in a local terminal.")
     s.add_argument("agent_id")
     s.add_argument("--dry-run", action="store_true", help="Preview only. Never open a browser or change the draft.")
@@ -4960,7 +5185,7 @@ def build_parser():
     return p
 
 
-def _test_confirmation(api, scope, supplied):
+def _test_confirmation(api, scope, supplied, *, namespace="test"):
     session = os.environ.get("BEAM_SESSION_ID")
     fingerprint = hashlib.sha256(json.dumps([session, scope], sort_keys=True).encode()).digest()
     if os.environ.get("BEAM_MANAGED_CONTEXT") == "1":
@@ -4978,7 +5203,7 @@ def _test_confirmation(api, scope, supplied):
                 return None
         return signed(str(now))
 
-    folder = Path(_config_dir()) / "test-confirmations"
+    folder = Path(_config_dir()) / (namespace + "-confirmations")
     pending = folder / hashlib.sha256((session or str(os.getppid())).encode()).hexdigest()
 
     def digest(token):
@@ -5126,6 +5351,8 @@ COMMANDS = {
     "test-mode-run": _with_api_errors(cmd_test_mode_run),
     "test-mode-replay": _with_api_errors(cmd_test_mode_replay),
     "connections-summary": _with_api_errors(cmd_connections_summary),
+    "agent-health": cmd_agent_health,
+    "agent-first-test": cmd_agent_first_test,
     "agent-setup": cmd_agent_setup,
     "connections-authorize": _with_api_errors(cmd_connections_authorize),
     "connections-missing": _with_api_errors(cmd_connections_missing),

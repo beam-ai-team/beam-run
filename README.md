@@ -130,6 +130,44 @@ already lists accounts, review those choices directly. A resume waits up to
 30 seconds for a matching account. Repeat it after a timeout, or start over if
 the draft changed. Neither command attaches an account.
 
+## Check connections and guide a first test
+
+```sh
+beam agent health <agentId>
+beam agent setup <agentId>
+beam agent health <agentId> --check-slack
+beam agent first-test <agentId>
+```
+
+1. **Check the draft.** Health reads Beam's active account list. It flags
+   missing bindings, accounts no longer listed as active, mismatched integrations,
+   connections also used live, and unsupported MCP actions. An inactive account
+   might have expired or been removed. Beam's status alone cannot establish
+   that a provider will accept a request.
+2. **Repair affected actions.** Follow the workspace link or run setup. Pick a
+   separate test account and confirm the actions. If Beam still lists a broken
+   account as active, connect a replacement through `setupUrl`, inspect
+   `beam connections options <agentId> --node <nodeId>` and confirm the new
+   selection before using `beam connections set` in test mode. Include
+   `--tool <toolId>` on both commands for nested tools. Check health again.
+3. **Optionally check Slack.** The extra flag contacts Slack through Beam for
+   fixed destinations using the exact test connection. Beam may disconnect a
+   rejected credential. A channel match shows visibility only. Check unverified
+   app membership and permissions in Slack, including the bot's ability to post.
+   No message is sent. Dynamic destinations need review at the approval step.
+4. **Preview one task.** Use `--input 'your synthetic example'` to replace the
+   default sample. Clear blockers first. If Test Mode is off, review any trigger
+   effects, approve starting a session separately, run
+   `beam test-mode start <agentId>` and preview again. This command never
+   switches on Test Mode by itself. Use a valid sandbox record identifier when
+   the draft requires one.
+5. **Approve only the displayed test.** Check the exact input, accounts, actions,
+   Slack destination and remaining budget. A test can change external data.
+   After approval, repeat the same first-test command with
+   `--confirm <confirmationToken>` within ten minutes. The CLI requests one
+   test task. Use `beam tasks get <taskId>` to check its outcome. Approving
+   this run does not approve any pending Slack message.
+
 ## Docs
 
 - Agent brief: [`beam/skills/beam/SKILL.md`](./beam/skills/beam/SKILL.md)
