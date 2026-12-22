@@ -368,6 +368,23 @@ class DraftSetup(unittest.TestCase):
             browser.assert_not_called()
         self.api.patch_with_body.assert_not_called()
 
+    def test_agent_setup_explains_blocked_graph_before_missing_connections(self):
+        with patch.object(beam, "evaluate_agent_readiness", return_value={"ready": False, "graphId": "draft"}):
+            plan = beam._setup_plan(self.api, "agent")
+        self.assertEqual(plan["status"], "blocked")
+        self.assertEqual(plan["nextStep"], "beam agent-builder readiness agent")
+        self.assertIn("graph", plan["firstRun"]["summary"].lower())
+        self.assertEqual(len(plan["groups"]), 2)
+
+    def test_agent_setup_shows_underlying_function_and_another_account_link(self):
+        self.nodes[0]["toolConfiguration"]["originalTool"]["toolFunctionName"] = "HubSpot_GetCompany"
+        self.connections = [{"id": "test-hubspot", "integrationId": "hubspot", "status": "active"}]
+        report = self.authorize()
+        with patch("sys.stderr", new_callable=io.StringIO) as err, patch("builtins.input", return_value=""):
+            self.assertIsNone(beam._choose_test_account(report))
+            self.assertIn("HubSpot_GetCompany", err.getvalue())
+            self.assertIn(report["setupUrl"], err.getvalue())
+
     def test_agent_setup_timeout_preserves_the_link_without_relaunching(self):
         ticks = iter(range(0, 1000, 31))
         with patch.object(beam.webbrowser, "open", return_value=False) as browser, \

@@ -3915,7 +3915,8 @@ def _authorization_snapshot(api, agent_id, integration_id, graphs, *, binding=No
         if not row["nodeId"] or not tool:
             raise BeamError("Could not identify a draft action.", code="validation_error")
         actions.append({"nodeId": row["nodeId"], "toolId": row.get("toolId"),
-                        "toolName": row["toolName"], "function": tool.get("toolFunctionName"),
+                        "toolName": row["toolName"],
+                        "function": tool.get("toolFunctionName") or (tool.get("originalTool") or {}).get("toolFunctionName"),
                         "requiresConsent": tool.get("requiresConsent"),
                         "liveId": tool.get("integrationProviderId"),
                         "testId": tool.get("testIntegrationProviderId")})
@@ -4003,9 +4004,16 @@ def _setup_plan(api, agent):
         group = groups.setdefault(key, {"integrationId": key, "setupId": setup_ids[key], "name": row["integrationName"],
                                         "setupUrl": _integration_url(api, key), "actions": []})
         group["actions"].append({k: row[k] for k in ("nodeId", "toolId", "toolName") if k in row})
-    return {"agentId": agent, "workspaceId": api.workspace_id, "firstRun": first,
-            "groups": list(groups.values()), "status": "ready" if first["ready"] else
-            "review_required" if groups and first["graphReady"] else "blocked"}
+    result = {"agentId": agent, "workspaceId": api.workspace_id, "firstRun": first,
+              "groups": list(groups.values()), "status": "blocked"}
+    if not first["graphReady"]:
+        first["summary"] = "Fix graph validation failures before setting up test connections."
+        result["nextStep"] = f"beam agent-builder readiness {agent}"
+    elif first["ready"]:
+        result["status"] = "ready"
+    elif groups:
+        result["status"] = "review_required"
+    return result
 
 
 def _choose_test_account(report):
@@ -4017,12 +4025,17 @@ def _choose_test_account(report):
     for action in report["actions"]:
         name = action["toolName"] or action["function"] or action["nodeId"]
         target = action["nodeId"] + ("/" + action["toolId"] if action["toolId"] else "")
-        print(f"  {ascii(name)} ({ascii(target)})  requiresConsent={action['requiresConsent']!r}",
+        label = ascii(name)
+        if action["function"] and action["function"] != name:
+            label += " / " + ascii(action["function"])
+        print(f"  {label} ({ascii(target)})  requiresConsent={action['requiresConsent']!r}",
               file=sys.stderr)
     for i, account in enumerate(report["accounts"], 1):
         scopes = ascii(account["scopes"]) if account["scopes"] else "unknown, check access in Beam"
         print(f"  {i}. {ascii(account['name'] or 'Unnamed')} ({ascii(account['id'])})  Permissions: {scopes}",
               file=sys.stderr)
+    if report["setupUrl"]:
+        print("Need a different account? Cancel, connect it here and rerun setup:", report["setupUrl"], file=sys.stderr)
     choice = ask("Choose a test account by number, or press Enter to cancel: ")
     if choice not in {str(n) for n in range(1, len(report["accounts"]) + 1)}:
         return None
