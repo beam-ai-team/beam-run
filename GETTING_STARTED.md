@@ -30,17 +30,20 @@ and shows no error. Use the UI instead:
 Either way, **fully restart** Claude Code afterwards. The desktop app and the CLI share
 the same `~/.claude/plugins/` registry, so installing in one shows up in the other.
 
-**No plugin at all?** You don't need one for the MCP tools — install the CLI to a
-durable location and let it register itself (you'll miss only the bundled skills):
+Then run setup: ask your agent to "set up Beam", or do it [in a terminal](#run-setup).
+
+#### Without the plugin
+
+You don't need the plugin for the MCP tools. This downloads the whole `beam` folder to a place
+where it can stay and runs setup from there. You'll miss only the bundled skills:
 
 ```
-mkdir -p ~/.config/beam-plugin/beam/bin
-base=https://raw.githubusercontent.com/beam-ai-team/beam-run/main/beam/bin
-curl -fsSL $base/beam        -o ~/.config/beam-plugin/beam/bin/beam
-curl -fsSL $base/mcp_proxy.py -o ~/.config/beam-plugin/beam/bin/mcp_proxy.py
-chmod +x ~/.config/beam-plugin/beam/bin/beam
+mkdir -p ~/.config/beam-plugin
+curl -fsSL https://github.com/beam-ai-team/beam-run/archive/refs/heads/main.tar.gz | tar -xz -C ~/.config/beam-plugin --strip-components=1 beam-run-main/beam
 ~/.config/beam-plugin/beam/bin/beam setup
 ```
+
+To update later, run the same lines again.
 
 ### Codex
 
@@ -48,7 +51,8 @@ chmod +x ~/.config/beam-plugin/beam/bin/beam
 codex plugin marketplace add beam-ai-team/beam-run
 ```
 
-Then open **Plugins** and install **beam**.
+Then open **Plugins** and install **beam**, or run `codex plugin add beam@beam-run`. Start a new
+session and ask it to "set up Beam", or run setup [in a terminal](#run-setup).
 
 ### Cursor
 
@@ -62,15 +66,28 @@ git clone https://github.com/beam-ai-team/beam-run.git /tmp/beam-run
 ```
 
 Then read `/tmp/beam-run/beam/skills/setup/SKILL.md` and follow it like a runbook —
-see [Run the `setup` skill](#run-the-setup-skill) below. Once setup finishes, delete the clone
+see [Run setup](#run-setup) below. Once setup finishes, delete the clone
 (`rm -rf /tmp/beam-run`) — whichever path the skill picked already copied what it
 needs to a permanent location.
 
-## Run the `setup` skill
+## Run setup
 
-Once installed, run the bundled **`setup` skill** — in a terminal, `beam setup` asks which Beam instance (or a workspace URL) and prints a Connect link to open in the browser (sign in if asked, then click Connect), then lets the user select or create a workspace. When an agent or CI runs it without a terminal, it prints the exact next command instead. Users upgrading from the old single-instance connection reconnect once. Each coding-agent conversation selects and locks its own instance and workspace.
+Once the plugin is installed, ask your agent to run the bundled **`setup` skill**.
 
-`beam setup` also installs Beam Process Discovery (`beam discovery`), which needs Node 22.18.0 or newer. If that install fails, setup shows the reason and carries on.
+To run it yourself in a terminal, use this line **the first time**. Installing a plugin does not add
+the `beam` command to your terminal; setup does:
+
+```
+sh "$(find ~/.claude/plugins ~/.codex/plugins ~/.cursor/plugins -path '*/bin/beam-launcher' 2>/dev/null | head -n 1)" setup
+```
+
+From the next terminal you open, it is just `beam setup`.
+
+Setup puts `beam` on your PATH and installs Beam Process Discovery (`beam discovery`), which needs Node 22.18.0 or newer. If that install fails, setup shows the reason and carries on. Then, in a terminal, it asks which Beam instance to connect.
+
+**Only here for Process Discovery?** You can stop at that question with Ctrl-C: Discovery is already installed and has its own sign-in. Open a new terminal and run `beam discovery login`.
+
+For Beam itself, answer with your instance (or a workspace URL). Setup prints a Connect link and opens it in your browser: sign in if asked, then click Connect. There is no API key to copy. Then open a new terminal, run the `beam login --wait` command it printed, and select or create a workspace. When an agent or CI runs setup without a terminal, it prints the next command, `beam login <instance>`, instead of asking. Users upgrading from the old single-instance connection reconnect once. Each coding-agent conversation selects and locks its own instance and workspace.
 
 Installing the plugin wires up the connection, but it can't authenticate you: until you run `beam login <instance>` (`app`, `staging`, `enterprise` or a region such as `anz`; a workspace URL also works), the Beam server has no key and exposes a single `beam_setup_status` tool that tells your agent exactly what to do next. `beam login` prints a Connect link; you open it in your browser, sign in if asked, then click Connect (no key to copy), and Beam Run saves the connection and registers it with your agent automatically — including the Claude desktop app, which has no `claude` CLI. Instances that have not been upgraded still ask for an API key at a hidden prompt.
 
@@ -93,10 +110,32 @@ symptoms — a plugin that never appears, missing tools after install, and auth 
 
 ## After an update
 
-Update the plugin in your agent, then start a new session there. `beam` in your terminal runs
+Update the plugin, then start a new session in your agent.
+
+Claude Code:
+
+```
+claude plugin marketplace update beam-run
+claude plugin update beam@beam-run
+```
+
+Codex:
+
+```
+codex plugin marketplace upgrade beam-run
+```
+
+Running the install commands again does not update it. Without the plugin, it does:
+[run those lines](#without-the-plugin) again.
+
+`beam` in your terminal runs
 the newest version any of your agents has installed; `beam --version` shows which. Your sign-in
 and settings stay. (Before `0.7.1-prism.10`, `beam` stayed on the version that ran `beam setup`.
 The first new session after the update repairs that.)
+
+Before `0.7.1-prism.11`, the connection Beam added to Claude Code or Cursor stayed on one version
+too, and Claude Code could show Beam's tools twice. The first new session after the update corrects
+it, and the one after that shows it. `beam register` does the same at once.
 
 ## What's next
 

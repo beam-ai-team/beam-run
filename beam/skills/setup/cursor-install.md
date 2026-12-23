@@ -94,13 +94,12 @@ Fully quit and reopen Cursor (Cmd/Ctrl+Q). Confirm **beam** appears under Settin
 
 When plugins are blocked entirely, register MCP only — skills won't auto-load, but tools will:
 
-1. Install the PATH forwarder from the setup skill (step 3) after copying `beam/bin/beam` somewhere durable, e.g.:
+1. Download the `beam` folder to a place where it can stay, and run setup from there (the same lines as "Without the plugin" in `GETTING_STARTED.md`):
 
 ```bash
-mkdir -p "$HOME/.config/beam-plugin/beam/bin"
-curl -fsSL https://raw.githubusercontent.com/beam-ai-team/beam-run/main/beam/bin/beam \
-  -o "$HOME/.config/beam-plugin/beam/bin/beam"
-chmod +x "$HOME/.config/beam-plugin/beam/bin/beam"
+mkdir -p ~/.config/beam-plugin
+curl -fsSL https://github.com/beam-ai-team/beam-run/archive/refs/heads/main.tar.gz | tar -xz -C ~/.config/beam-plugin --strip-components=1 beam-run-main/beam
+~/.config/beam-plugin/beam/bin/beam setup
 ```
 
 2. Merge into `~/.cursor/mcp.json`:

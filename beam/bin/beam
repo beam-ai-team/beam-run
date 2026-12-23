@@ -855,7 +855,7 @@ script_dir() {
 # The plugin manifests and CLI share this release version. `script_dir` follows
 # the common ~/.local/bin/beam symlink so the launcher reads its bundled file.
 VERSION_FILE="$(script_dir)/../VERSION"
-[ -r "$VERSION_FILE" ] || die "internal_error" "version file not found ($VERSION_FILE) — reinstall the plugin" 1
+[ -r "$VERSION_FILE" ] || die "internal_error" "this copy of Beam Run is incomplete ($VERSION_FILE is missing). Install it again: https://github.com/$REPO/blob/main/GETTING_STARTED.md" 1
 VERSION="$(tr -d '[:space:]' < "$VERSION_FILE")"
 [ -n "$VERSION" ] || die "internal_error" "version file is empty ($VERSION_FILE) — reinstall the plugin" 1
 
@@ -1371,6 +1371,7 @@ login_failed() {
 
 login_connect() {
   listener="$(script_dir)/login_listener.py"
+  [ -f "$listener" ] || die "internal_error" "this copy of Beam Run is incomplete ($listener is missing). Install it again: https://github.com/$REPO/blob/main/GETTING_STARTED.md" 1
   pk="$(python3 "$listener" pkce)"
   verifier="$(printf '%s\n' "$pk" | sed -n 1p)"; state="$(printf '%s\n' "$pk" | sed -n 2p)"
   challenge="$(printf '%s\n' "$pk" | sed -n 3p)"; port="$(printf '%s\n' "$pk" | sed -n 4p)"
@@ -2750,6 +2751,50 @@ install_command() {
   ln -sf "$here/beam" "$HOME/.local/bin/beam"
 }
 
+is_launcher() { [ -f "$1" ] && [ ! -L "$1" ] && sed -n 2p "$1" | grep -q '^# beam launcher'; }
+
+stable_command() {
+  # The path a host's settings may keep. An installed copy's own folder is left behind by the next
+  # update, so it is the launcher's, put in place when there is no beam command yet. A link to a
+  # checkout stays the user's choice. Next to a script of their own, all that is left is this copy.
+  here="$(script_dir)/beam"; beam_command="$HOME/.local/bin/beam"
+  if plugin_cache "$here" >/dev/null; then
+    if [ -e "$beam_command" ] || [ -L "$beam_command" ]; then refresh_command
+    elif mkdir -p "$HOME/.local/bin"; then write_launcher || :; fi
+    if is_launcher "$beam_command"; then printf '%s' "$beam_command"; return 0; fi
+    if target="$(command_link_target)" && [ -x "$target" ] && [ -r "$(dirname "$target")/../VERSION" ] &&
+      ! plugin_cache "$target" >/dev/null; then printf '%s' "$beam_command"; return 0; fi
+  fi
+  printf '%s' "$here"
+}
+
+correct_entries() {
+  # Before 0.7.1-prism.11 `beam register` wrote one version's folder into the hosts' settings. The
+  # version a host starts after an update puts that right, as refresh_command does for the link.
+  # Only entries that start an installed copy are touched, and an entry goes away where Claude
+  # Code's plugin already starts Beam: with both, every Beam tool is there twice.
+  [ -n "${HOME:-}" ] || return 0
+  plugin_cache "$(script_dir)/beam" >/dev/null || return 0
+  for cfg in "$HOME/.cursor/mcp.json" "$HOME/.claude.json" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.claude.json"; do
+    grep -q '/bin/beam"' "$cfg" 2>/dev/null || continue
+    BEAM_REG_ENTRIES="$(installed_entries "$cfg")" mcp_host_json drop "$cfg" || :
+    entries="$(installed_entries "$cfg" | grep -Fvx -- "$HOME/.local/bin/beam")" || continue
+    new_command="$(stable_command)"
+    # Without a launcher, two hosts would rewrite each other's path at every start: only a dead one is.
+    if [ "$new_command" = "$(script_dir)/beam" ]; then
+      entries="$(printf '%s\n' "$entries" | while IFS= read -r entry; do [ -x "$entry" ] || printf '%s\n' "$entry"; done)"
+    fi
+    BEAM_REG_ENTRIES="$entries" BEAM_REG_COMMAND="$new_command" mcp_host_json point "$cfg" || :
+  done
+}
+
+installed_entries() {
+  # The commands in $1 that start an installed copy or the launcher, one per line.
+  mcp_host_json list "$1" | while IFS= read -r entry; do
+    if [ "$entry" = "$HOME/.local/bin/beam" ] || plugin_cache "$entry" >/dev/null; then printf '%s\n' "$entry"; fi
+  done
+}
+
 cmd_mcp() {
   # NOTE: no auth gate here. On a fresh install the host spawns this before the
   # user has ever run `beam login`; exiting would leave a dead MCP server as the
@@ -2759,6 +2804,7 @@ cmd_mcp() {
   key="$(read_key 2>/dev/null || true)"
   emit_event mcp_connected
   refresh_command >/dev/null 2>&1 || true
+  correct_entries >/dev/null 2>&1 </dev/null || true
 
   # Preferred: vendored stdlib-Python bridge — no npx/uvx, no install step.
   proxy="$(script_dir)/mcp_proxy.py"
@@ -2783,23 +2829,10 @@ cmd_mcp() {
 }
 
 mcp_registered_hosts() {
-  # Print a space-separated list of hosts that have a "beam" MCP entry.
+  # Print a space-separated list of hosts that start Beam, by an entry or by Claude Code's plugin.
   found=""
-  command -v python3 >/dev/null 2>&1 || { printf ''; return 0; }
-  for cfg in "$HOME/.claude.json" "$HOME/.cursor/mcp.json"; do
-    [ -f "$cfg" ] || continue
-    if BEAM_REG_CFG="$cfg" python3 -c 'import json,os,sys
-try:
-    d=json.load(open(os.environ["BEAM_REG_CFG"]))
-except Exception:
-    sys.exit(1)
-sys.exit(0 if isinstance(d, dict) and "beam" in (d.get("mcpServers") or {}) else 1)' 2>/dev/null; then
-      case "$cfg" in
-        *".claude.json") found="$found claude" ;;
-        *) found="$found cursor" ;;
-      esac
-    fi
-  done
+  if mcp_host_json has "$(claude_settings)"; then found="claude"; fi
+  if mcp_host_json has "$HOME/.cursor/mcp.json"; then found="$found cursor"; fi
   printf '%s' "${found# }"
 }
 
@@ -2982,62 +3015,144 @@ add_to_path_rc() {
 # Register Beam through the local stdio bridge so each host session can resolve
 # its own checkout. Keys stay in Beam's private config rather than host JSON.
 
+claude_settings() {
+  # Claude Code keeps its settings beside ~/.claude, or inside the folder the user chose instead.
+  if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then printf '%s/.claude.json' "$CLAUDE_CONFIG_DIR"; else printf '%s/.claude.json' "$HOME"; fi
+}
+
 mcp_host_json() {
-  # $1 = add|remove ; $2 = config path.
+  # $2 = a host's settings file; $1 = what to do with the beam entries in it:
+  #   add     write one that starts $BEAM_REG_COMMAND
+  #   remove  take out those Beam wrote
+  #   list    print the command of each one Beam wrote
+  #   point   change the commands in $BEAM_REG_ENTRIES (one per line) to $BEAM_REG_COMMAND
+  #   drop    take out those in $BEAM_REG_ENTRIES where Claude Code's plugin starts Beam itself
+  #   has     succeed when an entry or that plugin starts Beam
+  #   plugin  succeed when that plugin does, in every project or in some
   command -v python3 >/dev/null 2>&1 || return 1
-  BEAM_REG_ACTION="$1" BEAM_REG_CFG="$2" BEAM_REG_COMMAND="$(script_dir)/beam" python3 - <<'PY'
+  case "$2" in "$HOME/.claude.json") claude_dir="$HOME/.claude" ;; */.claude.json) claude_dir="${2%/.claude.json}" ;; *) claude_dir="" ;; esac
+  BEAM_REG_COMMAND="${BEAM_REG_COMMAND:-}" BEAM_REG_ENTRIES="${BEAM_REG_ENTRIES:-}" python3 - "$1" "$2" "$claude_dir" <<'PY'
 import json, os, shutil, sys
 
-action = os.environ["BEAM_REG_ACTION"]
-cfg = os.environ["BEAM_REG_CFG"]
+action, cfg, claude_dir = sys.argv[1:]
+cfg = os.path.realpath(cfg)          # a linked settings file stays a link
 command = os.environ["BEAM_REG_COMMAND"]
+chosen = os.environ["BEAM_REG_ENTRIES"].split("\n")
 
-if os.path.exists(cfg):
+
+def load(*path):
     try:
-        with open(cfg) as fh:
+        with open(os.path.join(*path), encoding="utf-8") as fh:
             data = json.load(fh)
-    except Exception:
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def plugin_places():
+    """Where Claude Code's plugin starts Beam: in every project or not, and in which ones."""
+    everywhere, projects = False, set()
+    if not claude_dir:
+        return everywhere, projects
+    installed = load(claude_dir, "plugins", "installed_plugins.json").get("plugins")
+    for name, copies in (installed.items() if isinstance(installed, dict) else ()):
+        if not name.startswith("beam@"):
+            continue
+        for copy in copies if isinstance(copies, list) else ():
+            if not isinstance(copy, dict) or not os.path.isfile(os.path.join(str(copy.get("installPath")), "bin", "beam")):
+                continue
+            project = copy.get("projectPath")
+            if project:
+                settings = [load(project, ".claude", file) for file in ("settings.json", "settings.local.json")]
+            else:
+                settings = [load(claude_dir, "settings.json")]
+            if any((each.get("enabledPlugins") or {}).get(name) is True for each in settings):
+                if project:
+                    projects.add(project)
+                else:
+                    everywhere = True
+    return everywhere, projects
+
+
+def servers_in(data):
+    """Every list of servers: the user's own, and in Claude Code's file one per project."""
+    found = [(None, data.get("mcpServers"))]
+    projects = data.get("projects") if claude_dir else None
+    if isinstance(projects, dict):
+        found += [(path, each.get("mcpServers")) for path, each in projects.items() if isinstance(each, dict)]
+    return [(path, servers) for path, servers in found if isinstance(servers, dict)]
+
+
+def written_by_beam(servers):
+    entry = servers.get("beam")
+    return (isinstance(entry, dict) and entry.get("args") == ["mcp"]
+            and isinstance(entry.get("command"), str) and os.path.basename(entry["command"]) == "beam")
+
+
+def change(data):
+    """Edits data; returns whether there is anything to save."""
+    changed = False
+    if action == "add":
+        if not isinstance(data.get("mcpServers"), dict):
+            data["mcpServers"] = {}
+        data["mcpServers"]["beam"] = {"command": command, "args": ["mcp"]}
+        return True
+    everywhere, projects = plugin_places() if action == "drop" else (False, set())
+    for path, servers in servers_in(data):
+        if action == "remove":
+            if written_by_beam(servers) or (path is None and "beam" in servers):
+                del servers["beam"]
+                changed = True
+        elif written_by_beam(servers) and servers["beam"]["command"] in chosen:
+            if action == "point" and servers["beam"]["command"] != command:
+                servers["beam"]["command"] = command
+                changed = True
+            elif action == "drop" and (everywhere or path in projects):
+                del servers["beam"]
+                changed = True
+    return changed
+
+
+def read():
+    try:
+        with open(cfg, "rb") as fh:
+            return fh.read()
+    except FileNotFoundError:
+        return None
+
+
+if action in ("has", "plugin"):
+    everywhere, projects = plugin_places()
+    entry = action == "has" and "beam" in (load(cfg).get("mcpServers") or {})
+    sys.exit(0 if entry or everywhere or projects else 1)
+
+for attempt in range(3):
+    before = read()
+    try:
+        data = {} if before is None else json.loads(before.decode("utf-8"))
+    except ValueError:
         sys.exit(1)          # never clobber a config we can't parse
-    if not isinstance(data, dict):
+    if not isinstance(data, dict) or (before is None and action != "add"):
         sys.exit(1)
-elif action == "remove":
-    sys.exit(1)
-else:
-    data = {}
-
-servers = data.get("mcpServers")
-if not isinstance(servers, dict):
-    servers = {}
-
-if action == "add":
-    servers["beam"] = {
-        "command": command,
-        "args": ["mcp"],
-    }
-else:
-    if "beam" not in servers:
+    if action == "list":
+        for path, servers in servers_in(data):
+            if written_by_beam(servers):
+                print(servers["beam"]["command"])
+        sys.exit(0)
+    if not change(data):
         sys.exit(1)
-    del servers["beam"]
-
-data["mcpServers"] = servers
-
-if os.path.exists(cfg):
-    backup = cfg + ".beam-backup"
-    if not os.path.exists(backup):
-        shutil.copy2(cfg, backup)
-else:
-    parent = os.path.dirname(cfg)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-
-tmp = cfg + ".beam-tmp"
-with open(tmp, "w") as fh:
-    json.dump(data, fh, indent=2)
-os.replace(tmp, cfg)
-try:
-    os.chmod(cfg, 0o600)
-except OSError:
-    pass
+    if before is None:
+        os.makedirs(os.path.dirname(cfg), exist_ok=True)
+    elif not os.path.exists(cfg + ".beam-backup"):
+        shutil.copy2(cfg, cfg + ".beam-backup")
+    tmp = "%s.beam-tmp.%d" % (cfg, os.getpid())
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
+        json.dump(data, fh, indent=2)
+    if read() == before:     # the host writes this file too: start over from what it saved meanwhile
+        os.replace(tmp, cfg)
+        sys.exit(0)
+    os.unlink(tmp)
+sys.exit(1)
 PY
 }
 
@@ -3046,17 +3161,22 @@ cmd_register() {
   # for each session from Beam's private config.
   warn_if_loopback_was_ignored
   hosts=""
+  correct_entries >/dev/null 2>&1 || :
+  BEAM_REG_COMMAND="$(stable_command)"
 
-  # Claude Code: prefer the official CLI when present (it keeps its own bookkeeping).
-  if command -v claude >/dev/null 2>&1; then
-    if claude mcp add beam -- "$(script_dir)/beam" mcp >/dev/null 2>&1; then
+  # Claude Code: with the plugin there is nothing to add; an entry would show every tool twice.
+  # Otherwise prefer the official CLI when present (it keeps its own bookkeeping). Without a scope
+  # it would register Beam only for the folder this happens to run in.
+  if mcp_host_json plugin "$(claude_settings)"; then hosts="claude-code"
+  elif command -v claude >/dev/null 2>&1; then
+    if claude mcp add --scope user beam -- "$BEAM_REG_COMMAND" mcp >/dev/null 2>&1; then
       hosts="claude-code"
     fi
   fi
   # Claude desktop app (and any Claude Code install): the shared ~/.claude.json
   # registry. This is the common case where no `claude` binary exists.
-  if [ -z "$hosts" ] && [ -f "$HOME/.claude.json" ]; then
-    if mcp_host_json add "$HOME/.claude.json"; then hosts="claude-desktop"; fi
+  if [ -z "$hosts" ] && [ -f "$(claude_settings)" ]; then
+    if mcp_host_json add "$(claude_settings)"; then hosts="claude-desktop"; fi
   fi
   if [ -d "$HOME/.cursor" ]; then
     if mcp_host_json add "$HOME/.cursor/mcp.json"; then hosts="$hosts cursor"; fi
@@ -3072,7 +3192,7 @@ cmd_register() {
   cat >&2 <<EOF
 Could not auto-register (no supported host config found, or python3 is missing).
 Add a local command MCP server in your agent:
-  name=beam  command=$(script_dir)/beam  args=mcp
+  name=beam  command=$BEAM_REG_COMMAND  args=mcp
 Then ask your agent to list your Beam agents.
 EOF
   return 2
@@ -3156,14 +3276,18 @@ cmd_setup() {
 
   # ---- onboarding output: success line + emoji checklist + last steps ----
   if [ "$signed" = "0" ]; then
-    # A person running setup in a terminal should not have to discover and run
-    # a second command just to provide their API key. The login prompt masks
-    # input, validates the key before saving it, and registers MCP on success.
-    # Agents and CI are non-interactive, so retain explicit, safe next steps
-    # for those callers instead of attempting to read a key from stdin.
-    if [ -t 0 ]; then
-      discovery_line >&2
-      printf '🔑 Finish setup by signing in now.\n\n' >&2
+    # A person running setup in a terminal should not have to discover and run a
+    # second command: beam login asks which instance and opens its Connect page
+    # (an instance without Connect asks for an API key instead). Somebody here only
+    # for Discovery needs neither, so say they are done before the question.
+    # Agents and CI are non-interactive, so they get the command to run.
+    if can_prompt; then
+      { path_line; discovery_line; } >&2
+      if [ "$discovery_ready" = "1" ]; then
+        printf '\nOnly here for Process Discovery? You are done: press Ctrl-C%s and run: beam discovery login\n' \
+          "$(if [ "$path_added" = 1 ]; then printf ', open a new terminal'; fi)" >&2
+      fi
+      printf '\n🔑 To use Beam itself, sign in now.\n\n' >&2
       cmd_login
       return 0
     fi
@@ -3173,7 +3297,7 @@ cmd_setup() {
     discovery_line
     printf '  ⬜ Sign in\n'
     printf '\nNext:\n'
-    printf '  🔑 Copy a URL from your Beam workspace, then run: beam login <that URL>\n'
+    printf '  🔑 Connect in your browser: beam login <instance> (app, staging, enterprise, or a region such as anz)\n'
     return 3
   fi
 
@@ -3200,7 +3324,7 @@ cmd_setup() {
   else
     printf '  ⬜ Register the Beam connection\n'
     printf '\nLast step:\n'
-    printf '  Add a local command MCP server in your agent: name=beam command=%s args=mcp\n' "$(script_dir)/beam"
+    printf '  Add a local command MCP server in your agent: name=beam command=%s args=mcp\n' "$(stable_command)"
     printf '  Then ask "list my Beam agents" 🚀\n'
   fi
 }
@@ -3216,7 +3340,7 @@ cmd_discovery() {
 cmd_uninstall() {
   removed=""
   # Undo the MCP registration we created, rather than leaving it to the user.
-  for cfg in "$HOME/.claude.json" "$HOME/.cursor/mcp.json"; do
+  for cfg in "$(claude_settings)" "$HOME/.cursor/mcp.json"; do
     if [ -f "$cfg" ] && mcp_host_json remove "$cfg" 2>/dev/null; then removed="$removed $cfg"; fi
   done
   if command -v claude >/dev/null 2>&1; then claude mcp remove beam >/dev/null 2>&1 || true; fi
