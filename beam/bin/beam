@@ -384,7 +384,8 @@ write_creds() {
 }
 
 # --- JSON (jq -> python3 -> POSIX best-effort) ---------------------------------
-# Every inline script runs with `python3 -I`, so that it ignores files in the current folder.
+# Inline scripts, the MCP bridge and the sign-in listener run with `python3 -I`, so that they ignore
+# files in the current folder.
 
 workspaces_tsv() {
   # reads /v2/user/me JSON on stdin, prints one "id<TAB>name" line per workspace
@@ -1374,7 +1375,7 @@ login_failed() {
 login_connect() {
   listener="$(script_dir)/login_listener.py"
   [ -f "$listener" ] || die "internal_error" "this copy of Beam Run is incomplete ($listener is missing). Install it again: https://github.com/$REPO/blob/main/GETTING_STARTED.md" 1
-  pk="$(python3 "$listener" pkce)"
+  pk="$(python3 -I "$listener" pkce)"
   verifier="$(printf '%s\n' "$pk" | sed -n 1p)"; state="$(printf '%s\n' "$pk" | sed -n 2p)"
   challenge="$(printf '%s\n' "$pk" | sed -n 3p)"; port="$(printf '%s\n' "$pk" | sed -n 4p)"
   ensure_config_dir; mkdir -p "$PENDING_DIR"; chmod 700 "$PENDING_DIR" 2>/dev/null || true
@@ -1382,7 +1383,7 @@ login_connect() {
   umask 077
   if [ "$paste" -eq 1 ]; then mode="paste"; else
     mode="listener"
-    if port="$(python3 "$listener" start "$pending" 2>/dev/null)"; then :; else
+    if port="$(python3 -I "$listener" start "$pending" 2>/dev/null)"; then :; else
       printf '{"ok":false,"status":"sandbox_blocked","message":"This environment blocks the local sign-in listener. Re-run this same command with network access approved (escalated permissions), or add --paste to sign in without a listener."}\n'
       exit 2
     fi
@@ -1415,7 +1416,7 @@ login_collect() {
   # beam login --wait [instance] | --callback '<address>': finish a pending Connect sign-in.
   selector="$1"; callback="$2"; pending=""; code=""; err=""
   if [ -n "$callback" ]; then
-    parsed="$(printf '%s' "$callback" | python3 "$(script_dir)/login_listener.py" query)"
+    parsed="$(printf '%s' "$callback" | python3 -I "$(script_dir)/login_listener.py" query)"
     code="$(printf '%s\n' "$parsed" | sed -n 1p)"; state="$(printf '%s\n' "$parsed" | sed -n 2p)"; err="$(printf '%s\n' "$parsed" | sed -n 3p)"
     for candidate in "$PENDING_DIR"/*; do
       if [ -n "$state" ] && [ -f "$candidate" ] && [ "$(file_value "$candidate" STATE 2>/dev/null || true)" = "$state" ]; then pending="$candidate"; break; fi
@@ -2817,7 +2818,7 @@ cmd_mcp() {
     bridge_key="$key"
     [ -n "$ACTIVE_INSTANCE_ID" ] && bridge_key=""
     BEAM_API_KEY="$bridge_key" BEAM_MCP_URL="$MCP_URL" BEAM_API_URL="$API_BASE" \
-      BEAM_CONFIG_DIR="$CONFIG_DIR" BEAM_SESSION_ID="$SESSION_ID" exec python3 "$proxy"
+      BEAM_CONFIG_DIR="$CONFIG_DIR" BEAM_SESSION_ID="$SESSION_ID" exec python3 -I "$proxy"
   fi
 
   if [ -z "$key" ]; then
@@ -3194,7 +3195,7 @@ def back_up(content):
     name = "%s-%s" % (end, hashlib.sha256(os.fsencode(path)).hexdigest()[:12])
     os.makedirs(backups, mode=0o700, exist_ok=True)
     while True:
-        now = time.time_ns()
+        now = int(time.time() * 1e9)
         backup = os.path.join(backups, "%s.%s-%09d" % (name, time.strftime("%Y%m%d-%H%M%S", time.gmtime(now // 10**9)), now % 10**9))
         if not os.path.lexists(backup):
             return write(backup, content, 0o600)

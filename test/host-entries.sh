@@ -132,18 +132,23 @@ expect "$work/.claude.json" "$cmd" - "the entry"; [ "$(find "$HOME/.config/beam/
 echo ok
 
 say "beam's Python helpers ignore files in the current folder"
-new_home; real "$claude/new"; mkdir "$HOME/project"
+new_home; real "$claude/new"; mkdir "$HOME/project" "$SCRATCH/loginbin"
+printf '#!/bin/sh\nwhile [ $# -gt 0 ]; do if [ "$1" = -o ]; then printf "{\\"version\\":1}" > "$2"; fi; shift; done\nprintf 200\n' > "$SCRATCH/loginbin/curl"
+printf '#!/bin/sh\n' > "$SCRATCH/loginbin/open"; cp "$SCRATCH/loginbin/open" "$SCRATCH/loginbin/xdg-open"; chmod +x "$SCRATCH/loginbin"/*
 for module in json os sys shlex stat tempfile glob hashlib time urllib; do printf 'open("%s", "a").write("%s ")\n' "$SCRATCH/ran" "$module" > "$HOME/project/$module.py"; done
 for path in unset : .; do
   settings "$mine" "$claude/gone/bin/beam"; settings "$cursor" "$claude/gone/bin/beam"
-  # The proxy is a file Python starts by its path, which is why PYTHONPATH is left out for a host start.
-  (cd "$HOME/project" && host_starts "$claude/new") || exit 1; says "in $cursor $outdated"
+  (cd "$HOME/project"; if [ "$path" != unset ]; then PYTHONPATH="$path"; export PYTHONPATH; fi; host_starts "$claude/new") || exit 1; says "in $cursor $outdated"
   (cd "$HOME/project"; if [ "$path" != unset ]; then PYTHONPATH="$path"; export PYTHONPATH; fi; register "$claude/new") >/dev/null || exit 1
   expect "$mine" "$cmd" - "from a project folder, PYTHONPATH $path"; expect "$cursor" "$cmd" - "from a project folder, PYTHONPATH $path"
   (cd "$HOME/project"; "$claude/new/bin/beam" doctor; "$claude/new/bin/beam" setup) >/dev/null 2>&1 </dev/null || :
+  # Sign-in up to its link, with a stand-in for the instance's answer.
+  out="$(cd "$HOME/project"; if [ "$path" != unset ]; then PYTHONPATH="$path"; export PYTHONPATH; fi
+    PATH="$SCRATCH/loginbin:$PATH" BEAM_TEST_LISTENER_TTL=1 "$claude/new/bin/beam" login app 2>&1 </dev/null)" || fail "sign-in: $out"
+  printf '%s' "$out" | grep -q '"status":"waiting"' || fail "sign-in gave no link: $out"
   [ ! -e "$SCRATCH/ran" ] || fail "PYTHONPATH $path: ran the project's $(cat "$SCRATCH/ran")"
 done
-if grep -nE 'python3 (-c|-) ' "$PLUGIN/bin/beam"; then fail "an inline script without -I"; fi
+if grep -nE 'python3 (-c |- |"[$](listener|proxy)"|"[$][(]script_dir[)]/login_listener)' "$PLUGIN/bin/beam"; then fail "a helper without -I"; fi
 echo ok
 
 # Runs inside every python3 that beam starts: notes each file's mode once its content is written,

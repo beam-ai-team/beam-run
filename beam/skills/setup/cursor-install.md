@@ -103,18 +103,7 @@ tar -xzf "$new/beam-run.tar.gz" -C "$new" &&
 sh "$new/beam-run-main/beam/install.sh"
 ```
 
-2. Run `beam login <instance>` and approve the Connect link in your browser. That also adds Beam to `~/.cursor/mcp.json`. Only if there is no `beam` entry in it afterwards, merge this:
-
-```json
-{
-  "mcpServers": {
-    "beam": {
-      "command": "beam",
-      "args": ["mcp"]
-    }
-  }
-}
-```
+2. Run `beam login <instance>` and approve the Connect link in your browser. That also adds Beam to `~/.cursor/mcp.json`. If there is no `beam` entry in it afterwards, run `beam register`.
 
 3. Fully restart Cursor, so that it reads `~/.cursor/mcp.json` again.
 
