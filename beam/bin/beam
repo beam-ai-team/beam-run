@@ -36,6 +36,7 @@ VERSION=""
 REPO="beam-ai-team/beam-run"
 PRODUCTION_API_BASE="https://api.beamstudio.ai"
 PRODUCTION_MCP_URL="https://api.beamstudio.ai/mcp"
+DISCOVERY_INSTALL="curl -fsSL https://discovery.beam.ai/cli/install | sh"
 
 # A developer shell often exports localhost endpoints for a running Beam stack.
 # Plugins inherit that shell environment, so silently honouring those values can
@@ -1081,7 +1082,7 @@ cmd_help() {
 beam $VERSION — Beam Core CLI for coding agents
 
 Usage:
-  beam setup                 guided install: PATH + auth + MCP registration
+  beam setup                 guided install: PATH + Process Discovery + auth + MCP registration
   beam register              register the Beam MCP server with your agent
   beam doctor                self-diagnose install/auth/connection (human checklist)
   beam login <instance>      connect in your browser (app, staging, enterprise, a region such as anz, or a workspace URL)
@@ -2997,6 +2998,27 @@ path_line() {
   fi
 }
 
+find_discovery() {
+  # The install writes ~/.local/bin/discovery, which a stock macOS PATH does not include.
+  if command -v discovery >/dev/null 2>&1; then printf 'discovery'
+  elif [ -x "${HOME:-}/.local/bin/discovery" ]; then printf '%s' "$HOME/.local/bin/discovery"
+  else return 1; fi
+}
+
+install_discovery() {
+  # Never stops setup: Beam works without Discovery. The install's own reason goes
+  # to stderr as printed; its stdout (a PATH hint setup already covers, and a version) is dropped.
+  printf 'Installing Process Discovery…\n' >&2
+  discovery_ready=0
+  # Offline, curl fails but sh reads nothing and exits 0, so also check that a launcher is there.
+  if sh -c "$DISCOVERY_INSTALL" >/dev/null && find_discovery >/dev/null; then discovery_ready=1; fi
+}
+
+discovery_line() {
+  if [ "$discovery_ready" = "1" ]; then printf '  ✅ Process Discovery installed\n'
+  else printf '  ⬜ Process Discovery not ready (reason above). Beam works without it; run beam setup again to retry\n'; fi
+}
+
 cmd_setup() {
   emit_event install
   # Install + PATH (always).
@@ -3008,6 +3030,7 @@ cmd_setup() {
   fi
   if add_to_path_rc >/dev/null 2>&1; then path_added=1; else path_added=0; fi
   emit_event path_ok
+  install_discovery
 
   # Signed in? Verify the key, then resolve the workspace every time onboarding
   # runs. A sole workspace is selected automatically; multiple workspaces are
@@ -3019,6 +3042,7 @@ cmd_setup() {
     printf '🎉 Beam is connected!\n\n'
     printf '  ✅ Plugin installed\n'
     path_line
+    discovery_line
     printf '  ✅ %s Beam instances saved\n' "$(profile_count)"
     printf '  ⬜ Choose this session\n'
     printf '\nNext:\n  beam instance list\n  beam checkout <instance> [workspace]\n'
@@ -3049,6 +3073,7 @@ cmd_setup() {
     # Agents and CI are non-interactive, so retain explicit, safe next steps
     # for those callers instead of attempting to read a key from stdin.
     if [ -t 0 ]; then
+      discovery_line >&2
       printf '🔑 Finish setup by signing in now.\n\n' >&2
       cmd_login
       return 0
@@ -3056,6 +3081,7 @@ cmd_setup() {
     printf '🚀 Beam is installed — one quick step to finish.\n\n'
     printf '  ✅ Plugin installed\n'
     path_line
+    discovery_line
     printf '  ⬜ Sign in\n'
     printf '\nNext:\n'
     printf '  🔑 Copy a URL from your Beam workspace, then run: beam login <that URL>\n'
@@ -3066,6 +3092,7 @@ cmd_setup() {
   else printf '🚀 Almost there — one step left.\n\n'; fi
   printf '  ✅ Plugin installed\n'
   path_line
+  discovery_line
   printf '  ✅ Signed in\n'
   if [ -n "$ws" ]; then
     if [ -n "$ws_name" ]; then printf '  ✅ Workspace selected: %s\n' "$ws_name"; else printf '  ✅ Workspace selected: %s\n' "$ws"; fi
@@ -3092,10 +3119,9 @@ cmd_setup() {
 cmd_discovery() {
   # Beam Process Discovery ships its own CLI. beam hands every argument to it
   # unchanged, so its sign-in, JSON and exit codes (3 = sign in) are its own.
-  if ! command -v discovery >/dev/null 2>&1; then
-    die "discovery_not_installed" "the Discovery CLI is not on PATH. In a discovery-app checkout run: pnpm install && pnpm link --global. Then retry beam discovery." 1
-  fi
-  exec discovery "$@"
+  discovery_bin="$(find_discovery)" ||
+    die "discovery_not_installed" "Beam Process Discovery is not installed. Install it with: $DISCOVERY_INSTALL" 1
+  exec "$discovery_bin" "$@"
 }
 
 cmd_uninstall() {
