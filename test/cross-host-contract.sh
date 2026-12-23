@@ -74,34 +74,53 @@ python3 - <<'PY' || exit 1
 import re, subprocess
 from pathlib import Path
 
-install = "curl -fsSL https://discovery.beam.ai/cli/install | sh"
-listed = {"--help", "--help --json", "<command>", "<command> --help", "<cmd>"}
+# Discovery's first words, to tell "beam discovery report" from "Run beam discovery again." in a sentence.
+# In code any word counts. Not caught, because it is also plain English: "a discovery campaign" outside code.
+WORDS = ("login|logout|whoami|setup|support|workspace|campaign|person|session|interview|remind|language|report|process-report|"
+         "build-report|conversation|transcripts|traces?|opportunity|task|company-map|research|copilot|ai|auth")
+COMMAND = r"(?:beam )?discovery +(?!--(?:help|version|json)\b)[a-z-][\w-]*"
+OPTION = r"--(?:wait|paste|callback|attempt|workspace)\b"
+
+
+def copies(text, section=False):
+    """What in this text is Discovery's own. section: it is all about Discovery, not Beam's own sign-in."""
+    found, fenced = [], False
+    for line in text.split("\n"):
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+            continue
+        if fenced: found += re.findall(r"(?:^|[;&|(]|\$ )\s*(" + COMMAND + ")", line)
+        found += [code for code in re.findall(r"`([^`]+)`", line) if re.match(COMMAND, code)]
+        found += re.findall(rf"\b(?:beam discovery +(?:{WORDS})|discovery (?:login|logout|whoami))\b(?!-)", line)
+        found += re.findall(r"\bsigned_in\b", line)
+        if section or "discovery" in line.lower():  # `beam login` has options of the same names
+            found += re.findall(OPTION, re.sub(r"\bbeam login\b[^`.;,]*", "", line))
+        if section: found += re.findall(r"\bsandbox_blocked\b|(?i:\bexit (?:code )?`?(?![03]\b)\d+)", line)
+    return found
+
+
+for text in ("Run beam discovery campaign list.", "```\ndiscovery task list\n```", "`discovery workspace use <id>`", "Then run discovery login.",
+             "Discovery: repeat `login --wait`", "Paste it into Discovery with --callback", 'until it says "signed_in"', "`discovery --paste`"):
+    if not copies(text): raise SystemExit(f"FAIL: this check misses a copy: {text}")
+for text in ("Run beam discovery again.", "`discovery --version`", "`beam login --wait <instanceId>`", "Unlike Discovery, run `beam login --callback '<address>'`.",
+             "`beam discovery <command> --help`", "Beam discovery is installed", "a discovery campaign", "```\nbeam discovery --help\n```"):
+    if copies(text): raise SystemExit(f"FAIL: this check stops a normal sentence: {text}")
+
 wrong = []
 for name in subprocess.check_output(["git", "ls-files", "-z"], text=True).split("\0"):
-    path = Path(name)
-    if not name or not path.is_file() or path.suffix in {".png", ".jpg"} or name.startswith("test/"):
-        continue
-    text = path.read_text()
-    # `discovery ...` in code, and "beam discovery <next word>" anywhere. "beam discovery" alone is the hand-off.
-    for code in re.findall(r"`(?:beam )?discovery ([^`\n]+)`", text):
-        if code not in listed: wrong.append(f"{name}: discovery {code}")
-    for word in re.findall(r"beam discovery +([\w<-][^\s`)\"]*)", text):
-        if word not in {"--help", "<command>", "<cmd>"}: wrong.append(f"{name}: beam discovery {word}")
-
-skill = Path("beam/skills/beam/SKILL.md").read_text()
-section = skill.split("## Process Discovery\n", 1)[1].split("\n## ", 1)[0]
-allowed = {"beam login", "setup", "discovery", "beam discovery", "discovery_not_installed", install} | {f"beam discovery {x}" for x in listed}
-for code in re.findall(r"`([^`]+)`", section):
-    if code not in allowed: wrong.append(f"beam/skills/beam/SKILL.md, Process Discovery: {code}")
-wrong += [f"beam/skills/beam/SKILL.md, Process Discovery: exit {n}" for n in re.findall(r"(?i)exit (?:code )?(\d+)", section) if n != "3"]
+    if name == "beam/bin/beam" or (name.endswith(".md") and not name.startswith("test/")):
+        wrong += [f"{name}: {copy}" for copy in copies(Path(name).read_text())]
+section = Path("beam/skills/beam/SKILL.md").read_text().split("## Process Discovery\n", 1)[1].split("\n## ", 1)[0]
+wrong += [f"beam/skills/beam/SKILL.md, Process Discovery: {copy}" for copy in copies(section, section=True)]
 if wrong:
     raise SystemExit("FAIL: Beam Run repeats Discovery's own commands, options or messages:\n  " + "\n  ".join(sorted(set(wrong))))
+
+install = "curl -fsSL https://discovery.beam.ai/cli/install | sh"
 for needed in ("beam discovery --help --json", "Exit 3 means sign in", install):
     if needed not in section: raise SystemExit(f"FAIL: the beam skill's Process Discovery section lacks: {needed}")
-setup = Path("beam/skills/setup/SKILL.md").read_text()
-if install not in setup: raise SystemExit("FAIL: the setup skill lacks Discovery's install line")
+if install not in Path("beam/skills/setup/SKILL.md").read_text(): raise SystemExit("FAIL: the setup skill lacks Discovery's install line")
 if f'DISCOVERY_INSTALL="{install}"' not in Path("beam/bin/beam").read_text(): raise SystemExit("FAIL: beam and the skills name different install lines")
 PY
-ok "no Discovery command, option or message is copied, and the install line is in both skills"
+ok "no copy of Discovery's own wording, and the install line is in both skills"
 
 printf '\nCross-host contract checks PASSED.\n'

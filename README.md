@@ -83,8 +83,8 @@ curl -fsSL https://discovery.beam.ai/cli/install | sh
 ```
 
 If it prints a line that puts `discovery` on your PATH, run that line. Then `discovery --help` shows
-how to sign in and what it can do. If you ran `beam setup`, Discovery is installed already: run
-`beam discovery --help`.
+its commands, also the ones for the setup steps and for signing in. If `beam setup` showed ✅ for
+Process Discovery, it is installed already: run `beam discovery --help`.
 
 **Copy this into your agent:**
 

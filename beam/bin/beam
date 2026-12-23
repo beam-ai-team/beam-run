@@ -3086,7 +3086,9 @@ PY
 mcp_host_json() {
   # $2 = a host's settings file; $1 = what to do with the "beam" entries in it:
   #   look    print "user<TAB>kind<TAB>command<TAB>-", and from Claude Code's file, for each project
-  #           with an entry of its own, "project<TAB>kind<TAB>command<TAB>folder". The kind is none,
+  #           with an entry of its own, "project<TAB>kind<TAB>command<TAB>folder", or "inside" in
+  #           place of "project" where `claude mcp` in that folder can act on another folder's entry.
+  #           The kind is none,
   #           current (starts $BEAM_REG_COMMAND), old (starts something else, in exactly a form
   #           `beam register` wrote) or other. Only old ones have their command, the rest "-".
   #   has     succeed when the user has one
@@ -3131,6 +3133,21 @@ def entries(data):
             yield path, servers["beam"]
 
 
+def is_root(folder):
+    """Whether `claude mcp` run in this folder acts on this folder's entry. In a git repository it acts
+    on the main checkout's, also from a subfolder or a worktree, so when in doubt: no."""
+    if os.path.realpath(folder) != folder:
+        return False
+    git = os.path.join(folder, ".git")
+    if os.path.lexists(git):         # a worktree and a submodule have a file here
+        return not os.path.islink(git) and os.path.isfile(os.path.join(git, "HEAD"))
+    while folder != os.path.dirname(folder):
+        folder = os.path.dirname(folder)
+        if os.path.lexists(os.path.join(folder, ".git")):
+            return False
+    return True
+
+
 def look(data):
     if "beam" not in servers_of(data):
         print("user\tnone\t-\t-")
@@ -3140,7 +3157,7 @@ def look(data):
         if not path:
             print("user", kind, starts, "-", sep="\t")
         elif path.isprintable() and (kind == "old" or os.path.isdir(path)):
-            print("project", kind, starts, shlex.quote(path), sep="\t")
+            print("project" if is_root(path) else "inside", kind, starts, shlex.quote(path), sep="\t")
 
 
 def change(data):
@@ -3251,10 +3268,11 @@ EOF
   if [ "$kind" = current ]; then starts=1
   elif [ "$kind" = old ] && own_old_entry "$entry" && [ -x "$entry" ]; then starts=1; fi
   if [ "$starts" = 1 ]; then hosts="$hosts $1"; else kept="$kept $1"; fi
-  if [ "$1" != cursor ] && [ "$claude_plugin" = 1 ]; then
+  if [ "$starts" = 1 ] && [ "$1" != cursor ] && [ "$claude_plugin" = 1 ]; then
     todo="${todo}To have Beam only once in Claude Code: $3$_NL  Its plugin starts Beam already, so the \"beam\" entry in $2 can make Beam show twice.$_NL"
   elif [ "$starts" = 0 ]; then
-    notes="${notes}Left as it is: the \"beam\" entry in $2. If it is your own, keep it.$_NL  To have Beam's instead: $3, then run beam register again$_NL"
+    notes="${notes}Left as it is: the \"beam\" entry in $2. If it is your own, keep it.$_NL"
+    if [ "$1" = cursor ] || [ "$claude_plugin" != 1 ]; then notes="${notes}  To have Beam's instead: $3, then run beam register again$_NL"; fi
   fi
 }
 
@@ -3292,8 +3310,9 @@ cmd_register() {
     # Before 0.7.1-prism.11 Beam registered itself for one project only, through Claude Code, and in
     # that project such an entry goes before the user's.
     while IFS="$TAB" read -r place kind _ folder; do
-      if [ "$place" != project ]; then continue; fi
-      if [ "$claude_name" = claude-code ]; then remove="(cd $folder && claude mcp remove --scope local beam)"
+      case "$place" in project|inside) ;; *) continue ;; esac
+      # A command only where it surely takes out this entry, and only for an entry that is Beam's.
+      if [ "$claude_name $place $kind" = "claude-code project current" ]; then remove="(cd $folder && claude mcp remove --scope local beam)"
       else remove="in $settings, under \"projects\" and that folder, take \"beam\" out of \"mcpServers\""; fi
       case "$kind $claude_plugin" in
         "current 0") ;;

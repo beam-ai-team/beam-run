@@ -18,26 +18,29 @@ checklist and one clear next action at a time.
 
 ## Only Process Discovery
 
-For installing Beam Process Discovery (the Discovery CLI) or its setup steps, on this computer
-or another, for the user or someone else, use this section and skip the flow below. Discovery
-needs no Beam Run, no coding agent and no Beam sign-in. Its own install line, for a terminal
-with Node 22.18 or newer:
+For someone who wants only Beam Process Discovery (the Discovery CLI), or its setup steps, on this
+computer or another. Use this section and skip the flow below: Discovery needs no Beam Run, no
+coding agent and no Beam sign-in. Its own install line, for a terminal with Node 22.18 or newer:
 
 ```bash
 curl -fsSL https://discovery.beam.ai/cli/install | sh
 ```
 
-It installs the `discovery` command and prints what is still missing, such as a newer Node or the
-line that puts `discovery` on PATH. That line comes before the next step.
+1. **Look first.** `beam discovery --help` works here only if Discovery is installed here.
+   If it is, and they want it here, go to step 3.
+2. **Install it.**
+   - On this computer, when the user wants it here: ask whether you may run the line. Run it only
+     after a clear yes. After a no, give them the line to run themselves.
+   - On another computer, for someone else, or when the user only asks how: run nothing. Give the
+     line; the person at that computer runs it in a terminal.
+   - It prints what is still missing, such as a newer Node or the line that puts `discovery` on
+     PATH. That comes before the next step.
+3. **The steps after that** come from Discovery, not from memory. `discovery --help` lists its
+   commands, and one of them prints the setup steps. If Discovery is installed here, run both through
+   `beam` and give the user all the steps, in order. If not, tell them to do that after installing.
 
-Discovery itself knows the steps after that, so do not write them from memory. Run
-`beam discovery --help`: under sign-in it lists the command that shows the setup steps. Run
-that one too and give the user all the steps it prints, in order. If Discovery is not installed
-here, give the line above and say that `discovery --help` lists the setup steps and the sign-in
-once it is installed.
-
-Someone who also wants Beam Run in their coding agent does not need the line: the flow below
-installs Discovery too.
+To use Discovery here once it is installed, continue with the beam skill's Process Discovery section.
+If they also want Beam Run in their coding agent, the flow below installs Discovery too.
 
 ## Flow
 
@@ -53,7 +56,6 @@ beam setup
 It installs `beam`, puts it on PATH (and your shell rc), installs Process Discovery, and, in an interactive terminal, immediately starts sign-in. If the caller has no terminal (as in an agent or CI), it prints the next step instead. Once signed in, it registers the Beam MCP server. Branch on the exit code:
 - **0** → installed, signed in, registered → go to step 4.
 - **3** (non-interactive and not signed in) → do step 3, then re-run `beam setup`.
-- **Only Process Discovery wanted** → stop here once its line shows ✅. It needs no Beam sign-in: continue with the beam skill's Process Discovery section.
 - **Process Discovery ⬜** → not a failed setup. Give the user the reason it printed and carry on.
 - **127 / `beam` not found** → resolve the launcher (see Fallbacks) and re-run with its absolute path.
 
