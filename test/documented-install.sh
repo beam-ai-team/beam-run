@@ -41,6 +41,7 @@ STUB
 printf '#!/bin/sh\nexit 0\n' > "$SCRATCH/bin/open"; cp "$SCRATCH/bin/open" "$SCRATCH/bin/xdg-open"; chmod +x "$SCRATCH"/bin/*
 PATH="$SCRATCH/bin:$ROOT/test/fixtures/stub-bin:$PATH"; export PATH
 BEAM_TEST_LISTENER_TTL=3; export BEAM_TEST_LISTENER_TTL
+TMPDIR="$SCRATCH/tmp"; export TMPDIR; mkdir "$TMPDIR"  # the lines make their temporary folder here
 
 lines_after() {  # $1 = file, $2 = a line in it: the first code block below that line
   awk -v at="$2" '$0 == at { found = 1; next } found && /^```/ { if (inside) exit; inside = 1; next } inside' "$1" > "$SCRATCH/lines"
