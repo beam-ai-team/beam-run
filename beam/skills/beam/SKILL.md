@@ -33,8 +33,7 @@ requests to their parent. Reconcile unknown mutation outcomes before retrying.
 
 ## Start with the session
 
-A Process Discovery request (campaigns, interviews, reports, the company map) skips
-this section: go straight to [Process Discovery](#process-discovery).
+A Process Discovery request skips this section: go straight to [Process Discovery](#process-discovery).
 
 Initialize the conversation before scoped work. In Codex, run `beam checkout`
 through the terminal and use the CLI mappings for the rest of that conversation.
@@ -186,23 +185,28 @@ belong to the host, unless a playbook step needs them.
 
 ## Process Discovery
 
-Beam Process Discovery (campaigns, interviews, reports, the company map) has its own
-CLI and its own sign-in; the playbooks and action list above do not cover it. Run it as
-`beam discovery <command>`; `beam discovery --help` lists the commands. It never uses
-the Beam session or `beam login`.
+Beam Process Discovery finds out how a company's work is really done, through campaigns of
+interviews with its people. It has its own CLI and its own sign-in: the playbooks and action
+list above do not cover it, and it never uses the Beam session or `beam login`. Run it as
+`beam discovery <command>`.
 
-- Exit 3 means sign in: run `beam discovery login`, give the user the link it returns,
-  then repeat the `discovery login --wait` command it printed, exactly as printed but
-  through `beam`, every few seconds until it says "Signed in". Never loop on `login` itself.
-- No workspace chosen: run `beam discovery workspace list`, ask which one, then add
-  `--workspace <workspace>` to each command. Only if the user wants it kept for later
-  requests, run `beam discovery workspace use <workspace>`, which saves it.
-- Exit 4 means a person has to agree: show the user what it printed and ask. Never
-  agree for them.
-- "This environment blocks …" (`sandbox_blocked` with `--json`): Discovery keeps its
-  sign-in outside the project, so a sandbox refuses it. Re-run the same command with
-  escalated permissions. If the local listener is still refused, use
-  `beam discovery login --paste`, have the user paste the address the browser ends on,
-  and run `beam discovery login --callback '<address>'`.
+**Learn it from the CLI, not from this file or from memory.** `beam discovery --help` is the
+short list, `beam discovery --help --json` is every command with its options, and
+`beam discovery <command> --help` explains one. Look there before you name a command, and
+before you say that Discovery cannot do something.
+
+- What it prints says `discovery` where you run `beam discovery`. Change nothing else in a
+  command it gives you.
+- Exit 3 means sign in: follow the steps it prints. Show the sign-in link as a clickable
+  link. While it is still waiting, repeat the command it names for that every few seconds;
+  never start the sign-in again.
+- After any other refusal, do what its message says. If a sandbox is in the way, re-run the
+  same command with escalated permissions.
+- When it needs a choice or a person's agreement, show the user what it printed and ask.
+  Never agree for them. It does not ask before everything itself: before a command that
+  contacts people, or changes or deletes something the user did not ask for, say what will
+  happen and wait for a clear yes.
 - `discovery_not_installed`: offer to run
   `curl -fsSL https://discovery.beam.ai/cli/install | sh`, then repeat the request.
+- A question about installing Discovery or setting it up, here or for someone else: use the
+  `setup` skill's "Only Process Discovery" section.

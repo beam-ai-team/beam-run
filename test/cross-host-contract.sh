@@ -67,4 +67,41 @@ grep -q 'never narrate each command' beam/skills/beam/SKILL.md || fail "public s
 if find beam/playbooks -name SKILL.md | grep -q .; then fail "playbooks must not be host-discoverable skills"; fi
 ok "playbooks and builder material stay out of host skill discovery"
 
+printf '\n=== Discovery is learned from its own CLI ===\n'
+# Beam Run keeps the hand-off, the install line, exit 3 and one sentence on what Discovery is for. A
+# copy of a Discovery command, option or message goes wrong when Discovery changes it, and nothing fails.
+python3 - <<'PY' || exit 1
+import re, subprocess
+from pathlib import Path
+
+install = "curl -fsSL https://discovery.beam.ai/cli/install | sh"
+listed = {"--help", "--help --json", "<command>", "<command> --help", "<cmd>"}
+wrong = []
+for name in subprocess.check_output(["git", "ls-files", "-z"], text=True).split("\0"):
+    path = Path(name)
+    if not name or not path.is_file() or path.suffix in {".png", ".jpg"} or name.startswith("test/"):
+        continue
+    text = path.read_text()
+    # `discovery ...` in code, and "beam discovery <next word>" anywhere. "beam discovery" alone is the hand-off.
+    for code in re.findall(r"`(?:beam )?discovery ([^`\n]+)`", text):
+        if code not in listed: wrong.append(f"{name}: discovery {code}")
+    for word in re.findall(r"beam discovery +([\w<-][^\s`)\"]*)", text):
+        if word not in {"--help", "<command>", "<cmd>"}: wrong.append(f"{name}: beam discovery {word}")
+
+skill = Path("beam/skills/beam/SKILL.md").read_text()
+section = skill.split("## Process Discovery\n", 1)[1].split("\n## ", 1)[0]
+allowed = {"beam login", "setup", "discovery", "beam discovery", "discovery_not_installed", install} | {f"beam discovery {x}" for x in listed}
+for code in re.findall(r"`([^`]+)`", section):
+    if code not in allowed: wrong.append(f"beam/skills/beam/SKILL.md, Process Discovery: {code}")
+wrong += [f"beam/skills/beam/SKILL.md, Process Discovery: exit {n}" for n in re.findall(r"(?i)exit (?:code )?(\d+)", section) if n != "3"]
+if wrong:
+    raise SystemExit("FAIL: Beam Run repeats Discovery's own commands, options or messages:\n  " + "\n  ".join(sorted(set(wrong))))
+for needed in ("beam discovery --help --json", "Exit 3 means sign in", install):
+    if needed not in section: raise SystemExit(f"FAIL: the beam skill's Process Discovery section lacks: {needed}")
+setup = Path("beam/skills/setup/SKILL.md").read_text()
+if install not in setup: raise SystemExit("FAIL: the setup skill lacks Discovery's install line")
+if f'DISCOVERY_INSTALL="{install}"' not in Path("beam/bin/beam").read_text(): raise SystemExit("FAIL: beam and the skills name different install lines")
+PY
+ok "no Discovery command, option or message is copied, and the install line is in both skills"
+
 printf '\nCross-host contract checks PASSED.\n'

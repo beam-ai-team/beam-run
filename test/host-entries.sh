@@ -227,7 +227,11 @@ register "$claude/new" | grep -qF '"registered":"claude-code cursor"' || fail "d
 "$claude/new/bin/beam" doctor 2>&1 | grep -q 'registered in: claude cursor' || fail "doctor does not count the plugin"
 settings "$mine" "$claude/gone/bin/beam" "$(by_claude "$claude/gone/bin/beam")"; register "$claude/new" >/dev/null
 expect "$mine" "$cmd" "$(by_claude "$cmd")" "entries beside the plugin"
-says 'Beam can show twice'; says 'claude mcp remove --scope user beam'; says "(cd '$HOME/site' && claude mcp remove --scope local beam)"
+says 'can make Beam show twice'; says "To have Beam only once in the project '$HOME/site': (cd '$HOME/site' && claude mcp remove --scope local beam)"
+[ "$(head -n 1 "$SCRATCH/said")" = 'To have Beam only once in Claude Code: claude mcp remove --scope user beam' ] || fail "what to do does not come first: $(cat "$SCRATCH/said")"
+says 'Corrected the old "beam" entry in'
+settings "$mine" - "$(by_claude "$claude/gone/bin/beam")"; register "$claude/new" >/dev/null
+head -n 1 "$SCRATCH/said" | grep -qF "To have Beam only once in the project '$HOME/site': (cd " || fail "what to do does not come first: $(cat "$SCRATCH/said")"
 echo ok
 
 say "unless the plugin is surely on everywhere, register adds the entry"
@@ -252,7 +256,7 @@ done
 # The old entry of a project that switched the plugin off locally is all that starts Beam there.
 new_home; real "$claude/new"; claude_plugin "$HOME/.claude" "$claude/new" true; entry="$(by_claude "$claude/new/bin/beam")"; settings "$mine" - "$entry"
 mkdir -p "$HOME/site/.claude"; echo "$off" > "$HOME/site/.claude/settings.local.json"; host_starts "$claude/new"; expect "$mine" - "$entry" "that project's entry after a start"
-register "$claude/new" >/dev/null; expect "$mine" "$cmd" "$(by_claude "$cmd")" "that project's entry"; says "(cd '$HOME/site' && claude mcp remove --scope local beam)"
+register "$claude/new" >/dev/null; expect "$mine" "$cmd" "$(by_claude "$cmd")" "that project's entry"; says "If Beam shows twice in the project '$HOME/site': (cd '$HOME/site' && claude mcp remove --scope local beam)"
 echo ok
 
 say "register writes a path that lasts"

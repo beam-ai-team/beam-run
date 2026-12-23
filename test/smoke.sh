@@ -46,18 +46,18 @@ printf 'args:'; for a in "$@"; do printf ' [%s]' "$a"; done; printf '\n'
 exit 3
 STUB
 chmod +x "$DISCOVERY_STUB/discovery"
-set +e; out="$(PATH="$DISCOVERY_STUB:$PATH" "$BEAM" discovery campaign show "Q3 hiring" --json 2>&1)"; rc=$?; set -e
-[ "$out" = "args: [campaign] [show] [Q3 hiring] [--json]" ] || fail "discovery arguments changed on the way: $out"
+set +e; out="$(PATH="$DISCOVERY_STUB:$PATH" "$BEAM" discovery "<any command>" two "three four" --five 2>&1)"; rc=$?; set -e
+[ "$out" = "args: [<any command>] [two] [three four] [--five]" ] || fail "discovery arguments changed on the way: $out"
 [ "$rc" -eq 3 ] || fail "expected discovery's own exit 3 to pass through, got $rc"
 NO_DISCOVERY_PATH="$ROOT/test/fixtures/stub-bin:/usr/bin:/bin"
-set +e; out="$(PATH="$NO_DISCOVERY_PATH" "$BEAM" discovery whoami 2>&1)"; rc=$?; set -e
+set +e; out="$(PATH="$NO_DISCOVERY_PATH" "$BEAM" discovery --help 2>&1)"; rc=$?; set -e
 [ "$rc" -eq 1 ] || fail "expected exit 1 when discovery is not installed, got $rc"
 printf '%s' "$out" | grep -q '"discovery_not_installed"' || fail "missing discovery_not_installed error: $out"
 printf '%s' "$out" | grep -qF 'curl -fsSL https://discovery.beam.ai/cli/install | sh' || fail "missing install command: $out"
 [ ! -e "$HOME/.local/bin/discovery" ] || fail "beam discovery installed something"
 mkdir -p "$HOME/.local/bin"; cp "$DISCOVERY_STUB/discovery" "$HOME/.local/bin/discovery"
-set +e; out="$(PATH="$NO_DISCOVERY_PATH" "$BEAM" discovery campaign show "Q3 hiring" --json 2>&1)"; rc=$?; set -e
-[ "$out" = "args: [campaign] [show] [Q3 hiring] [--json]" ] || fail "discovery off PATH was not run from ~/.local/bin: $out"
+set +e; out="$(PATH="$NO_DISCOVERY_PATH" "$BEAM" discovery "<any command>" two "three four" --five 2>&1)"; rc=$?; set -e
+[ "$out" = "args: [<any command>] [two] [three four] [--five]" ] || fail "discovery off PATH was not run from ~/.local/bin: $out"
 [ "$rc" -eq 3 ] || fail "expected exit 3 from ~/.local/bin/discovery, got $rc"
 rm -f "$HOME/.local/bin/discovery"
 echo "ok"
@@ -113,7 +113,7 @@ printf '%s' "$out" | grep -q '✅ Process Discovery installed' || fail "good ins
 setup_with ""
 printf '%s' "$out" | grep -q '✅ Process Discovery installed' || fail "a working install was not recognised offline: $out"
 if printf '%s' "$out$err" | grep -q 'ran: --version'; then fail "setup showed the version check: $out $err"; fi
-[ "$(PATH="$NO_DISCOVERY_PATH" "$BEAM" discovery whoami 2>/dev/null)" = "ran: whoami" ] || fail "beam discovery does not run after setup"
+[ "$(PATH="$NO_DISCOVERY_PATH" "$BEAM" discovery --help 2>/dev/null)" = "ran: --help" ] || fail "beam discovery does not run after setup"
 rm -rf -- "$DISCOVERY_STUB"
 echo "ok"
 say "unconfirmed agent deletion exits 2"

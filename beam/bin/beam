@@ -1148,7 +1148,7 @@ Usage:
   beam models                live model catalog of the workspace (default, credits per run)
   beam docs <query>          search the live Beam docs (docs.beam.ai) and read a page; no sign-in
   beam discovery <cmd>       Beam Process Discovery: runs the installed discovery CLI with the same
-                             arguments (beam discovery --help); it signs in on its own with beam discovery login
+                             arguments (beam discovery --help); it has its own sign-in
   beam mcp check [--tool n]  verify MCP auth and optionally a tool's availability
   beam mcp                   local session-aware MCP bridge
   beam uninstall
@@ -3237,13 +3237,13 @@ register_host() {
   # $1 = the host's name in the reply, $2 = its settings file, $3 = how to take its entry out.
   # Returns 1 when the user has no entry yet. An entry is never taken out, and the only ones changed
   # have exactly a form `beam register` wrote and start a copy of Beam. That takes the person's own
-  # `beam register`, not setup or login.
+  # `beam register`, not setup or login. What it has to say goes to $todo (something to do) or $notes.
   found=""; kind=""; entry=""; starts=0
   command -v python3 >/dev/null 2>&1 || return 1
   if [ "$register_auto" = 0 ] && BEAM_REG_OLD="$(own_old_entries "$2")" && [ -n "$BEAM_REG_OLD" ] && mcp_host_json point "$2"; then
-    printf 'Corrected the old "beam" entry in %s. It follows updates now.\n' "$2" >&2
+    notes="${notes}Corrected the old \"beam\" entry in $2. It follows updates now.$_NL"
   fi
-  found="$(mcp_host_json look "$2")" || { printf 'Could not read %s, so it was left as it is.\n' "$2" >&2; return 0; }
+  found="$(mcp_host_json look "$2")" || { notes="${notes}Could not read $2, so it was left as it is.$_NL"; return 0; }
   IFS="$TAB" read -r _ kind entry _ <<EOF
 $found
 EOF
@@ -3252,9 +3252,9 @@ EOF
   elif [ "$kind" = old ] && own_old_entry "$entry" && [ -x "$entry" ]; then starts=1; fi
   if [ "$starts" = 1 ]; then hosts="$hosts $1"; else kept="$kept $1"; fi
   if [ "$1" != cursor ] && [ "$claude_plugin" = 1 ]; then
-    printf 'The "beam" entry in %s stays. Claude Code'"'"'s plugin starts Beam too, so Beam can show twice.\n  To take the entry out: %s\n' "$2" "$3" >&2
+    todo="${todo}To have Beam only once in Claude Code: $3$_NL  Its plugin starts Beam already, so the \"beam\" entry in $2 can make Beam show twice.$_NL"
   elif [ "$starts" = 0 ]; then
-    printf 'Left as it is: the "beam" entry in %s. If it is your own, keep it.\n  To have Beam'"'"'s instead: %s, then run beam register again\n' "$2" "$3" >&2
+    notes="${notes}Left as it is: the \"beam\" entry in $2. If it is your own, keep it.$_NL  To have Beam's instead: $3, then run beam register again$_NL"
   fi
 }
 
@@ -3263,10 +3263,10 @@ cmd_register() {
   # for each session from Beam's private config. $1 = auto when setup or login calls this.
   register_auto=0; if [ "${1:-}" = auto ]; then register_auto=1; fi
   warn_if_loopback_was_ignored
-  hosts=""; kept=""
+  hosts=""; kept=""; todo=""; notes=""
   BEAM_REG_COMMAND="$(stable_command)"
-  by_hand='take "beam" out of "mcpServers" in that file'
-  settings="$(claude_settings)"; claude_name="claude-desktop"; take_out="$by_hand"
+  by_hand='take "beam" out of "mcpServers" in'
+  settings="$(claude_settings)"; claude_name="claude-desktop"; take_out="$by_hand $settings"
   if command -v claude >/dev/null 2>&1; then claude_name="claude-code"; take_out="claude mcp remove --scope user beam"; fi
   # 1 = the plugin starts Beam everywhere, maybe = it is installed, but perhaps not on in every project
   claude_plugin=0
@@ -3277,37 +3277,39 @@ cmd_register() {
     if register_host "$claude_name" "$settings" "$take_out"; then :
     elif [ "$claude_plugin" = 1 ]; then
       hosts="claude-code"
-      printf 'No entry added to Claude Code: its Beam plugin is on in every project and starts Beam.\n' >&2
+      notes="${notes}No entry added to Claude Code: its Beam plugin is on in every project and starts Beam.$_NL"
     # Prefer the official CLI when present (it keeps its own bookkeeping). Without a scope it would
     # register Beam only for the folder this happens to run in. The Claude desktop app has no CLI
     # and reads the same file.
     elif [ "$claude_name" = claude-code ] && claude mcp add --scope user beam -- "$BEAM_REG_COMMAND" mcp >/dev/null 2>&1; then
-      hosts="claude-code"; printf 'Added Beam to Claude Code for every project.\n' >&2
+      hosts="claude-code"; notes="${notes}Added Beam to Claude Code for every project.$_NL"
     elif [ -f "$settings" ] && mcp_host_json add "$settings"; then
-      hosts="claude-desktop"; printf 'Added Beam to %s.\n' "$settings" >&2
+      hosts="claude-desktop"; notes="${notes}Added Beam to $settings.$_NL"
     fi
     if [ "$claude_plugin" = maybe ]; then
-      printf 'Claude Code'"'"'s Beam plugin may not be on in every project, so Beam needs an entry too. Where the plugin is on, Beam can show twice.\n' >&2
+      notes="${notes}Claude Code's Beam plugin may not be on in every project, so Beam needs an entry too. Where the plugin is on, Beam can show twice.$_NL"
     fi
     # Before 0.7.1-prism.11 Beam registered itself for one project only, through Claude Code, and in
     # that project such an entry goes before the user's.
     while IFS="$TAB" read -r place kind _ folder; do
       if [ "$place" != project ]; then continue; fi
+      if [ "$claude_name" = claude-code ]; then remove="(cd $folder && claude mcp remove --scope local beam)"
+      else remove="in $settings, under \"projects\" and that folder, take \"beam\" out of \"mcpServers\""; fi
       case "$kind $claude_plugin" in
-        "current 0") continue ;;
-        "current "*) printf 'The project %s has a "beam" entry of its own. Where the plugin is on too, Beam shows twice.\n' "$folder" >&2 ;;
-        *) printf 'Left as it is: the "beam" entry of the project %s. If it is your own, keep it.\n' "$folder" >&2 ;;
+        "current 0") ;;
+        "current 1") todo="${todo}To have Beam only once in the project $folder: $remove$_NL  The plugin starts Beam there already, and the project has a \"beam\" entry of its own.$_NL" ;;
+        "current "*) todo="${todo}If Beam shows twice in the project $folder: $remove$_NL  The project has a \"beam\" entry of its own, and the plugin may be on there too.$_NL" ;;
+        *) notes="${notes}Left as it is: the \"beam\" entry of the project $folder. If it is your own, keep it.$_NL  To take it out: $remove$_NL" ;;
       esac
-      if [ "$claude_name" = claude-code ]; then printf '  To take it out: (cd %s && claude mcp remove --scope local beam)\n' "$folder" >&2
-      else printf '  To take it out: in %s, under "projects" and that folder, take "beam" out of "mcpServers"\n' "$settings" >&2; fi
     done <<EOF
 $found
 EOF
   fi
-  if [ -d "$HOME/.cursor" ] && ! register_host cursor "$HOME/.cursor/mcp.json" "$by_hand"; then
-    if mcp_host_json add "$HOME/.cursor/mcp.json"; then hosts="$hosts cursor"; printf 'Added Beam to Cursor.\n' >&2; fi
+  if [ -d "$HOME/.cursor" ] && ! register_host cursor "$HOME/.cursor/mcp.json" "$by_hand $HOME/.cursor/mcp.json"; then
+    if mcp_host_json add "$HOME/.cursor/mcp.json"; then hosts="$hosts cursor"; notes="${notes}Added Beam to Cursor.$_NL"; fi
   fi
   hosts="${hosts# }"; kept="${kept# }"
+  printf '%s%s' "$todo" "$notes" >&2  # what the person has to do comes first
 
   if [ -n "$hosts" ]; then
     printf '{"ok":true,"registered":"%s"%s}\n' "$hosts" "$(if [ -n "$kept" ]; then printf ',"kept":"%s"' "$kept"; fi)"
@@ -3412,7 +3414,7 @@ cmd_setup() {
     if can_prompt; then
       { path_line; discovery_line; } >&2
       if [ "$discovery_ready" = "1" ]; then
-        printf '\nOnly here for Process Discovery? You are done: press Ctrl-C%s and run: beam discovery login\n' \
+        printf '\nOnly here for Process Discovery? You are done: press Ctrl-C%s and run: beam discovery --help (it has its own sign-in)\n' \
           "$(if [ "$path_added" = 1 ]; then printf ', open a new terminal'; fi)" >&2
       fi
       printf '\n🔑 To use Beam itself, sign in now.\n\n' >&2

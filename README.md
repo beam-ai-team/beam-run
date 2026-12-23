@@ -75,8 +75,16 @@ running `beam setup`, which:
 - installs Beam Process Discovery (`beam discovery`), which needs Node 22.18.0 or newer
 - connects Beam in your browser, with no API key to copy, and saves that connection locally
 
-Only here for Process Discovery? You can stop once it is installed and run
-`beam discovery login`. It has its own sign-in.
+Only here for Process Discovery? You don't need Beam Run for it. In a terminal, with Node 22.18.0 or
+newer:
+
+```
+curl -fsSL https://discovery.beam.ai/cli/install | sh
+```
+
+If it prints a line that puts `discovery` on your PATH, run that line. Then `discovery --help` shows
+how to sign in and what it can do. If you ran `beam setup`, Discovery is installed already: run
+`beam discovery --help`.
 
 **Copy this into your agent:**
 

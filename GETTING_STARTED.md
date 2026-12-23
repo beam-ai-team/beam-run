@@ -87,7 +87,15 @@ From the next terminal you open, it is just `beam setup`.
 
 Setup puts `beam` on your PATH and installs Beam Process Discovery (`beam discovery`), which needs Node 22.18.0 or newer. If that install fails, setup shows the reason and carries on. Then, in a terminal, it asks which Beam instance to connect.
 
-**Only here for Process Discovery?** You can stop at that question with Ctrl-C: Discovery is already installed and has its own sign-in. Open a new terminal and run `beam discovery login`.
+**Only here for Process Discovery?** You can stop at that question with Ctrl-C: Discovery is already installed and has its own sign-in. Open a new terminal and run `beam discovery --help`, which shows how to sign in.
+
+To install Discovery without Beam Run, for example for someone who doesn't use a coding agent, run its own install line in a terminal:
+
+```
+curl -fsSL https://discovery.beam.ai/cli/install | sh
+```
+
+It also needs Node 22.18.0 or newer. If it prints a line that puts `discovery` on your PATH, run that line. `discovery --help` then lists the setup steps and the sign-in.
 
 For Beam itself, answer with your instance (or a workspace URL). Setup prints a Connect link and opens it in your browser: sign in if asked, then click Connect. There is no API key to copy. Then open a new terminal, run the `beam login --wait` command it printed, and select or create a workspace. When an agent or CI runs setup without a terminal, it prints the next command, `beam login <instance>`, instead of asking. Users upgrading from the old single-instance connection reconnect once. Each coding-agent conversation selects and locks its own instance and workspace.
 
@@ -148,12 +156,20 @@ folder of one version. No update corrects that by itself: after a Codex update s
 longer starts at all, and after a Claude Code update it keeps starting the old version.
 `beam register` corrects each one. `beam setup` and `beam doctor` tell you when there is one.
 
+**If Beam's tools show twice in Claude Code**, its plugin and an entry of its own both start Beam.
+`beam register` never takes an entry out. It prints the line that does, first in its reply: run that
+line, then start a new session. It is one of these, or both:
+
+```
+claude mcp remove --scope user beam
+(cd <project folder> && claude mcp remove --scope local beam)
+```
+
 Every time Beam rewrites a settings file, it first saves a copy of the file as it is at that moment
 in `~/.config/beam/settings-backup`. Those copies can hold credentials of other servers, so only you
 can read them. Beam never deletes them, also not with `beam uninstall`. You can, at any time.
 
-Any other `beam` entry stays as it is. If Claude Code shows Beam's tools twice, its plugin and such
-an entry are both there; `beam register` prints the command that takes the entry out.
+Any other `beam` entry stays as it is.
 
 ## What's next
 
