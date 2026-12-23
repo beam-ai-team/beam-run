@@ -1,6 +1,6 @@
 ---
 name: setup
-description: Beam setup — a guided, near-zero-prompt install. Run when the user wants to set up or connect Beam, when `beam` is not found, when `beam whoami`/`beam doctor` fails, or when Beam MCP tools error on auth or don't appear. You drive install + PATH + MCP registration; the user only approves and signs in once.
+description: Beam setup — a guided, near-zero-prompt install. Run when the user wants to set up or connect Beam, when `beam` is not found, when `beam whoami`/`beam doctor` fails, or when Beam MCP tools error on auth or don't appear. You drive install + PATH + MCP registration; the user only approves and signs in once. Not for signing in to Beam Process Discovery (campaigns, interviews, reports): that is `beam discovery login`, in the beam skill.
 ---
 
 # Beam setup (guided)
@@ -19,7 +19,7 @@ checklist and one clear next action at a time.
 ## Flow
 
 ### 1 · Offer (one approval)
-> "I'll connect Beam to your agent — about a minute. I'll handle install, PATH, and wiring; you just sign in once. Ready?"
+> "I'll connect Beam to your agent — about a minute. I'll handle install (Beam and Process Discovery), PATH, and wiring; you just sign in once. Ready?"
 
 Wait for clear natural-language approval.
 
@@ -27,9 +27,10 @@ Wait for clear natural-language approval.
 ```bash
 beam setup
 ```
-It installs `beam`, puts it on PATH (and your shell rc), and, in an interactive terminal, immediately starts sign-in. If the caller has no terminal (as in an agent or CI), it prints the next step instead. Once signed in, it registers the Beam MCP server. Branch on the exit code:
+It installs `beam`, puts it on PATH (and your shell rc), installs Process Discovery, and, in an interactive terminal, immediately starts sign-in. If the caller has no terminal (as in an agent or CI), it prints the next step instead. Once signed in, it registers the Beam MCP server. Branch on the exit code:
 - **0** → installed, signed in, registered → go to step 4.
 - **3** (non-interactive and not signed in) → do step 3, then re-run `beam setup`.
+- **Process Discovery ⬜** → not a failed setup. Give the user the reason it printed and carry on.
 - **127 / `beam` not found** → resolve the launcher (see Fallbacks) and re-run with its absolute path.
 
 ### 3 · Connect

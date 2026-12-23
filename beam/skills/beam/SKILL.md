@@ -193,10 +193,16 @@ the Beam session or `beam login`.
 
 - Exit 3 means sign in: run `beam discovery login`, give the user the link it returns,
   then repeat the `discovery login --wait` command it printed, exactly as printed but
-  through `beam`, every few seconds until it says `signed_in`. Never loop on `login` itself.
-- `sandbox_blocked`: Discovery keeps its sign-in outside the project, so a sandbox
-  refuses it. Re-run the same command with escalated permissions. If the local
-  listener is still refused, use `beam discovery login --paste`, have the user paste
-  the address the browser ends on, and run `beam discovery login --callback '<address>'`.
-- `discovery_not_installed`: tell the user to run `pnpm install && pnpm link --global`
-  in a discovery-app checkout.
+  through `beam`, every few seconds until it says "Signed in". Never loop on `login` itself.
+- No workspace chosen: run `beam discovery workspace list`, ask which one, then add
+  `--workspace <workspace>` to each command. Only if the user wants it kept for later
+  requests, run `beam discovery workspace use <workspace>`, which saves it.
+- Exit 4 means a person has to agree: show the user what it printed and ask. Never
+  agree for them.
+- "This environment blocks …" (`sandbox_blocked` with `--json`): Discovery keeps its
+  sign-in outside the project, so a sandbox refuses it. Re-run the same command with
+  escalated permissions. If the local listener is still refused, use
+  `beam discovery login --paste`, have the user paste the address the browser ends on,
+  and run `beam discovery login --callback '<address>'`.
+- `discovery_not_installed`: offer to run
+  `curl -fsSL https://discovery.beam.ai/cli/install | sh`, then repeat the request.
