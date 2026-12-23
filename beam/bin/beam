@@ -2667,12 +2667,41 @@ cmd_learning_optimize() {
 # ~/.local/bin/beam is a launcher that finds the newest installed version. Setup
 # used to link it into one version's folder, which an update leaves behind or deletes.
 
-is_plugin_copy() {
-  # A copy a host installed, as opposed to a checkout somebody works in.
-  case "$1" in
-    */plugins/cache/*/bin/beam|*/cache/*/beam/*/bin/beam|*/.cursor/plugins/local/beam/bin/beam|*/.config/beam-plugin/beam/bin/beam) return 0 ;;
-  esac
-  return 1
+resolved() { (cd "$1" 2>/dev/null && pwd -P) || printf '%s' "$1"; }
+
+plugin_cache() {
+  # Succeeds when $1 is the program of a copy a host installed, as opposed to a checkout somebody
+  # works in, and prints the cache it is in. The copy may be gone. Cursor's folders never move,
+  # so for those it prints nothing.
+  copy="$1"
+  if real="$(cd "$(dirname "$1")" 2>/dev/null && pwd -P)"; then copy="$real/$(basename "$1")"; fi
+  case "$copy" in */bin/beam) copy="${copy%/bin/beam}" ;; *) return 1 ;; esac
+  for folder in "$HOME/.cursor/plugins/local" "$HOME/.config/beam-plugin"; do
+    if [ "$copy" = "$(resolved "$folder")/beam" ]; then return 0; fi
+  done
+  # <cache>/<marketplace>/beam/<version>; a repository there is somebody's checkout.
+  if [ -e "$(dirname "$copy")/.git" ]; then return 1; fi
+  cache="$(resolved "${copy%/*/*/*}")"
+  if [ "$cache" = "$(resolved "$HOME/.cursor/plugins/cache")" ]; then return 0; fi
+  if [ "$(basename "$(dirname "$copy")")" != beam ]; then return 1; fi
+  for folder in "$HOME/.claude/plugins/cache" "$HOME/.codex/plugins/cache"; do
+    if [ "$cache" = "$(resolved "$folder")" ]; then printf '%s' "$cache"; return 0; fi
+  done
+  # Anywhere else, go by the host's own file next to the cache: Codex does not pass CODEX_HOME on.
+  case "$cache" in */cache) ;; *) return 1 ;; esac
+  if [ ! -f "${cache%/cache}/installed_plugins.json" ]; then
+    case "$cache" in */plugins/cache) [ -f "${cache%/plugins/cache}/config.toml" ] || return 1 ;; *) return 1 ;; esac
+  fi
+  printf '%s' "$cache"
+}
+
+save_cache() {
+  # Keep a cache the launcher would not look in by itself: the host may have the variable
+  # that names it while the user's terminal does not.
+  if [ -z "$1" ] || [ "$1" = "$(resolved "$HOME/.claude/plugins/cache")" ] || [ "$1" = "$(resolved "$HOME/.codex/plugins/cache")" ]; then return 0; fi
+  saved="$HOME/.config/beam/plugin-caches"
+  if grep -Fqx -- "$1" "$saved" 2>/dev/null; then return 0; fi
+  mkdir -p "$HOME/.config/beam" && printf '%s\n' "$1" >> "$saved"
 }
 
 command_link_target() {
@@ -2686,19 +2715,15 @@ command_link_target() {
 write_launcher() {
   here="$(script_dir)"
   [ -f "$here/beam-launcher" ] || return 1
-  # A host with its own config folder may set that only for itself, not in the
-  # user's terminal, so keep the place for the launcher.
-  # Codex passes resolved paths, so HOME counts in both spellings.
-  under_home="${here#"$HOME"/}"; under_home="${under_home#"$(cd "$HOME" && pwd -P)"/}"
-  case "$under_home" in
-    .claude/*|.codex/*|.cursor/*|.config/beam-plugin/*) ;;
-    */cache/*/*/*/bin)
-      ensure_config_dir
-      (cd "$here/../../../.." && pwd) > "$CONFIG_DIR/plugin-cache" || return 1 ;;
-  esac
-  # Rename over the old entry: writing through a link would overwrite the plugin.
+  if from="$(plugin_cache "$here/beam")"; then save_cache "$from" || return 1; fi
+  # The old link may lead to another host's cache; keep that one findable too.
+  if target="$(command_link_target)" && from="$(plugin_cache "$target")"; then save_cache "$from" || return 1; fi
   launcher_tmp="$HOME/.local/bin/.beam.$$"
-  if cp "$here/beam-launcher" "$launcher_tmp" && chmod 755 "$launcher_tmp" && mv -f "$launcher_tmp" "$HOME/.local/bin/beam"; then return 0; fi
+  # Only a launcher that finds a version without the host's variables may replace what is there.
+  # Rename over the old entry: writing through a link would overwrite the plugin.
+  if cp "$here/beam-launcher" "$launcher_tmp" && chmod 755 "$launcher_tmp" &&
+    (unset CLAUDE_CONFIG_DIR CLAUDE_CODE_PLUGIN_CACHE_DIR CODEX_HOME; "$launcher_tmp" --version) >/dev/null 2>&1 </dev/null &&
+    mv -f "$launcher_tmp" "$HOME/.local/bin/beam"; then return 0; fi
   rm -f "$launcher_tmp"; return 1
 }
 
@@ -2708,14 +2733,14 @@ refresh_command() {
   # user's own script and a missing command stay as they are.
   [ -n "${HOME:-}" ] || return 0
   target="$(command_link_target)" || return 0
-  if is_plugin_copy "$target" && is_plugin_copy "$(script_dir)/beam"; then write_launcher || return 0; fi
+  if plugin_cache "$target" && plugin_cache "$(script_dir)/beam"; then write_launcher || return 0; fi
 }
 
 install_command() {
   mkdir -p "$HOME/.local/bin"
   here="$(script_dir)"
-  if is_plugin_copy "$here/beam"; then
-    if target="$(command_link_target)" && [ -e "$target" ] && ! is_plugin_copy "$target"; then
+  if plugin_cache "$here/beam" >/dev/null; then
+    if target="$(command_link_target)" && [ -e "$target" ] && ! plugin_cache "$target" >/dev/null; then
       printf 'Left the beam command as it is: it runs the checkout at %s\n' "$target" >&2
       return 0
     fi
@@ -3195,7 +3220,7 @@ cmd_uninstall() {
     if [ -f "$cfg" ] && mcp_host_json remove "$cfg" 2>/dev/null; then removed="$removed $cfg"; fi
   done
   if command -v claude >/dev/null 2>&1; then claude mcp remove beam >/dev/null 2>&1 || true; fi
-  rm -f "$CONFIG_DIR/plugin-cache"
+  rm -f "$HOME/.config/beam/plugin-caches"
   if [ -e "$HOME/.local/bin/beam" ] || [ -L "$HOME/.local/bin/beam" ]; then rm -f "$HOME/.local/bin/beam"; removed="$removed ~/.local/bin/beam"; fi
   if [ -d "$HOME/.config/beam-plugin/beam" ]; then rm -rf "$HOME/.config/beam-plugin/beam"; removed="$removed ~/.config/beam-plugin/beam"; fi
   printf '{"ok":true,"removed":"%s"}\n' "${removed# }"

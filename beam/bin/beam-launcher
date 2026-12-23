@@ -4,25 +4,39 @@
 # update, so this looks for the newest installed version on every run. It prints
 # nothing itself unless no version is installed.
 
-installed() {
-  home="${HOME:-}"
-  claude="${CLAUDE_CODE_PLUGIN_CACHE_DIR:-${CLAUDE_CONFIG_DIR:-$home/.claude}/plugins}"
-  # Where setup found the plugin, when that is not a place listed below.
-  recorded=""
-  record="${BEAM_CONFIG_DIR:-$home/.config/beam}/plugin-cache"
-  if [ -r "$record" ]; then IFS= read -r recorded < "$record" || :; fi
-  for dir in "$claude"/cache/*/beam/* "$home"/.claude/plugins/cache/*/beam/* \
-    "${CODEX_HOME:-$home/.codex}"/plugins/cache/*/beam/* "$home"/.codex/plugins/cache/*/beam/* \
-    "$home"/.cursor/plugins/cache/*/*/* "$home"/.cursor/plugins/local/beam \
-    "$home"/.config/beam-plugin/beam "${recorded:-/nonexistent}"/*/beam/*; do
+scan() {
+  # $1 = a host's plugin cache; the rest = version folders in it. Prints "version<TAB>folder".
+  where="$1"; shift
+  root="$(cd "$where" 2>/dev/null && pwd -P)" || return 0
+  for dir in "$@"; do
     if [ ! -f "$dir/bin/beam" ] || [ ! -x "$dir/bin/beam" ] || [ ! -s "$dir/bin/beam" ] || [ ! -r "$dir/VERSION" ]; then continue; fi
+    # A link that leads out of the cache is not something the host installed.
+    case "$(cd "$dir/bin" && pwd -P)" in "$root"/*) ;; *) continue ;; esac
+    if [ -L "$dir/bin/beam" ]; then continue; fi
     # Claude Code marks a replaced or uninstalled version with this file.
     if [ -e "$dir/.orphaned_at" ]; then continue; fi
-    # Cursor unpacks in place and writes this file last; Claude Code and Codex rename a finished copy.
-    case "$dir" in */.cursor/plugins/cache/*) if [ ! -e "$dir/.cache-complete" ]; then continue; fi ;; esac
+    # Cursor names folders after its own plugin id, so go by the plugin's name. It also unpacks in
+    # place and writes .cache-complete last; Claude Code and Codex rename a finished copy.
+    case "$where" in */.cursor/plugins/cache)
+      if [ ! -e "$dir/.cache-complete" ]; then continue; fi
+      awk -F'"' '$2 == "name" { name = $4; exit } END { exit name != "beam" }' "$dir/.cursor-plugin/plugin.json" 2>/dev/null || continue ;;
+    esac
     version=""; IFS= read -r version < "$dir/VERSION" || :
     printf '%s\t%s\n' "$version" "$dir"
   done
+}
+
+installed() {
+  home="${HOME:-}"
+  for cache in "${CLAUDE_CODE_PLUGIN_CACHE_DIR:-${CLAUDE_CONFIG_DIR:-$home/.claude}/plugins}/cache" "$home/.claude/plugins/cache" \
+    "${CODEX_HOME:-$home/.codex}/plugins/cache" "$home/.codex/plugins/cache"; do scan "$cache" "$cache"/*/beam/*; done
+  scan "$home/.cursor/plugins/cache" "$home"/.cursor/plugins/cache/*/*/*
+  scan "$home/.cursor/plugins/local" "$home/.cursor/plugins/local/beam"
+  scan "$home/.config/beam-plugin" "$home/.config/beam-plugin/beam"
+  # Caches elsewhere that setup or a host start came from, one per line.
+  if [ -r "$home/.config/beam/plugin-caches" ]; then
+    while IFS= read -r cache; do scan "$cache" "$cache"/*/beam/*; done < "$home/.config/beam/plugin-caches"
+  fi
 }
 
 # SemVer order, with numbers compared as numbers: prism.10 is newer than prism.9,
