@@ -111,6 +111,15 @@ PATH="$SCRATCH/stop:$PATH" sh "$ROOT/beam/install.sh" >/dev/null 2>&1 </dev/null
 [ -x "$copy/bin/beam" ] || fail "Ctrl-C during the swap left no install"
 rm -rf "$copy"; ln -s "$ROOT/beam" "$copy"; if sh "$ROOT/beam/install.sh" >/dev/null 2>&1 </dev/null; then fail "replaced a link the user made"; fi
 [ -L "$copy" ] || fail "replaced a link the user made"
+for theirs in link clone worktree; do
+  new_home; work="$HOME/src"; mkdir -p "$work/beam" "$HOME/.config"; echo mine > "$work/beam/uncommitted"
+  case "$theirs" in link) ln -s "$work" "$HOME/.config/beam-plugin" ;; clone) mkdir "$work/.git" ;; worktree) echo "gitdir: /x" > "$work/.git" ;; esac
+  if [ "$theirs" != link ]; then mv "$work" "$HOME/.config/beam-plugin"; fi
+  if out="$(sh "$ROOT/beam/install.sh" 2>&1 </dev/null)"; then fail "$theirs: installed over the user's own folder"; fi
+  printf '%s' "$out" | grep -q 'yours to change' || fail "$theirs: does not say why: $out"
+  [ "$(cat "$HOME/.config/beam-plugin/beam/uncommitted")" = mine ] || fail "$theirs: lost an uncommitted file"
+  [ -z "$(find "$HOME/.config/beam-plugin/" -name '.new.*')" ] || fail "$theirs: left a temporary folder"
+done
 echo ok
 
 say "Cursor's guide has the same lines"

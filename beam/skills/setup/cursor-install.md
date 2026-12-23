@@ -16,7 +16,7 @@ case "$(uname -s)" in
 esac
 statedb="$cursor_appsup/User/globalStorage/state.vscdb"
 
-python3 - "$statedb" <<'PY'
+python3 -I - "$statedb" <<'PY'
 import json, sqlite3, sys
 
 path = sys.argv[1]

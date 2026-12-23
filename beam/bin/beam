@@ -384,13 +384,14 @@ write_creds() {
 }
 
 # --- JSON (jq -> python3 -> POSIX best-effort) ---------------------------------
+# Every inline script runs with `python3 -I`, so that it ignores files in the current folder.
 
 workspaces_tsv() {
   # reads /v2/user/me JSON on stdin, prints one "id<TAB>name" line per workspace
   if command -v jq >/dev/null 2>&1; then
     jq -r '(.workspaces // [.workspace] // []) | .[]? | select(.id) | "\(.id)\t\(.name // "")"' 2>/dev/null || true
   elif command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import json,sys
+    python3 -I -c 'import json,sys
 try:
     d=json.load(sys.stdin)
 except Exception:
@@ -549,7 +550,7 @@ extract_workspace_id() {
   if command -v jq >/dev/null 2>&1; then
     jq -r 'if .id then .id elif .workspaces then (.workspaces[0].id // "") elif .workspace then (.workspace.id // "") else "" end' 2>/dev/null || true
   elif command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import json,sys
+    python3 -I -c 'import json,sys
 try:
     d=json.load(sys.stdin)
 except Exception:
@@ -641,7 +642,7 @@ json_collection_empty() {
   if command -v jq >/dev/null 2>&1; then
     jq -e 'if type == "array" then length == 0 else ((.agents // .data // .items // []) | length == 0) end' >/dev/null 2>&1
   elif command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import json,sys
+    python3 -I -c 'import json,sys
 try:
     data=json.load(sys.stdin)
     values=data if isinstance(data,list) else data.get("agents",data.get("data",data.get("items",[])))
@@ -800,7 +801,7 @@ extract_id_token() {
   if command -v jq >/dev/null 2>&1; then
     jq -r '.idToken // .accessToken // .token // ""' 2>/dev/null || true
   elif command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import json,sys
+    python3 -I -c 'import json,sys
 try:
     d=json.load(sys.stdin)
 except Exception:
@@ -1294,7 +1295,7 @@ login_save() {
     login_status="no_workspace"; login_extra=",\"message\":$(json_quote "Create a workspace in Beam first: $DETECTED_APP_URL")"
   else
     login_status="choose_workspace"
-    login_extra=",\"workspaces\":$(printf '%s' "$resp" | workspaces_tsv | head -n 25 | python3 -c 'import json,sys
+    login_extra=",\"workspaces\":$(printf '%s' "$resp" | workspaces_tsv | head -n 25 | python3 -I -c 'import json,sys
 print(json.dumps([dict(zip(("id", "name"), l.rstrip("\n").split("\t", 1))) for l in sys.stdin]))' 2>/dev/null || printf '[]')"
   fi
   printf '{"ok":true,"status":"%s","instanceId":"%s","instanceName":"%s","workspaceId":%s,"workspaceCount":%s%s}\n' \
@@ -1330,7 +1331,7 @@ print(json.dumps([dict(zip(("id", "name"), l.rstrip("\n").split("\t", 1))) for l
 
 json_field() {
   # $1 = top-level field of the JSON on stdin; prints it, or nothing.
-  python3 -c 'import json,sys
+  python3 -I -c 'import json,sys
 try: v=json.load(sys.stdin).get(sys.argv[1])
 except Exception: v=None
 print("" if v is None else v)' "$1" 2>/dev/null || true
@@ -1393,7 +1394,7 @@ login_connect() {
     printf 'VERIFIER=%s\nSTATE=%s\nPORT=%s\nREDIRECT_URI=%s\nREPLACE=%s\nWORKSPACE_HINT=%s\nCLIENT_APP=%s\nSTARTED_AT=%s\n' "$verifier" "$state" "$port" "$redirect_uri" "$replace" "$workspace_hint" "$client_app" "$(date +%s)"
   } > "$pending"
   chmod 600 "$pending"
-  client_name_q="$(printf '%s' "$(connect_client_name)" | python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.stdin.read(), safe=""))')"
+  client_name_q="$(printf '%s' "$(connect_client_name)" | python3 -I -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.stdin.read(), safe=""))')"
   connect_url="$DETECTED_APP_URL/api/cli/authorize?code_challenge=$challenge&code_challenge_method=S256&redirect_uri=http%3A%2F%2F127.0.0.1%3A$port%2Fcallback&state=$state&client_name=$client_name_q"
   if [ -n "$client_app" ]; then connect_url="$connect_url&client_app=$client_app"; fi
   # display-only on Beam's page, and only when the first path segment really is a workspace id (a UUID), not e.g. "settings"
@@ -1820,7 +1821,7 @@ json_quote() {
   # preferred, with Python available on every agent-builder installation.
   if command -v jq >/dev/null 2>&1; then printf '%s' "$1" | jq -Rs .; return; fi
   if command -v python3 >/dev/null 2>&1; then
-    printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))'
+    printf '%s' "$1" | python3 -I -c 'import json,sys; print(json.dumps(sys.stdin.read()))'
     return
   fi
   die "internal_error" "beam tasks test needs jq or python3 to encode task input safely" 1
@@ -2099,7 +2100,7 @@ task_status() {
   if command -v jq >/dev/null 2>&1; then
     jq -r '.status // ""' 2>/dev/null || true
   elif command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import json,sys
+    python3 -I -c 'import json,sys
 try:
     print(json.load(sys.stdin).get("status") or "")
 except Exception:
@@ -2115,7 +2116,7 @@ task_input_question() {
   if command -v jq >/dev/null 2>&1; then
     jq -r --arg n "$1" --arg p "$2" '[.agentTaskNodes[]? | select(.id == $n) | .input[]? | select(.name == $p) | .question // empty][0] // ""' 2>/dev/null || true
   elif command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import json,sys
+    python3 -I -c 'import json,sys
 try:
     d=json.load(sys.stdin)
 except Exception:
@@ -2192,7 +2193,7 @@ read_payload_file() {
   if command -v jq >/dev/null 2>&1; then
     printf '%s' "$payload" | jq -e . >/dev/null 2>&1 || die "validation_error" "invalid JSON payload: $file" 2
   elif command -v python3 >/dev/null 2>&1; then
-    printf '%s' "$payload" | python3 -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null || die "validation_error" "invalid JSON payload: $file" 2
+    printf '%s' "$payload" | python3 -I -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null || die "validation_error" "invalid JSON payload: $file" 2
   fi
   printf '%s' "$payload"
 }
@@ -2370,7 +2371,7 @@ template_agent_payload() {
   if command -v jq >/dev/null 2>&1; then
     jq --arg n "$requested_name" '(.template // .) as $t | {name:(if $n != "" then $n else ($t.title // $t.name) end),agentCategoryId:$t.agentCategoryId,themeIconUrl:$t.themeIconUrl,description:($t.longDescription // $t.shortDescription // $t.description // ""),defaultTaskId:$t.defaultTaskId,graph:$t.graph} | with_entries(select(.value != null))'
   elif command -v python3 >/dev/null 2>&1; then
-    TEMPLATE_AGENT_NAME="$requested_name" python3 -c 'import json,os,sys; d=json.load(sys.stdin); t=d.get("template",d); out={"name":os.environ.get("TEMPLATE_AGENT_NAME") or t.get("title") or t.get("name"),"agentCategoryId":t.get("agentCategoryId"),"themeIconUrl":t.get("themeIconUrl"),"description":t.get("longDescription") or t.get("shortDescription") or t.get("description") or "","defaultTaskId":t.get("defaultTaskId"),"graph":t.get("graph")}; print(json.dumps({k:v for k,v in out.items() if v is not None}))'
+    TEMPLATE_AGENT_NAME="$requested_name" python3 -I -c 'import json,os,sys; d=json.load(sys.stdin); t=d.get("template",d); out={"name":os.environ.get("TEMPLATE_AGENT_NAME") or t.get("title") or t.get("name"),"agentCategoryId":t.get("agentCategoryId"),"themeIconUrl":t.get("themeIconUrl"),"description":t.get("longDescription") or t.get("shortDescription") or t.get("description") or "","defaultTaskId":t.get("defaultTaskId"),"graph":t.get("graph")}; print(json.dumps({k:v for k,v in out.items() if v is not None}))'
   else
     die "internal_error" "creating from a template needs jq or python3 to preserve the graph safely" 1
   fi
@@ -2402,7 +2403,7 @@ cmd_analytics_get() {
     if command -v jq >/dev/null 2>&1; then
       start="$(printf '%s' "$agent" | jq -r '(.createdAt // .agent.createdAt // "") | split("T")[0]' 2>/dev/null || true)"
     elif command -v python3 >/dev/null 2>&1; then
-      start="$(printf '%s' "$agent" | python3 -c 'import json,sys; d=json.load(sys.stdin); print((d.get("createdAt") or (d.get("agent") or {}).get("createdAt") or "").split("T")[0])' 2>/dev/null || true)"
+      start="$(printf '%s' "$agent" | python3 -I -c 'import json,sys; d=json.load(sys.stdin); print((d.get("createdAt") or (d.get("agent") or {}).get("createdAt") or "").split("T")[0])' 2>/dev/null || true)"
     fi
     [ -n "$start" ] || die "internal_error" "agent response did not include createdAt; provide an explicit analytics date range" 1
     end="$(date -u +%Y-%m-%d)"
@@ -2649,7 +2650,7 @@ cmd_learning_resume() {
 
 extract_user_id() {
   if command -v jq >/dev/null 2>&1; then jq -r '.id // .user.id // ""';
-  elif command -v python3 >/dev/null 2>&1; then python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("id") or (d.get("user") or {}).get("id") or "")';
+  elif command -v python3 >/dev/null 2>&1; then python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(d.get("id") or (d.get("user") or {}).get("id") or "")';
   else grep -o '"id"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n1 | sed 's/.*"\([^"]*\)"$/\1/'; fi
 }
 
@@ -3032,7 +3033,7 @@ claude_plugin_everywhere() {
   # Code knows, of this folder, or of an administrator. A file that can't be read means not sure.
   command -v python3 >/dev/null 2>&1 || return 1
   claude_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
-  python3 - "$claude_dir" "${CLAUDE_CODE_PLUGIN_CACHE_DIR:-$claude_dir/plugins}" "$(claude_settings)" <<'PY'
+  python3 -I - "$claude_dir" "${CLAUDE_CODE_PLUGIN_CACHE_DIR:-$claude_dir/plugins}" "$(claude_settings)" <<'PY'
 import glob, json, os, sys
 
 claude_dir, plugins_dir, own_file = sys.argv[1:]
@@ -3092,8 +3093,8 @@ mcp_host_json() {
   #   point   change the old ones whose command is in $BEAM_REG_OLD, one per line, to $BEAM_REG_COMMAND
   #   remove  take out the user's
   command -v python3 >/dev/null 2>&1 || return 1
-  BEAM_REG_COMMAND="${BEAM_REG_COMMAND:-}" BEAM_REG_OLD="${BEAM_REG_OLD:-}" python3 - "$1" "$2" "$CONFIG_DIR/settings-backup" <<'PY'
-import json, os, shlex, stat, sys, tempfile
+  BEAM_REG_COMMAND="${BEAM_REG_COMMAND:-}" BEAM_REG_OLD="${BEAM_REG_OLD:-}" python3 -I - "$1" "$2" "$CONFIG_DIR/settings-backup" <<'PY'
+import hashlib, json, os, shlex, stat, sys, tempfile, time
 
 action, named, backups = sys.argv[1:]
 cfg = os.path.realpath(named)        # a linked settings file stays a link
@@ -3185,6 +3186,20 @@ def write(path, content, mode, unless=lambda: False):
             os.unlink(tmp)
 
 
+def back_up(content):
+    """Keeps the file as it was, in Beam's own folder: next to a linked file could be inside somebody's repository."""
+    path = os.path.abspath(named)
+    # The end of the path to recognise it by, a hash so that no two paths share a name, and the time.
+    end = os.fsencode(path.strip("/").replace("/", "-"))[-120:].decode("utf-8", "ignore")
+    name = "%s-%s" % (end, hashlib.sha256(os.fsencode(path)).hexdigest()[:12])
+    os.makedirs(backups, mode=0o700, exist_ok=True)
+    while True:
+        now = time.time_ns()
+        backup = os.path.join(backups, "%s.%s-%09d" % (name, time.strftime("%Y%m%d-%H%M%S", time.gmtime(now // 10**9)), now % 10**9))
+        if not os.path.lexists(backup):
+            return write(backup, content, 0o600)
+
+
 def main():
     for attempt in range(3):
         before = read()
@@ -3203,11 +3218,7 @@ def main():
             os.makedirs(os.path.dirname(cfg), exist_ok=True)
         else:
             mode = stat.S_IMODE(os.stat(cfg).st_mode)
-            # In Beam's own folder: next to a linked file could be inside somebody's repository.
-            backup = os.path.join(backups, os.path.abspath(named).strip("/").replace("/", "-"))
-            os.makedirs(backups, mode=0o700, exist_ok=True)
-            if not os.path.lexists(backup):
-                write(backup, before, 0o600)
+            back_up(before)
         # The host writes this file too: start over from what it saved meanwhile.
         if write(cfg, json.dumps(data, indent=2).encode("utf-8"), mode, unless=lambda: read() != before):
             return 0
@@ -3469,6 +3480,9 @@ cmd_uninstall() {
   if [ -d "$HOME/.config/beam-plugin/beam" ]; then rm -rf "$HOME/.config/beam-plugin/beam"; removed="$removed ~/.config/beam-plugin/beam"; fi
   printf '{"ok":true,"removed":"%s"}\n' "${removed# }"
   printf 'Credentials kept in %s (run: beam logout to remove the current instance).\n' "$CONFIG_DIR" >&2
+  if [ -d "$CONFIG_DIR/settings-backup" ]; then
+    printf 'Copies of your agents'"'"' settings files kept in %s. They can hold credentials of other servers. You can delete that folder.\n' "$CONFIG_DIR/settings-backup" >&2
+  fi
 }
 
 main() {

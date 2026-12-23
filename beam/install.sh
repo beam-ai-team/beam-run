@@ -7,7 +7,11 @@ set -eu
 from="$(cd "$(dirname "$0")" && pwd -P)"; home="$HOME/.config/beam-plugin"
 fail() { printf 'Beam Run was not installed: %s. What was there before is unchanged.\n' "$1" >&2; exit 1; }
 
-if [ -L "$home/beam" ]; then fail "$home/beam is a link you made, so it is yours to change"; fi
+# A folder somebody links to or works in can hold changes that are nowhere else.
+for folder in "$home" "$home/beam"; do
+  if [ -L "$folder" ]; then fail "$folder is a link you made, so it is yours to change"; fi
+  if [ -e "$folder/.git" ]; then fail "$folder is a git checkout, so it is yours to change"; fi
+done
 mkdir -p "$home"
 work="$(mktemp -d "$home/.new.XXXXXX")"   # beside the old copy, so that a rename is enough to swap them
 trap 'rm -rf -- "$work"' EXIT

@@ -146,8 +146,11 @@ beam register
 Those versions registered Beam in Claude Code and Cursor, also as part of `beam login`, with the
 folder of one version. No update corrects that by itself: after a Codex update such an entry no
 longer starts at all, and after a Claude Code update it keeps starting the old version.
-`beam register` corrects each one, and saves the settings file as it was in
-`~/.config/beam/settings-backup` first. `beam setup` and `beam doctor` tell you when there is one.
+`beam register` corrects each one. `beam setup` and `beam doctor` tell you when there is one.
+
+Every time Beam rewrites a settings file, it first saves a copy of the file as it is at that moment
+in `~/.config/beam/settings-backup`. Those copies can hold credentials of other servers, so only you
+can read them. Beam never deletes them, also not with `beam uninstall`. You can, at any time.
 
 Any other `beam` entry stays as it is. If Claude Code shows Beam's tools twice, its plugin and such
 an entry are both there; `beam register` prints the command that takes the entry out.

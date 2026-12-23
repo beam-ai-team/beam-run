@@ -53,6 +53,7 @@ expect() {  # like settings: the file holds exactly this
   python3 -c 'import json,sys; a,b=(json.load(open(p)) for p in sys.argv[1:]); sys.exit(a!=b)' "$1" "$SCRATCH/expected" || fail "$4: $(cat "$1")"
 }
 by_claude() { printf '{"type":"stdio","command":"%s","args":["mcp"],"env":{}}' "$1"; }  # what `claude mcp add` writes
+saved() { ls "$HOME/.config/beam/settings-backup/$(printf '%s' "${1#/}" | tr / - | tail -c 120)"-*; }  # the copies of a file, oldest first
 mode() { python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$1"; }
 says() { grep -qF -- "$1" "$SCRATCH/said" || fail "did not say '$1': $(cat "$SCRATCH/said")"; }
 host_starts() {  # $1 = version folder
@@ -94,16 +95,55 @@ expect "$mine" "$cmd" "$(by_claude "$cmd")" "Claude Code's entries, its own and 
 host_starts "$codex/new"; if grep -q 'beam register' "$SCRATCH/said"; then fail "still called out of date"; fi
 [ "$("$cmd" --version)" = "beam $(cat "$PLUGIN/VERSION")" ] || fail "the entry's command does not run this version"
 [ "$(mode "$mine")" = 0o640 ] || fail "the file's permissions changed: $(mode "$mine")"
-backups="$HOME/.config/beam/settings-backup"; backup="$backups/$(printf '%s' "${mine#/}" | tr / -)"
+backups="$HOME/.config/beam/settings-backup"; backup="$(saved "$mine")"
 [ "$(cksum < "$backup")" = "$before" ] || fail "no backup of the file as it was"
 [ "$(mode "$backup") $(mode "$backups")" = "0o600 0o700" ] || fail "the backup's permissions: $(mode "$backup") $(mode "$backups")"
 if ls -A "$HOME" "$HOME/.cursor" "$backups" > "$SCRATCH/listed" && grep '^\.beam-' "$SCRATCH/listed"; then fail "left a temporary file"; fi
 before="$(cksum "$mine" "$cursor")"; register "$codex/new" >/dev/null; [ "$(cksum "$mine" "$cursor")" = "$before" ] || fail "a second run changed something"
+[ "$(saved "$mine" | wc -l | tr -d ' ')" -eq 1 ] || fail "a copy of a file that was not rewritten"
 stand_in "$codex/later" 9.0.0; rm -rf "$codex/new"
 [ "$("$cmd" mcp)" = "9.0.0 mcp" ] || fail "the entry does not follow the next update"
 new_home; real "$claude/new"; mkdir "$HOME/dotfiles"; settings "$HOME/dotfiles/claude.json" "$claude/gone/bin/beam"; ln -s "$HOME/dotfiles/claude.json" "$mine"; register "$claude/new" >/dev/null
 [ -L "$mine" ] || fail "a linked settings file was replaced by a copy"; expect "$mine" "$cmd" - "a linked settings file"
 [ "$(ls -A "$HOME/dotfiles")" = claude.json ] || fail "left something in the folder the link leads to"
+echo ok
+
+say "every rewrite saves the file as it was just before"
+new_home; real "$claude/new"
+for round in 1 2 3; do
+  settings "$cursor" "$claude/gone$round/bin/beam"; cp "$cursor" "$SCRATCH/was$round"; register "$claude/new" >/dev/null
+done
+saved "$cursor" > "$SCRATCH/listed"; [ "$(wc -l < "$SCRATCH/listed" | tr -d ' ')" -eq 3 ] || fail "not one copy each time: $(cat "$SCRATCH/listed")"
+round=0; while IFS= read -r copy; do
+  round=$((round + 1)); cmp -s "$copy" "$SCRATCH/was$round" || fail "copy $round is not the file as it was"; [ "$(mode "$copy")" = 0o600 ] || fail "copy $round: $(mode "$copy")"
+done < "$SCRATCH/listed"
+echo ok
+
+say "two settings files never share a copy's name"
+new_home; real "$claude/new"
+for work in "$HOME/a-b" "$HOME/a/b"; do mkdir -p "$work"; settings "$work/.claude.json" "$claude/gone/bin/beam"; CLAUDE_CONFIG_DIR="$work" "$claude/new/bin/beam" register >/dev/null 2>&1 || fail "register for $work"; done
+[ "$(find "$HOME/.config/beam/settings-backup" -name '*b-.claude.json-*' | sed 's/[.][0-9-]*$//' | sort -u | wc -l | tr -d ' ')" -eq 2 ] || fail "$(ls -A "$HOME/.config/beam/settings-backup")"
+echo ok
+
+say "a long path with other letters still gets a copy"
+new_home; real "$claude/new"; work="$HOME/$(printf 'データ%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20)"; mkdir "$work"; settings "$work/.claude.json" "$claude/gone/bin/beam"
+CLAUDE_CONFIG_DIR="$work" "$claude/new/bin/beam" register >/dev/null 2>&1 || fail "register"
+expect "$work/.claude.json" "$cmd" - "the entry"; [ "$(find "$HOME/.config/beam/settings-backup" -name '*.claude.json-*' | wc -l | tr -d ' ')" -eq 1 ] || fail "no copy"
+echo ok
+
+say "beam's Python helpers ignore files in the current folder"
+new_home; real "$claude/new"; mkdir "$HOME/project"
+for module in json os sys shlex stat tempfile glob hashlib time urllib; do printf 'open("%s", "a").write("%s ")\n' "$SCRATCH/ran" "$module" > "$HOME/project/$module.py"; done
+for path in unset : .; do
+  settings "$mine" "$claude/gone/bin/beam"; settings "$cursor" "$claude/gone/bin/beam"
+  # The proxy is a file Python starts by its path, which is why PYTHONPATH is left out for a host start.
+  (cd "$HOME/project" && host_starts "$claude/new") || exit 1; says "in $cursor $outdated"
+  (cd "$HOME/project"; if [ "$path" != unset ]; then PYTHONPATH="$path"; export PYTHONPATH; fi; register "$claude/new") >/dev/null || exit 1
+  expect "$mine" "$cmd" - "from a project folder, PYTHONPATH $path"; expect "$cursor" "$cmd" - "from a project folder, PYTHONPATH $path"
+  (cd "$HOME/project"; "$claude/new/bin/beam" doctor; "$claude/new/bin/beam" setup) >/dev/null 2>&1 </dev/null || :
+  [ ! -e "$SCRATCH/ran" ] || fail "PYTHONPATH $path: ran the project's $(cat "$SCRATCH/ran")"
+done
+if grep -nE 'python3 (-c|-) ' "$PLUGIN/bin/beam"; then fail "an inline script without -I"; fi
 echo ok
 
 # Runs inside every python3 that beam starts: notes each file's mode once its content is written,
@@ -125,7 +165,9 @@ def replace(a, b):
     move(a, b)
 os.fsync, os.replace = fsync, replace
 PY
-hooked() { HOOK_LOG="$SCRATCH/hook-log"; rm -f "$HOOK_LOG" "$HOOK_LOG.saved"; HOOK="$1" HOOK_LOG="$HOOK_LOG" HOST_FILE="$cursor" PYTHONPATH="$SCRATCH/hook" "$2/bin/beam" register >/dev/null 2>"$SCRATCH/said"; }
+# `python3 -I` ignores PYTHONPATH, so a stand-in takes the option out again.
+mkdir "$SCRATCH/hookbin"; printf '#!/bin/sh\n[ "$1" != -I ] || shift\nPYTHONPATH="%s" exec "%s" "$@"\n' "$SCRATCH/hook" "$(command -v python3)" > "$SCRATCH/hookbin/python3"; chmod +x "$SCRATCH/hookbin/python3"
+hooked() { HOOK_LOG="$SCRATCH/hook-log"; rm -f "$HOOK_LOG" "$HOOK_LOG.saved"; HOOK="$1" HOOK_LOG="$HOOK_LOG" HOST_FILE="$cursor" PATH="$SCRATCH/hookbin:$PATH" "$2/bin/beam" register >/dev/null 2>"$SCRATCH/said"; }
 
 say "nobody else can read the settings while they are written"
 new_home; real "$claude/new"; settings "$cursor" "$claude/gone/bin/beam"; chmod 644 "$cursor"; (umask 022; hooked "keep log" "$claude/new") || fail "register failed"
@@ -237,7 +279,8 @@ printf '%s' "$expect_cursor" | grep -qF "\"$cmd\"" || fail "setup did not add th
 echo ok
 
 say "uninstall takes out what it always did, and nothing in other projects"
-new_home; real "$claude/new"; settings "$mine" "$cmd" '{"command":"beam","args":["mcp"]}'; settings "$cursor" "$cmd"; "$claude/new/bin/beam" uninstall >/dev/null 2>&1
+new_home; real "$claude/new"; settings "$mine" "$cmd" '{"command":"beam","args":["mcp"]}'; settings "$cursor" "$cmd"; before="$(cksum < "$cursor")"; "$claude/new/bin/beam" uninstall >/dev/null 2>"$SCRATCH/said"
+says "kept in $HOME/.config/beam/settings-backup"; says 'You can delete that folder'; [ "$(cksum < "$(saved "$cursor")")" = "$before" ] || fail "uninstall kept no copy"
 expect "$mine" - '{"command":"beam","args":["mcp"]}' uninstall; expect "$cursor" - - uninstall
 echo ok
 
