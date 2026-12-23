@@ -34,16 +34,18 @@ Then run setup: ask your agent to "set up Beam", or do it [in a terminal](#run-s
 
 #### Without the plugin
 
-You don't need the plugin for the MCP tools. This downloads the whole `beam` folder to a place
-where it can stay and runs setup from there. You'll miss only the bundled skills:
+You don't need the plugin for the MCP tools. This downloads Beam Run to a temporary folder, puts it
+in `~/.config/beam-plugin` once the download is complete, and runs setup. You'll miss only the
+bundled skills:
 
 ```
-mkdir -p ~/.config/beam-plugin
-curl -fsSL https://github.com/beam-ai-team/beam-run/archive/refs/heads/main.tar.gz | tar -xz -C ~/.config/beam-plugin --strip-components=1 beam-run-main/beam
-~/.config/beam-plugin/beam/bin/beam setup
+new="$(mktemp -d)" &&
+curl -fsSL https://github.com/beam-ai-team/beam-run/archive/refs/heads/main.tar.gz -o "$new/beam-run.tar.gz" &&
+tar -xzf "$new/beam-run.tar.gz" -C "$new" &&
+sh "$new/beam-run-main/beam/install.sh"
 ```
 
-To update later, run the same lines again.
+To update later, run the same lines again. If the download fails, what you had keeps working.
 
 ### Codex
 
@@ -133,9 +135,22 @@ the newest version any of your agents has installed; `beam --version` shows whic
 and settings stay. (Before `0.7.1-prism.10`, `beam` stayed on the version that ran `beam setup`.
 The first new session after the update repairs that.)
 
-Before `0.7.1-prism.11`, the connection Beam added to Claude Code or Cursor stayed on one version
-too, and Claude Code could show Beam's tools twice. The first new session after the update corrects
-it, and the one after that shows it. `beam register` does the same at once.
+**Coming from a version before `0.7.1-prism.11`?** After the update, start a new session in your
+agent first, so that `beam` is the new version (check with `beam --version`). Then run this once, and
+start one more session:
+
+```
+beam register
+```
+
+Those versions registered Beam in Claude Code and Cursor, also as part of `beam login`, with the
+folder of one version. No update corrects that by itself: after a Codex update such an entry no
+longer starts at all, and after a Claude Code update it keeps starting the old version.
+`beam register` corrects each one, and saves the settings file as it was in
+`~/.config/beam/settings-backup` first. `beam setup` and `beam doctor` tell you when there is one.
+
+Any other `beam` entry stays as it is. If Claude Code shows Beam's tools twice, its plugin and such
+an entry are both there; `beam register` prints the command that takes the entry out.
 
 ## What's next
 

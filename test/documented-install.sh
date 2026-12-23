@@ -14,6 +14,8 @@ mkdir -p "$SCRATCH/bin" "$SCRATCH/site/beam-run-main"
 cp -R "$ROOT/beam" "$ROOT/README.md" "$SCRATCH/site/beam-run-main/"
 find "$SCRATCH/site" -name __pycache__ -prune -exec rm -rf {} +
 tar -czf "$SCRATCH/main.tar.gz" -C "$SCRATCH/site" beam-run-main
+mkdir "$SCRATCH/part"; cp -R "$SCRATCH/site/beam-run-main" "$SCRATCH/part/"; rm "$SCRATCH/part/beam-run-main/beam/VERSION"
+tar -czf "$SCRATCH/no-version.tar.gz" -C "$SCRATCH/part" beam-run-main
 cat > "$SCRATCH/discovery-install" <<'STUB'
 [ -z "${NO_DISCOVERY:-}" ] || { echo "no node is on PATH" >&2; exit 1; }
 mkdir -p "$HOME/.local/bin"; printf '#!/bin/sh\necho "discovery: $*"\n' > "$HOME/.local/bin/discovery"; chmod +x "$HOME/.local/bin/discovery"
@@ -23,7 +25,13 @@ cat > "$SCRATCH/bin/curl" <<STUB
 out=""; url=""; code=""
 while [ \$# -gt 0 ]; do case "\$1" in -o) out="\$2"; shift ;; -w) code=200; shift ;; https://*) url="\$1" ;; esac; shift; done
 case "\$url" in
-  https://github.com/beam-ai-team/beam-run/archive/refs/heads/main.tar.gz) cat "$SCRATCH/main.tar.gz" ;;
+  https://github.com/beam-ai-team/beam-run/archive/refs/heads/main.tar.gz)
+    case "\${DOWNLOAD:-}" in
+      cut) head -c 40000 "$SCRATCH/main.tar.gz" > "\$out"; exit 18 ;;
+      cut-quietly) head -c 40000 "$SCRATCH/main.tar.gz" > "\$out" ;;
+      none) exit 6 ;;
+      *) cp "$SCRATCH/\${DOWNLOAD:-main}.tar.gz" "\$out" ;;
+    esac ;;
   https://discovery.beam.ai/cli/install) cat "$SCRATCH/discovery-install" ;;
   https://app.beam.ai/api/cli/authorize) printf '{"version":1}' > "\$out"; printf '%s' "\$code" ;;
   *) echo "curl: (22) 404: \$url" >&2; exit 22 ;;
@@ -39,8 +47,9 @@ lines_after() {  # $1 = file, $2 = a line in it: the first code block below that
 }
 homes=0
 new_home() { homes=$((homes + 1)); HOME="$SCRATCH/home $homes"; export HOME; mkdir -p "$HOME"; cmd="$HOME/.local/bin/beam"; }
-paste_lines() {  # $1 = shell. Sets out, rc.
-  set +e; out="$(cd "$HOME" && "$1" "$SCRATCH/lines" 2>&1 </dev/null)"; rc=$?; set -e
+paste_lines() {  # $1 = shell, reading the lines one by one as when they are pasted. Sets out, rc.
+  case "$1" in bash) set -- bash --norc --noprofile -i ;; zsh) set -- zsh -f -i ;; esac
+  set +e; out="$(cd "$HOME" && PS1='' PS2='' "$@" 2>&1 < "$SCRATCH/lines")"; rc=$?; set -e
 }
 is_set_up() {
   [ "$rc" -eq 3 ] || fail "$1: setup should end at sign-in (exit 3), got $rc: $out"
@@ -62,8 +71,20 @@ for shell in sh bash zsh; do
   [ "$rc" -eq 0 ] || fail "$shell: beam login exited $rc: $out"
   printf '%s' "$out" | grep -q '"status":"waiting".*"connectUrl":"https://app.beam.ai/' || fail "$shell: beam login gave no link: $out"
   # The same lines again are how such a copy is updated.
-  printf 'old\n' > "$HOME/.config/beam-plugin/beam/VERSION"; paste_lines "$shell"; is_set_up "$shell, second time"
+  copy="$HOME/.config/beam-plugin/beam"; printf 'old\n' > "$copy/VERSION"; : > "$copy/dropped-since"; paste_lines "$shell"; is_set_up "$shell, second time"
+  diff -r "$SCRATCH/site/beam-run-main/beam" "$copy" || fail "$shell: the update left something of the old copy"
   echo ok
+
+  say "a failed update leaves the install as it was, pasted into $shell"
+  printf '0.0.1\n' > "$copy/VERSION"; before="$(cd "$copy" && find . -type f -exec cksum {} + | sort)"
+  for DOWNLOAD in none cut cut-quietly no-version; do
+    export DOWNLOAD; paste_lines "$shell"; [ "$rc" -ne 0 ] || fail "$DOWNLOAD: looked like a success: $out"
+    if printf '%s' "$out" | grep -q 'Beam is installed\|Installing Process Discovery'; then fail "$DOWNLOAD: setup ran: $out"; fi
+    [ "$(cd "$copy" && find . -type f -exec cksum {} + | sort)" = "$before" ] || fail "$DOWNLOAD: the old copy changed"
+    [ "$("$cmd" --version)" = "beam 0.0.1" ] || fail "$DOWNLOAD: beam no longer runs"
+    [ "$(ls -A "$HOME/.config/beam-plugin")" = beam ] || fail "$DOWNLOAD: left $(ls -A "$HOME/.config/beam-plugin")"
+  done
+  unset DOWNLOAD; echo ok
 
   say "first setup after a plugin install, pasted into $shell"
   lines_after "$GUIDE" '## Run setup'
@@ -74,6 +95,20 @@ for shell in sh bash zsh; do
   done
   echo ok
 done
+
+say "an install that stops half way puts the old copy back"
+new_home; copy="$HOME/.config/beam-plugin/beam"; mkdir -p "$copy"; echo old > "$copy/mine"
+mkdir "$SCRATCH/stop"; real_mv="$(command -v mv)"
+printf '#!/bin/sh\ncase "$1" in */.new.*/beam) %s ;; esac\nexec %s "$@"\n' 'exit 1' "$real_mv" > "$SCRATCH/stop/mv"; chmod +x "$SCRATCH/stop/mv"
+if out="$(PATH="$SCRATCH/stop:$PATH" sh "$ROOT/beam/install.sh" 2>&1 </dev/null)"; then fail "looked like a success: $out"; fi
+if [ "$(cat "$copy/mine")" != old ] || [ "$(ls -A "$HOME/.config/beam-plugin")" != beam ]; then fail "the old copy is not back: $out"; fi
+# Ctrl-C between the two renames: the swap is finished first.
+printf '#!/bin/sh\n%s "$@" && case "$2" in */old) kill -INT "$PPID" ;; esac\n' "$real_mv" > "$SCRATCH/stop/mv"
+PATH="$SCRATCH/stop:$PATH" sh "$ROOT/beam/install.sh" >/dev/null 2>&1 </dev/null || :
+[ -x "$copy/bin/beam" ] || fail "Ctrl-C during the swap left no install"
+rm -rf "$copy"; ln -s "$ROOT/beam" "$copy"; if sh "$ROOT/beam/install.sh" >/dev/null 2>&1 </dev/null; then fail "replaced a link the user made"; fi
+[ -L "$copy" ] || fail "replaced a link the user made"
+echo ok
 
 say "Cursor's guide has the same lines"
 lines_after "$GUIDE" '#### Without the plugin'; cp "$SCRATCH/lines" "$SCRATCH/expected"

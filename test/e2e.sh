@@ -43,6 +43,7 @@ printf '%s' "$OUT2" | grep -q '"result"' && ok "beam mcp serves a live session" 
 printf '%s' "$OUT2" | grep -q 'auth_missing' && bad "MCP exited with auth_missing" || ok "no auth_missing death"
 
 group "host registration (no claude CLI)"
+chmod 640 "$FAKE/.claude.json"
 REG="$(sandbox sh "$BEAM" register 2>/dev/null)"
 printf '%s' "$REG" | grep -q '"ok":true' && ok "register succeeds" || bad "register failed"
 python3 - "$FAKE/.claude.json" <<'PY' && ok "valid local bridge entry, unrelated keys preserved" || bad "bad host config"
@@ -54,13 +55,13 @@ assert b["args"] == ["mcp"]
 assert "headers" not in b
 assert d["numStartups"] == 7
 PY
-[ -f "$FAKE/.claude.json.beam-backup" ] && ok "original config backed up" || bad "no backup"
+[ -n "$(ls "$FAKE/.config/beam/settings-backup" 2>/dev/null)" ] && ok "original config backed up" || bad "no backup"
 if [ "$(uname -s)" = "Darwin" ]; then
   file_mode="$(stat -f '%Lp' "$FAKE/.claude.json")"
 else
   file_mode="$(stat -c '%a' "$FAKE/.claude.json")"
 fi
-[ "$file_mode" = "600" ] && ok "host config is chmod 600" || bad "wrong permissions"
+[ "$file_mode" = "640" ] && ok "host config keeps its permissions" || bad "wrong permissions"
 
 printf 'not json at all' > "$FAKE/.claude.json"
 sandbox sh "$BEAM" register >/dev/null 2>&1

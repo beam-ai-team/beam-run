@@ -1,6 +1,7 @@
 #!/bin/sh
-# The entries `beam register` keeps in Claude Code's and Cursor's settings: they start the current
-# version after an update, those an older version wrote are corrected, and no tool is there twice.
+# What Beam may change in Claude Code's and Cursor's settings. Only `beam register` corrects an
+# entry, only one in exactly a form Beam wrote, and nothing but uninstall ever takes one out.
+# setup, doctor and a host start only say that an entry is out of date.
 # Offline, in a scratch HOME with each host's folder layout.
 # shellcheck disable=SC2016
 set -eu
@@ -36,93 +37,207 @@ json.dump({"version": 2, "plugins": {"beam@beam-run": [entry]}}, open(folder + "
 json.dump({"enabledPlugins": {"beam@beam-run": on == "true"}}, open(settings + "/settings.json", "w"))
 PY
 }
-# $1 = file, $2 = command of its own entry (- for none), $3 = command of an entry for the project /work
+# $1 = file, $2 = its own beam entry, $3 = the one for the project in $HOME/site. Each is "-" for
+# none, a command for the form Beam wrote, or JSON.
 settings() {
-  python3 - "$@" <<'PY'
+  mkdir -p "$HOME/site"
+  python3 - "$HOME/site" "$@" <<'PY'
 import json, sys
-path, command, project = (sys.argv[1:] + ["-"])[:3]
-def servers(c): return {"other": {"command": "npx", "args": ["x"]}, **({} if c == "-" else {"beam": {"type": "stdio", "command": c, "args": ["mcp"], "env": {"A": "é"}}})}
-json.dump({"numStartups": 7, "mcpServers": servers(command), "projects": {"/work": {"mcpServers": servers(project), "history": [1]}}}, open(path, "w"), indent=2)
+site, path, own, project = (sys.argv[1:] + ["-"])[:4]
+def servers(e): return {"other": {"command": "npx", "args": ["x"], "env": {"A": "é"}}, **({} if e == "-" else {"beam": json.loads(e) if e[0] == "{" else {"command": e, "args": ["mcp"]}})}
+json.dump({"numStartups": 7, "mcpServers": servers(own), "projects": {site: {"mcpServers": servers(project), "history": [1]}}}, open(path, "w"), indent=2)
 PY
 }
 expect() {  # like settings: the file holds exactly this
   settings "$SCRATCH/expected" "$2" "${3:--}"
   python3 -c 'import json,sys; a,b=(json.load(open(p)) for p in sys.argv[1:]); sys.exit(a!=b)' "$1" "$SCRATCH/expected" || fail "$4: $(cat "$1")"
 }
+by_claude() { printf '{"type":"stdio","command":"%s","args":["mcp"],"env":{}}' "$1"; }  # what `claude mcp add` writes
+mode() { python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$1"; }
+says() { grep -qF -- "$1" "$SCRATCH/said" || fail "did not say '$1': $(cat "$SCRATCH/said")"; }
 host_starts() {  # $1 = version folder
-  out="$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}' | "$1/bin/beam" mcp 2>/dev/null)" || fail "beam mcp failed"
+  out="$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}' | "$1/bin/beam" mcp 2>"$SCRATCH/said")" || fail "beam mcp failed"
   if [ "$(printf '%s\n' "$out" | wc -l | tr -d ' ')" -ne 1 ] || ! printf '%s' "$out" | grep -q '"result"'; then fail "beam mcp did not give just its reply: $out"; fi
 }
-register() { "$1/bin/beam" register 2>/dev/null || fail "register failed"; }
+register() { "$1/bin/beam" register 2>"$SCRATCH/said" || fail "register failed: $(cat "$SCRATCH/said")"; }
 
-say "after an update, entries of the old version start the new one"
-new_home; stand_in "$codex/old" 0.0.1; real "$codex/new"; old="$codex/old/bin/beam"
-settings "$mine" "$old" "$old"; settings "$cursor" "$old"; rm -rf "$codex/old"  # Codex deletes the folder
-host_starts "$codex/new"
-expect "$mine" "$cmd" "$cmd" "Claude Code's entries, its own and a project's"; expect "$cursor" "$cmd" - "Cursor's entry"
-[ "$("$cmd" --version)" = "beam $(cat "$PLUGIN/VERSION")" ] || fail "the entry's command does not run this version"
-stand_in "$codex/later" 9.0.0; rm -rf "$codex/new"
-[ "$("$cmd" mcp)" = "9.0.0 mcp" ] || fail "the entry does not follow the next update"
+outdated='starts an old copy of Beam or one that is gone. Run: beam register'
+
+say "a host start changes no settings file, and says when an entry is out of date"
+new_home; real "$claude/new"; stand_in "$claude/old" 0.0.1; claude_plugin "$HOME/.claude" "$claude/new" true; settings "$mine" -; host_starts "$claude/new"
+for entry in "$claude/gone/bin/beam" "$claude/old/bin/beam" "$(by_claude "$claude/gone/bin/beam")" "$cmd" "$claude/new/bin/beam" /opt/bin/beam "{\"command\":\"$claude/gone/bin/beam\",\"args\":[\"mcp\"],\"env\":{\"BEAM_CONFIG_DIR\":\"/mine\"}}"; do
+  for place in user project; do
+    if [ "$place" = user ]; then settings "$mine" "$entry"; else settings "$mine" - "$entry"; fi
+    settings "$cursor" "$entry"; before="$(cksum "$mine" "$cursor"; ls -A "$HOME" "$HOME/.cursor" "$HOME/.config/beam")"; host_starts "$claude/new"
+    [ "$(cksum "$mine" "$cursor"; ls -A "$HOME" "$HOME/.cursor" "$HOME/.config/beam")" = "$before" ] || fail "changed $entry"
+    case "$entry" in
+      "$claude/gone"*|"$claude/old"*|'{"type"'*) says "A \"beam\" entry in $mine $outdated"; says "A \"beam\" entry in $cursor $outdated"
+        [ "$(wc -l < "$SCRATCH/said" | tr -d ' ')" -eq 2 ] || fail "more than a line per file: $(cat "$SCRATCH/said")" ;;
+      *) if grep -q 'beam register' "$SCRATCH/said"; then fail "called $entry out of date: $(cat "$SCRATCH/said")"; fi ;;
+    esac
+  done
+done
+rm "$mine" "$cursor"; host_starts "$claude/new"
+if [ -e "$mine" ] || [ -e "$cursor" ] || [ -e "$cmd" ]; then fail "added something nobody asked for"; fi
+settings "$mine" "$claude/gone/bin/beam"; settings "$cursor" -; before="$(cksum "$mine" "$cursor")"
+"$claude/new/bin/beam" doctor >"$SCRATCH/said" 2>&1 && fail "doctor called an entry that is gone all good"; says "[XX] A \"beam\" entry in $mine $outdated"
+"$claude/new/bin/beam" setup >"$SCRATCH/said" 2>&1 </dev/null || :; says "$outdated"
+[ "$(cksum "$mine" "$cursor")" = "$before" ] || fail "doctor or setup changed an entry"
 echo ok
 
-say "Claude Code's plugin and an entry are never both there"
-for entry in old launcher; do
-  new_home; stand_in "$claude/old" 0.0.1; real "$claude/new"; claude_plugin "$HOME/.claude" "$claude/new" true
-  old="$claude/old/bin/beam"; [ "$entry" = old ] || old="$cmd"
-  settings "$mine" "$old" "$old"; settings "$cursor" "$old"; host_starts "$claude/new"
-  expect "$mine" - - "an entry ($entry) beside the plugin"; expect "$cursor" "$cmd" - "Cursor's entry has no plugin beside it"
-  register "$claude/new" | grep -q '"registered":"claude-code cursor"' || fail "register did not count the plugin"
-  expect "$mine" - - "register with the plugin"
-  "$claude/new/bin/beam" doctor 2>&1 | grep -q 'registered in: claude cursor' || fail "doctor does not count the plugin"
+say "beam register corrects every old entry, which then follows every update"
+new_home; stand_in "$codex/old" 0.0.1; real "$codex/new"; old="$codex/old/bin/beam"
+settings "$mine" "$old" "$(by_claude "$claude/gone/bin/beam")"; settings "$cursor" "$old"; rm -rf "$codex/old"  # Codex deletes the folder
+chmod 640 "$mine"; before="$(cksum < "$mine")"
+register "$codex/new" | grep -qF '"registered":"claude-code cursor"}' || fail "reply"; says 'Corrected the old "beam" entry in'
+expect "$mine" "$cmd" "$(by_claude "$cmd")" "Claude Code's entries, its own and a project's"; expect "$cursor" "$cmd" - "Cursor's entry"
+host_starts "$codex/new"; if grep -q 'beam register' "$SCRATCH/said"; then fail "still called out of date"; fi
+[ "$("$cmd" --version)" = "beam $(cat "$PLUGIN/VERSION")" ] || fail "the entry's command does not run this version"
+[ "$(mode "$mine")" = 0o640 ] || fail "the file's permissions changed: $(mode "$mine")"
+backups="$HOME/.config/beam/settings-backup"; backup="$backups/$(printf '%s' "${mine#/}" | tr / -)"
+[ "$(cksum < "$backup")" = "$before" ] || fail "no backup of the file as it was"
+[ "$(mode "$backup") $(mode "$backups")" = "0o600 0o700" ] || fail "the backup's permissions: $(mode "$backup") $(mode "$backups")"
+if ls -A "$HOME" "$HOME/.cursor" "$backups" | grep '^\.beam-'; then fail "left a temporary file"; fi
+before="$(cksum "$mine" "$cursor")"; register "$codex/new" >/dev/null; [ "$(cksum "$mine" "$cursor")" = "$before" ] || fail "a second run changed something"
+stand_in "$codex/later" 9.0.0; rm -rf "$codex/new"
+[ "$("$cmd" mcp)" = "9.0.0 mcp" ] || fail "the entry does not follow the next update"
+new_home; real "$claude/new"; mkdir "$HOME/dotfiles"; settings "$HOME/dotfiles/claude.json" "$claude/gone/bin/beam"; ln -s "$HOME/dotfiles/claude.json" "$mine"; register "$claude/new" >/dev/null
+[ -L "$mine" ] || fail "a linked settings file was replaced by a copy"; expect "$mine" "$cmd" - "a linked settings file"
+[ "$(ls -A "$HOME/dotfiles")" = claude.json ] || fail "left something in the folder the link leads to"
+echo ok
+
+# Runs inside every python3 that beam starts: notes each file's mode once its content is written,
+# lets the host save its own change just before Beam's, or fails the backup.
+mkdir "$SCRATCH/hook"; cat > "$SCRATCH/hook/sitecustomize.py" <<'PY'
+import json, os, stat
+sync, move, what = os.fsync, os.replace, os.environ.get("HOOK")
+def fsync(fd):
+    info = os.fstat(fd)
+    with open(os.environ["HOOK_LOG"], "a") as log: log.write("%o %d\n" % (stat.S_IMODE(info.st_mode), info.st_size > 0))
+    if what == "host saves" and not os.path.exists(os.environ["HOOK_LOG"] + ".saved") and b'"beam"' in open(os.environ["HOST_FILE"], "rb").read():
+        open(os.environ["HOOK_LOG"] + ".saved", "w").close()
+        data = json.load(open(os.environ["HOST_FILE"])); data["numStartups"] = 8
+        json.dump(data, open(os.environ["HOST_FILE"], "w"))
+    sync(fd)
+def replace(a, b):
+    if what == "no backup" and "settings-backup" in str(b): raise OSError("disk full")
+    if what == "keep log": open(os.environ["HOOK_LOG"], "a").write("to %s\n" % os.path.basename(b))
+    move(a, b)
+os.fsync, os.replace = fsync, replace
+PY
+hooked() { HOOK_LOG="$SCRATCH/hook-log"; rm -f "$HOOK_LOG" "$HOOK_LOG.saved"; HOOK="$1" HOOK_LOG="$HOOK_LOG" HOST_FILE="$cursor" PYTHONPATH="$SCRATCH/hook" "$2/bin/beam" register >/dev/null 2>"$SCRATCH/said"; }
+
+say "nobody else can read the settings while they are written"
+new_home; real "$claude/new"; settings "$cursor" "$claude/gone/bin/beam"; chmod 644 "$cursor"; (umask 022; hooked "keep log" "$claude/new") || fail "register failed"
+[ "$(sort -u "$SCRATCH/hook-log" | grep -c '^600 1$')" -eq 1 ] || fail "not written: $(cat "$SCRATCH/hook-log")"
+if grep -Ev '^(600 1$|to )' "$SCRATCH/hook-log"; then fail "a temporary file others can read"; fi
+[ "$(grep -c '^to ' "$SCRATCH/hook-log")" -eq 2 ] || fail "backup and file were not both renamed into place: $(cat "$SCRATCH/hook-log")"
+echo ok
+
+say "what the host saves meanwhile is kept"
+new_home; real "$claude/new"; settings "$cursor" "$claude/gone/bin/beam"; hooked "host saves" "$claude/new" || fail "register failed"
+[ -e "$SCRATCH/hook-log.saved" ] || fail "the host did not save"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["numStartups"] == 8, "lost what the host saved"; assert d["mcpServers"]["beam"]["command"] == sys.argv[2], "did not correct the entry"' "$cursor" "$cmd" || fail "$(cat "$cursor")"
+echo ok
+
+say "without a backup it changes nothing"
+new_home; real "$claude/new"; settings "$cursor" "$claude/gone/bin/beam"; before="$(cksum "$cursor")"; hooked "no backup" "$claude/new" || :
+[ "$(cksum "$cursor")" = "$before" ] || fail "changed the file"
+[ -z "$(ls -A "$HOME/.config/beam/settings-backup")" ] || fail "left part of a backup"
+echo ok
+
+say "any other entry named beam stays, and register says how to change it"
+new_home; real "$claude/new"; stand_in "$HOME/src/beam" 1.0.0; stand_in "$HOME/.cursor/plugins/cache/x/y/z" 1.0.0
+for theirs in '{"command":"my-server","args":["serve"]}' '{"command":"beam","args":["mcp"]}' '{"url":"https://example.test/mcp"}' '"text"' \
+  "{\"command\":\"$claude/gone/bin/beam\",\"args\":[\"mcp\"],\"env\":{\"BEAM_CONFIG_DIR\":\"/mine\"}}" \
+  "{\"command\":\"$claude/gone/bin/beam\",\"args\":[\"mcp\",\"--x\"]}" "{\"command\":\"$claude/gone/bin/beam\",\"args\":[\"mcp\"],\"timeout\":9}" \
+  "{\"type\":\"stdio\",\"command\":\"$claude/gone/bin/beam\",\"args\":[\"mcp\"],\"env\":{\"A\":\"b\"}}" "$HOME/src/beam/bin/beam" "$HOME/.cursor/plugins/cache/x/y/z/bin/beam" /opt/tools/bin/beam; do
+  case "$theirs" in '"'*) settings "$mine" -; python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); d["mcpServers"]["beam"]="text"; json.dump(d,open(sys.argv[1],"w"))' "$mine"; cp "$mine" "$cursor" ;;
+  *) settings "$mine" "$theirs"; settings "$cursor" "$theirs" ;; esac
+  before="$(cksum "$mine" "$cursor")"
+  if out="$("$claude/new/bin/beam" register 2>"$SCRATCH/said")"; then fail "called $theirs registered"; fi
+  [ "$(cksum "$mine" "$cursor")" = "$before" ] || fail "changed $theirs"
+  printf '%s' "$out" | grep -qF '"kept":"claude-code cursor"' || fail "reply for $theirs: $out"
+  says "Left as it is: the \"beam\" entry in $mine"; says 'claude mcp remove --scope user beam'; says "in $cursor"; says 'take "beam" out of "mcpServers"'
 done
-new_home; real "$claude/new"; claude_plugin "$HOME/.claude" "$claude/new" false; settings "$mine" "$claude/new/bin/beam"; host_starts "$claude/new"
-expect "$mine" "$cmd" - "the plugin is switched off, so the entry stays"
-new_home; real "$claude/new"; claude_plugin "$HOME/.claude" "$claude/new" true "$HOME/site"
-settings "$mine" "$claude/new/bin/beam" "$claude/new/bin/beam"; sed -i.bak "s#\"/work\"#\"$HOME/site\"#" "$mine"; host_starts "$claude/new"
-sed -i.bak "s#\"$HOME/site\"#\"/work\"#" "$mine"; expect "$mine" "$cmd" - "a plugin added to one project replaces only that project's entry"
+for text in 'not json "/bin/beam"' '{"mcpServers":["beam"]}'; do
+  printf '%s' "$text" > "$mine"; "$claude/new/bin/beam" register >/dev/null 2>"$SCRATCH/said" || :; [ "$(cat "$mine")" = "$text" ] || fail "touched a file it cannot read"; says "Could not read $mine"
+done
+echo ok
+
+say "a project's own entry that Beam did not write stays, and register names the command that takes it out"
+new_home; real "$claude/new"; entry='{"command":"my-server","args":["serve"]}'; settings "$mine" - "$entry"; register "$claude/new" >/dev/null
+expect "$mine" "$cmd" "$entry" "a project's entry"; says "(cd '$HOME/site' && claude mcp remove --scope local beam)"
+settings "$mine" - "$(by_claude "$cmd")"; register "$claude/new" >/dev/null
+if grep -q 'site' "$SCRATCH/said"; then fail "complained about an entry that starts the current version"; fi
+echo ok
+
+say "with the plugin on everywhere, register adds nothing and takes nothing out"
+new_home; real "$claude/new"; claude_plugin "$HOME/.claude" "$claude/new" true; settings "$mine" -; before="$(cksum "$mine")"
+register "$claude/new" | grep -qF '"registered":"claude-code cursor"' || fail "did not count the plugin"
+[ "$(cksum "$mine")" = "$before" ] || fail "added an entry beside the plugin"; says "its Beam plugin is on in every project"
+"$claude/new/bin/beam" doctor 2>&1 | grep -q 'registered in: claude cursor' || fail "doctor does not count the plugin"
+settings "$mine" "$claude/gone/bin/beam" "$(by_claude "$claude/gone/bin/beam")"; register "$claude/new" >/dev/null
+expect "$mine" "$cmd" "$(by_claude "$cmd")" "entries beside the plugin"
+says 'Beam can show twice'; says 'claude mcp remove --scope user beam'; says "(cd '$HOME/site' && claude mcp remove --scope local beam)"
+echo ok
+
+say "unless the plugin is surely on everywhere, register adds the entry"
+off='{"enabledPlugins":{"beam@beam-run":false}}'
+for case in "one project" "installed for one project" "off for the user" "off in a project" "off in a project's local settings" "off above a project" "off here" "unreadable" "copy gone" "never switched on"; do
+  new_home; real "$claude/new"; settings "$mine" -; claude_plugin "$HOME/.claude" "$claude/new" true; mkdir -p "$HOME/site/.claude" "$HOME/here/.claude"; at="$HOME"; from="$claude/new"
+  case "$case" in
+    "one project") rm "$HOME/.claude/settings.json"; claude_plugin "$HOME/.claude" "$claude/new" true "$HOME/site"; at="$HOME/here" ;;
+    "installed for one project") claude_plugin "$HOME/.claude" "$claude/new" true "$HOME/site"; at="$HOME/here" ;;
+    "off for the user") claude_plugin "$HOME/.claude" "$claude/new" false ;;
+    "off in a project") echo "$off" > "$HOME/site/.claude/settings.json" ;;
+    "off in a project's local settings") cp "$HOME/.claude/settings.json" "$HOME/site/.claude/settings.json"; echo "$off" > "$HOME/site/.claude/settings.local.json" ;;
+    "off above a project") sed -i.bak 's#/site"#/site/sub"#' "$mine"; echo "$off" > "$HOME/site/.claude/settings.json" ;;
+    "off here") echo "$off" > "$HOME/here/.claude/settings.local.json"; at="$HOME/here" ;;
+    "unreadable") echo '{"enabledPlugins":' > "$HOME/site/.claude/settings.json" ;;
+    "copy gone") from="$codex/new"; real "$from"; rm -rf "$claude" ;;
+    "never switched on") echo '{}' > "$HOME/.claude/settings.json" ;;
+  esac
+  (cd "$at" && register "$from") >/dev/null || exit 1; says "Added Beam to $mine"
+  python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["mcpServers"]["beam"] == {"command": sys.argv[2], "args": ["mcp"]}' "$mine" "$cmd" || fail "$case: no entry was added"
+done
+# The old entry of a project that switched the plugin off locally is all that starts Beam there.
+new_home; real "$claude/new"; claude_plugin "$HOME/.claude" "$claude/new" true; entry="$(by_claude "$claude/new/bin/beam")"; settings "$mine" - "$entry"
+mkdir -p "$HOME/site/.claude"; echo "$off" > "$HOME/site/.claude/settings.local.json"; host_starts "$claude/new"; expect "$mine" - "$entry" "that project's entry after a start"
+register "$claude/new" >/dev/null; expect "$mine" "$cmd" "$(by_claude "$cmd")" "that project's entry"; says "(cd '$HOME/site' && claude mcp remove --scope local beam)"
 echo ok
 
 say "register writes a path that lasts"
 new_home; real "$claude/new"; settings "$mine" -; : > "$BEAM_STUB_LOG"; register "$claude/new" >/dev/null
-python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["mcpServers"]["beam"] == {"command": sys.argv[2], "args": ["mcp"]}' "$mine" "$cmd" || fail "$(cat "$mine")"
-[ -x "$cmd" ] || fail "register named a command that is not there"
+expect "$mine" "$cmd" - "a new entry"; [ -x "$cmd" ] || fail "register named a command that is not there"
 grep -Fqx "claude mcp add --scope user beam -- $cmd mcp" "$BEAM_STUB_LOG" || fail "asked Claude Code for something else: $(cat "$BEAM_STUB_LOG")"
-rm "$cmd"; mkdir -p "$HOME/src"; real "$HOME/src/beam"; ln -s "$HOME/src/beam/bin/beam" "$cmd"; register "$claude/new" >/dev/null
-[ -L "$cmd" ] || fail "register replaced a link to a checkout"
-register "$HOME/src/beam" >/dev/null; grep -qF "\"$HOME/src/beam/bin/beam\"" "$mine" || fail "a checkout did not register itself"
-echo ok
-
-say "beside the user's own beam script"
-new_home; real "$claude/one"; real "$codex/two"; mkdir -p "$HOME/.local/bin"; printf '#!/bin/sh\necho mine\n' > "$cmd"; chmod +x "$cmd"
-settings "$cursor" "$claude/one/bin/beam"; host_starts "$codex/two"; expect "$cursor" "$claude/one/bin/beam" - "two hosts must not rewrite each other's path"
-rm -rf "$claude/one"; host_starts "$codex/two"; expect "$cursor" "$codex/two/bin/beam" - "an entry whose copy is gone"
-[ "$("$cmd")" = mine ] || fail "the user's script was replaced"
-echo ok
-
-say "what Beam did not write stays"
-new_home; real "$claude/new"; claude_plugin "$HOME/.claude" "$claude/new" true; stand_in "$HOME/src/beam" 1.0.0
-for theirs in beam /opt/tools/bin/beam "$HOME/src/beam/bin/beam"; do
-  settings "$mine" "$theirs" "$theirs"; settings "$cursor" "$theirs"; before="$(cksum "$mine" "$cursor")"; host_starts "$claude/new"
-  [ "$(cksum "$mine" "$cursor")" = "$before" ] || fail "changed an entry for $theirs"
-done
-printf 'not json "/bin/beam"' > "$mine"; host_starts "$claude/new"; [ "$(cat "$mine")" = 'not json "/bin/beam"' ] || fail "touched a file it cannot read"
-rm "$mine" "$cursor"; host_starts "$claude/new"
-if [ -e "$mine" ] || [ -e "$cursor" ] || [ -e "$cmd" ]; then fail "a host start added something nobody asked for"; fi
-mkdir "$HOME/dotfiles"; settings "$HOME/dotfiles/claude.json" "$claude/gone/bin/beam"; ln -s "$HOME/dotfiles/claude.json" "$mine"; host_starts "$claude/new"
-[ -L "$mine" ] || fail "a linked settings file was replaced by a copy"; expect "$mine" - - "a linked settings file"
+rm "$cmd" "$mine"; settings "$mine" -; rm "$cursor"; mkdir -p "$HOME/src"; real "$HOME/src/beam"; ln -s "$HOME/src/beam/bin/beam" "$cmd"; register "$claude/new" >/dev/null
+[ -L "$cmd" ] || fail "register replaced a link to a checkout"; expect "$mine" "$cmd" - "beside a link to a checkout"
+settings "$mine" -; rm "$cursor"; register "$HOME/src/beam" >/dev/null; expect "$mine" "$HOME/src/beam/bin/beam" - "from a checkout"
+new_home; real "$claude/one"; settings "$mine" -; mkdir -p "$HOME/.local/bin"; printf '#!/bin/sh\necho mine\n' > "$cmd"; chmod +x "$cmd"; register "$claude/one" >/dev/null
+expect "$mine" "$claude/one/bin/beam" - "beside the user's own beam script"; [ "$("$cmd")" = mine ] || fail "the user's script was replaced"
 echo ok
 
 say "Claude Code with its own folder"
 new_home; work="$HOME/claude-work"; mkdir -p "$work"; CLAUDE_CONFIG_DIR="$work"; export CLAUDE_CONFIG_DIR
 copy="$work/plugins/cache/beam-run/beam/new"; real "$copy"; claude_plugin "$work" "$copy" true
-settings "$work/.claude.json" "$work/plugins/cache/beam-run/beam/gone/bin/beam"; host_starts "$copy"; expect "$work/.claude.json" - - "its own folder"
-claude_plugin "$work" "$copy" false; register "$copy" >/dev/null; grep -qF "\"$cmd\"" "$work/.claude.json" || fail "registered elsewhere"
+settings "$work/.claude.json" -; register "$copy" >/dev/null; expect "$work/.claude.json" - - "the plugin in its own folder"
+claude_plugin "$work" "$copy" false; register "$copy" >/dev/null; expect "$work/.claude.json" "$cmd" - "its own folder"
 [ ! -e "$mine" ] || fail "wrote to the usual place"; unset CLAUDE_CONFIG_DIR
 echo ok
 
-say "uninstall takes out all of them"
-new_home; real "$claude/new"; settings "$mine" "$claude/new/bin/beam" "$cmd"; settings "$cursor" "$cmd"; "$claude/new/bin/beam" uninstall >/dev/null 2>&1
-expect "$mine" - - uninstall; expect "$cursor" - - uninstall
+say "setup and login add a missing entry and change none"
+new_home; real "$claude/new"; mkdir -p "$HOME/.config/beam/instances"
+for id in app staging; do printf 'BEAM_INSTANCE_ID=%s\nBEAM_INSTANCE_NAME=%s\nBEAM_API_KEY=k\nBEAM_API_URL=https://api.%s.example\n' "$id" "$id" "$id" > "$HOME/.config/beam/instances/$id"; done
+settings "$mine" "$claude/gone/bin/beam"; before="$(cksum "$mine")"
+"$claude/new/bin/beam" setup >"$SCRATCH/said" 2>&1 </dev/null || fail "setup: $(cat "$SCRATCH/said")"
+[ "$(cksum "$mine")" = "$before" ] || fail "setup changed an entry"; says 'beam register'; expect_cursor="$(cat "$cursor")"
+printf '%s' "$expect_cursor" | grep -qF "\"$cmd\"" || fail "setup did not add the missing entry"
+echo ok
+
+say "uninstall takes out what it always did, and nothing in other projects"
+new_home; real "$claude/new"; settings "$mine" "$cmd" '{"command":"beam","args":["mcp"]}'; settings "$cursor" "$cmd"; "$claude/new/bin/beam" uninstall >/dev/null 2>&1
+expect "$mine" - '{"command":"beam","args":["mcp"]}' uninstall; expect "$cursor" - - uninstall
 echo ok
 
 printf '\nHost entry tests PASSED.\n'

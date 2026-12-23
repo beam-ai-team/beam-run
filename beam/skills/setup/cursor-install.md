@@ -94,15 +94,16 @@ Fully quit and reopen Cursor (Cmd/Ctrl+Q). Confirm **beam** appears under Settin
 
 When plugins are blocked entirely, register MCP only — skills won't auto-load, but tools will:
 
-1. Download the `beam` folder to a place where it can stay, and run setup from there (the same lines as "Without the plugin" in `GETTING_STARTED.md`):
+1. Install Beam Run without the plugin and run setup (the same lines as "Without the plugin" in `GETTING_STARTED.md`):
 
 ```bash
-mkdir -p ~/.config/beam-plugin
-curl -fsSL https://github.com/beam-ai-team/beam-run/archive/refs/heads/main.tar.gz | tar -xz -C ~/.config/beam-plugin --strip-components=1 beam-run-main/beam
-~/.config/beam-plugin/beam/bin/beam setup
+new="$(mktemp -d)" &&
+curl -fsSL https://github.com/beam-ai-team/beam-run/archive/refs/heads/main.tar.gz -o "$new/beam-run.tar.gz" &&
+tar -xzf "$new/beam-run.tar.gz" -C "$new" &&
+sh "$new/beam-run-main/beam/install.sh"
 ```
 
-2. Merge into `~/.cursor/mcp.json`:
+2. Run `beam login <instance>` and approve the Connect link in your browser. That also adds Beam to `~/.cursor/mcp.json`. Only if there is no `beam` entry in it afterwards, merge this:
 
 ```json
 {
@@ -115,7 +116,7 @@ curl -fsSL https://github.com/beam-ai-team/beam-run/archive/refs/heads/main.tar.
 }
 ```
 
-3. Run `beam login <instance>` and approve the Connect link in your browser, then fully restart Cursor (needed only because the plugin was just installed).
+3. Fully restart Cursor, so that it reads `~/.cursor/mcp.json` again.
 
 ## Don't run two paths at once
 
