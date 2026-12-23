@@ -3010,8 +3010,12 @@ install_discovery() {
   # to stderr as printed; its stdout (a PATH hint setup already covers, and a version) is dropped.
   printf 'Installing Process Discovery…\n' >&2
   discovery_ready=0
-  # Offline, curl fails but sh reads nothing and exits 0, so also check that a launcher is there.
-  if sh -c "$DISCOVERY_INSTALL" >/dev/null && find_discovery >/dev/null; then discovery_ready=1; fi
+  sh -c "$DISCOVERY_INSTALL" >/dev/null || return 0
+  # Offline, curl fails but sh reads nothing and exits 0, and an earlier install that stopped
+  # half way has left its launcher. So Discovery has to run; what it prints is shown only if it can't.
+  discovery_bin="$(find_discovery)" || return 0
+  if reason="$("$discovery_bin" --version 2>&1 >/dev/null </dev/null)"; then discovery_ready=1
+  else printf '%s\n' "$reason" >&2; fi
 }
 
 discovery_line() {

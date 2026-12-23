@@ -82,19 +82,38 @@ setup_with() {  # $1 = installer (empty: offline). Sets out, err, rc.
 setup_with ""
 printf '%s' "$out" | grep -q '⬜ Process Discovery not ready' || fail "offline install was not reported: $out"
 printf '%s' "$err" | grep -q 'Could not resolve host' || fail "offline reason was hidden: $err"
-# The launcher is written, then the install fails, as it does without Node.
+# Like the real one: the launcher is written first, and its --version decides the install's exit status.
 cat > "$DISCOVERY_STUB/install" <<'STUB'
 mkdir -p "$HOME/.local/bin"
-printf '#!/bin/sh\necho "ran: $*"\n' > "$HOME/.local/bin/discovery"; chmod +x "$HOME/.local/bin/discovery"
+cat > "$HOME/.local/bin/discovery" <<'LAUNCHER'
+#!/bin/sh
+[ -z "${DISCOVERY_FAULT:-}" ] || { echo "$DISCOVERY_FAULT" >&2; exit 1; }
+echo "a launcher warning" >&2
+echo "ran: $*"
+LAUNCHER
+chmod +x "$HOME/.local/bin/discovery"
 echo "a PATH hint"
-[ -z "${INSTALL_FAILS:-}" ] || { echo "Discovery needs Node" >&2; exit 1; }
+exec "$HOME/.local/bin/discovery" --version
 STUB
-INSTALL_FAILS=1; export INSTALL_FAILS; setup_with "$DISCOVERY_STUB/install"; unset INSTALL_FAILS
-printf '%s' "$out" | grep -q '⬜ Process Discovery not ready' || fail "failed install was not reported: $out"
-printf '%s' "$err" | grep -q 'Discovery needs Node' || fail "install's reason was hidden: $err"
+for DISCOVERY_FAULT in "no node is on PATH" "this machine has v18.0.0" "could not be downloaded"; do
+  export DISCOVERY_FAULT; rm -f "$HOME/.local/bin/discovery"
+  setup_with "$DISCOVERY_STUB/install"
+  printf '%s' "$out" | grep -q '⬜ Process Discovery not ready' || fail "failed install ($DISCOVERY_FAULT) was not reported: $out"
+  [ "$(printf '%s\n' "$err" | grep -c "$DISCOVERY_FAULT")" -eq 1 ] || fail "install's reason was not shown once: $err"
+  [ -x "$HOME/.local/bin/discovery" ] || fail "the partial install left no launcher"
+  setup_with ""
+  printf '%s' "$out" | grep -q '⬜ Process Discovery not ready' || fail "offline retry after a failed install ($DISCOVERY_FAULT) said installed: $out"
+  printf '%s' "$err" | grep -q 'Could not resolve host' || fail "offline retry hid curl's reason: $err"
+  [ "$(printf '%s\n' "$err" | grep -c "$DISCOVERY_FAULT")" -eq 1 ] || fail "offline retry did not show Discovery's reason once: $err"
+done
+unset DISCOVERY_FAULT
 setup_with "$DISCOVERY_STUB/install"
 printf '%s' "$out" | grep -q '✅ Process Discovery installed' || fail "good install was not reported: $out"
-[ "$(PATH="$NO_DISCOVERY_PATH" "$BEAM" discovery whoami)" = "ran: whoami" ] || fail "beam discovery does not run after setup"
+[ "$(printf '%s\n' "$err" | grep -c 'a launcher warning')" -eq 1 ] || fail "a launcher warning was not shown once: $err"
+setup_with ""
+printf '%s' "$out" | grep -q '✅ Process Discovery installed' || fail "a working install was not recognised offline: $out"
+if printf '%s' "$out$err" | grep -q 'ran: --version'; then fail "setup showed the version check: $out $err"; fi
+[ "$(PATH="$NO_DISCOVERY_PATH" "$BEAM" discovery whoami 2>/dev/null)" = "ran: whoami" ] || fail "beam discovery does not run after setup"
 rm -rf -- "$DISCOVERY_STUB"
 echo "ok"
 say "unconfirmed agent deletion exits 2"

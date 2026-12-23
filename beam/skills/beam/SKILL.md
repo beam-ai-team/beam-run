@@ -194,8 +194,9 @@ the Beam session or `beam login`.
 - Exit 3 means sign in: run `beam discovery login`, give the user the link it returns,
   then repeat the `discovery login --wait` command it printed, exactly as printed but
   through `beam`, every few seconds until it says "Signed in". Never loop on `login` itself.
-- No workspace chosen: run `beam discovery workspace list`, ask which one, then run
-  `beam discovery workspace use <workspace>`.
+- No workspace chosen: run `beam discovery workspace list`, ask which one, then add
+  `--workspace <workspace>` to each command. Only if the user wants it kept for later
+  requests, run `beam discovery workspace use <workspace>`, which saves it.
 - Exit 4 means a person has to agree: show the user what it printed and ask. Never
   agree for them.
 - "This environment blocks …" (`sandbox_blocked` with `--json`): Discovery keeps its
