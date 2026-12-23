@@ -30,17 +30,22 @@ and shows no error. Use the UI instead:
 Either way, **fully restart** Claude Code afterwards. The desktop app and the CLI share
 the same `~/.claude/plugins/` registry, so installing in one shows up in the other.
 
-**No plugin at all?** You don't need one for the MCP tools — install the CLI to a
-durable location and let it register itself (you'll miss only the bundled skills):
+Then run setup: ask your agent to "set up Beam", or do it [in a terminal](#run-setup).
+
+#### Without the plugin
+
+You don't need the plugin for the MCP tools. This downloads Beam Run to a temporary folder, puts it
+in `~/.config/beam-plugin` once the download is complete, and runs setup. You'll miss only the
+bundled skills:
 
 ```
-mkdir -p ~/.config/beam-plugin/beam/bin
-base=https://raw.githubusercontent.com/beam-ai-team/beam-run/main/beam/bin
-curl -fsSL $base/beam        -o ~/.config/beam-plugin/beam/bin/beam
-curl -fsSL $base/mcp_proxy.py -o ~/.config/beam-plugin/beam/bin/mcp_proxy.py
-chmod +x ~/.config/beam-plugin/beam/bin/beam
-~/.config/beam-plugin/beam/bin/beam setup
+new="$(mktemp -d)" &&
+curl -fsSL https://github.com/beam-ai-team/beam-run/archive/refs/heads/main.tar.gz -o "$new/beam-run.tar.gz" &&
+tar -xzf "$new/beam-run.tar.gz" -C "$new" &&
+sh "$new/beam-run-main/beam/install.sh"
 ```
+
+To update later, run the same lines again. If the download fails, what you had keeps working.
 
 ### Codex
 
@@ -48,7 +53,8 @@ chmod +x ~/.config/beam-plugin/beam/bin/beam
 codex plugin marketplace add beam-ai-team/beam-run
 ```
 
-Then open **Plugins** and install **beam**.
+Then open **Plugins** and install **beam**, or run `codex plugin add beam@beam-run`. Start a new
+session and ask it to "set up Beam", or run setup [in a terminal](#run-setup).
 
 ### Cursor
 
@@ -62,15 +68,28 @@ git clone https://github.com/beam-ai-team/beam-run.git /tmp/beam-run
 ```
 
 Then read `/tmp/beam-run/beam/skills/setup/SKILL.md` and follow it like a runbook —
-see [Run the `setup` skill](#run-the-setup-skill) below. Once setup finishes, delete the clone
+see [Run setup](#run-setup) below. Once setup finishes, delete the clone
 (`rm -rf /tmp/beam-run`) — whichever path the skill picked already copied what it
 needs to a permanent location.
 
-## Run the `setup` skill
+## Run setup
 
-Once installed, run the bundled **`setup` skill** — in a terminal, `beam setup` asks which Beam instance (or a workspace URL) and prints a Connect link to open in the browser (sign in if asked, then click Connect), then lets the user select or create a workspace. When an agent or CI runs it without a terminal, it prints the exact next command instead. Users upgrading from the old single-instance connection reconnect once. Each coding-agent conversation selects and locks its own instance and workspace.
+Once the plugin is installed, ask your agent to run the bundled **`setup` skill**.
 
-`beam setup` also installs Beam Process Discovery (`beam discovery`), which needs Node 22.18.0 or newer. If that install fails, setup shows the reason and carries on.
+To run it yourself in a terminal, use this line **the first time**. Installing a plugin does not add
+the `beam` command to your terminal; setup does:
+
+```
+sh "$(find ~/.claude/plugins ~/.codex/plugins ~/.cursor/plugins -path '*/bin/beam-launcher' 2>/dev/null | head -n 1)" setup
+```
+
+From the next terminal you open, it is just `beam setup`.
+
+Setup puts `beam` on your PATH and installs Beam Process Discovery (`beam discovery`), which needs Node 22.18.0 or newer. If that install fails, setup shows the reason and carries on. Then, in a terminal, it asks which Beam instance to connect.
+
+**Only here for Process Discovery?** You can stop at that question with Ctrl-C: Discovery is already installed and has its own sign-in. Open a new terminal and run `beam discovery login`.
+
+For Beam itself, answer with your instance (or a workspace URL). Setup prints a Connect link and opens it in your browser: sign in if asked, then click Connect. There is no API key to copy. Then open a new terminal, run the `beam login --wait` command it printed, and select or create a workspace. When an agent or CI runs setup without a terminal, it prints the next command, `beam login <instance>`, instead of asking. Users upgrading from the old single-instance connection reconnect once. Each coding-agent conversation selects and locks its own instance and workspace.
 
 Installing the plugin wires up the connection, but it can't authenticate you: until you run `beam login <instance>` (`app`, `staging`, `enterprise` or a region such as `anz`; a workspace URL also works), the Beam server has no key and exposes a single `beam_setup_status` tool that tells your agent exactly what to do next. `beam login` prints a Connect link; you open it in your browser, sign in if asked, then click Connect (no key to copy), and Beam Run saves the connection and registers it with your agent automatically — including the Claude desktop app, which has no `claude` CLI. Instances that have not been upgraded still ask for an API key at a hidden prompt.
 
@@ -93,10 +112,48 @@ symptoms — a plugin that never appears, missing tools after install, and auth 
 
 ## After an update
 
-Update the plugin in your agent, then start a new session there. `beam` in your terminal runs
+Update the plugin, then start a new session in your agent.
+
+Claude Code:
+
+```
+claude plugin marketplace update beam-run
+claude plugin update beam@beam-run
+```
+
+Codex:
+
+```
+codex plugin marketplace upgrade beam-run
+```
+
+Running the install commands again does not update it. Without the plugin, it does:
+[run those lines](#without-the-plugin) again.
+
+`beam` in your terminal runs
 the newest version any of your agents has installed; `beam --version` shows which. Your sign-in
 and settings stay. (Before `0.7.1-prism.10`, `beam` stayed on the version that ran `beam setup`.
 The first new session after the update repairs that.)
+
+**Coming from a version before `0.7.1-prism.11`?** After the update, start a new session in your
+agent first, so that `beam` is the new version (check with `beam --version`). Then run this once, and
+start one more session:
+
+```
+beam register
+```
+
+Those versions registered Beam in Claude Code and Cursor, also as part of `beam login`, with the
+folder of one version. No update corrects that by itself: after a Codex update such an entry no
+longer starts at all, and after a Claude Code update it keeps starting the old version.
+`beam register` corrects each one. `beam setup` and `beam doctor` tell you when there is one.
+
+Every time Beam rewrites a settings file, it first saves a copy of the file as it is at that moment
+in `~/.config/beam/settings-backup`. Those copies can hold credentials of other servers, so only you
+can read them. Beam never deletes them, also not with `beam uninstall`. You can, at any time.
+
+Any other `beam` entry stays as it is. If Claude Code shows Beam's tools twice, its plugin and such
+an entry are both there; `beam register` prints the command that takes the entry out.
 
 ## What's next
 

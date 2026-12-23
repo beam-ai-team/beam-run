@@ -29,6 +29,8 @@ sh test/activity-ux-contract.sh         # grouped, user-facing operation narrati
 sh test/supervisor-contract.sh          # CLI fallback and safety contracts
 sh test/connect.sh                      # browser Connect against a fake Beam (offline)
 sh test/launcher.sh                     # `beam` after an update, per host (offline)
+sh test/host-entries.sh                 # what `beam register` keeps in the hosts' settings (offline)
+sh test/documented-install.sh           # the install lines of GETTING_STARTED.md, run as written (offline)
 sh test/no-real-config.sh               # guard: no suite edits a real ~/.claude.json or ~/.cursor config
 BEAM_WORKSPACE_URL='<url>' BEAM_API_KEY='<your key>' sh test/smoke.sh
 ```

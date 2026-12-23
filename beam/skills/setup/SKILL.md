@@ -30,6 +30,7 @@ beam setup
 It installs `beam`, puts it on PATH (and your shell rc), installs Process Discovery, and, in an interactive terminal, immediately starts sign-in. If the caller has no terminal (as in an agent or CI), it prints the next step instead. Once signed in, it registers the Beam MCP server. Branch on the exit code:
 - **0** → installed, signed in, registered → go to step 4.
 - **3** (non-interactive and not signed in) → do step 3, then re-run `beam setup`.
+- **Only Process Discovery wanted** → stop here once its line shows ✅. It needs no Beam sign-in: continue with `beam discovery login`, in the beam skill.
 - **Process Discovery ⬜** → not a failed setup. Give the user the reason it printed and carry on.
 - **127 / `beam` not found** → resolve the launcher (see Fallbacks) and re-run with its absolute path.
 

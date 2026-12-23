@@ -68,9 +68,15 @@ conversations can use different contexts without sharing active state.
 ## Set up
 
 New here? Point your coding agent at **[`GETTING_STARTED.md`](./GETTING_STARTED.md)**
-and ask it to set Beam up for you. It walks through installing the plugin,
-putting `beam` on PATH, saving an API key locally, and verifying both the CLI and
-the MCP server.
+and ask it to set Beam up for you. It walks through installing the plugin and
+running `beam setup`, which:
+
+- puts `beam` on your PATH
+- installs Beam Process Discovery (`beam discovery`), which needs Node 22.18.0 or newer
+- connects Beam in your browser, with no API key to copy, and saves that connection locally
+
+Only here for Process Discovery? You can stop once it is installed and run
+`beam discovery login`. It has its own sign-in.
 
 **Copy this into your agent:**
 
@@ -123,4 +129,4 @@ the draft changed. Neither command attaches an account.
 - Beam product / Academy: https://docs.beam.ai — `beam docs <query>` searches it and reads a page from the terminal; `beam models` lists the workspace's live model catalog
 - MCP connection reference: https://docs.beam.ai/08-reference/api/mcp-connection/mcp-connection
 - API base: `https://api.beamstudio.ai`
-- Auth: browser Connect creates the key for you (`x-api-key` for CLI; Bearer for MCP); an API key from Beam → Personal settings → API Keys still works for older instances
+- Auth: browser Connect creates the key for you (`x-api-key` for CLI; Bearer for MCP); instances without Connect still ask for an API key (Beam → Personal settings → API Keys) at a hidden prompt

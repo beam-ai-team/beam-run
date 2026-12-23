@@ -18,7 +18,7 @@ jobs:
       - name: shellcheck
         run: |
           sudo apt-get update && sudo apt-get install -y shellcheck
-          shellcheck beam/bin/beam beam/bin/beam-launcher test/launcher.sh test/smoke.sh test/e2e.sh test/e2e-agent-builder.sh test/playbook-contract.sh test/connect.sh test/no-real-config.sh
+          shellcheck beam/bin/beam beam/bin/beam-launcher beam/install.sh test/launcher.sh test/host-entries.sh test/documented-install.sh test/smoke.sh test/e2e.sh test/e2e-agent-builder.sh test/playbook-contract.sh test/connect.sh test/no-real-config.sh
 
   smoke:
     needs: lint
@@ -50,6 +50,14 @@ jobs:
       # What `beam` runs after a plugin update, for each host's folder layout.
       - name: launcher after an update
         run: sh test/launcher.sh
+
+      # What `beam register` keeps in Claude Code's and Cursor's settings, across updates.
+      - name: host entries after an update
+        run: sh test/host-entries.sh
+
+      # The lines of GETTING_STARTED.md, run as written.
+      - name: documented install
+        run: sh test/documented-install.sh
 
       - name: session checkout safety
         run: sh test/session-checkout.sh
