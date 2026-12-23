@@ -97,7 +97,7 @@ host_starts "$codex/new"; if grep -q 'beam register' "$SCRATCH/said"; then fail 
 backups="$HOME/.config/beam/settings-backup"; backup="$backups/$(printf '%s' "${mine#/}" | tr / -)"
 [ "$(cksum < "$backup")" = "$before" ] || fail "no backup of the file as it was"
 [ "$(mode "$backup") $(mode "$backups")" = "0o600 0o700" ] || fail "the backup's permissions: $(mode "$backup") $(mode "$backups")"
-if ls -A "$HOME" "$HOME/.cursor" "$backups" | grep '^\.beam-'; then fail "left a temporary file"; fi
+if ls -A "$HOME" "$HOME/.cursor" "$backups" > "$SCRATCH/listed" && grep '^\.beam-' "$SCRATCH/listed"; then fail "left a temporary file"; fi
 before="$(cksum "$mine" "$cursor")"; register "$codex/new" >/dev/null; [ "$(cksum "$mine" "$cursor")" = "$before" ] || fail "a second run changed something"
 stand_in "$codex/later" 9.0.0; rm -rf "$codex/new"
 [ "$("$cmd" mcp)" = "9.0.0 mcp" ] || fail "the entry does not follow the next update"
@@ -162,6 +162,7 @@ for theirs in '{"command":"my-server","args":["serve"]}' '{"command":"beam","arg
 done
 for text in 'not json "/bin/beam"' '{"mcpServers":["beam"]}'; do
   printf '%s' "$text" > "$mine"; "$claude/new/bin/beam" register >/dev/null 2>"$SCRATCH/said" || :; [ "$(cat "$mine")" = "$text" ] || fail "touched a file it cannot read"; says "Could not read $mine"
+  if grep -q 'of the project' "$SCRATCH/said"; then fail "named a project of a file it cannot read: $(cat "$SCRATCH/said")"; fi
 done
 echo ok
 

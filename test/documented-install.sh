@@ -1,6 +1,7 @@
 #!/bin/sh
 # Runs the install and first-setup lines of the guides exactly as they are written there, each in a
 # new scratch HOME. Offline: a stand-in curl serves this checkout as GitHub's archive would.
+# shellcheck disable=SC2016
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

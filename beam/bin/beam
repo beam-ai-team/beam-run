@@ -3280,9 +3280,10 @@ cmd_register() {
     # Before 0.7.1-prism.11 Beam registered itself for one project only, through Claude Code, and in
     # that project such an entry goes before the user's.
     while IFS="$TAB" read -r place kind _ folder; do
-      case "$place $kind $claude_plugin" in
-        "project current 0"|user*|"") continue ;;
-        "project current "*) printf 'The project %s has a "beam" entry of its own. Where the plugin is on too, Beam shows twice.\n' "$folder" >&2 ;;
+      if [ "$place" != project ]; then continue; fi
+      case "$kind $claude_plugin" in
+        "current 0") continue ;;
+        "current "*) printf 'The project %s has a "beam" entry of its own. Where the plugin is on too, Beam shows twice.\n' "$folder" >&2 ;;
         *) printf 'Left as it is: the "beam" entry of the project %s. If it is your own, keep it.\n' "$folder" >&2 ;;
       esac
       if [ "$claude_name" = claude-code ]; then printf '  To take it out: (cd %s && claude mcp remove --scope local beam)\n' "$folder" >&2
