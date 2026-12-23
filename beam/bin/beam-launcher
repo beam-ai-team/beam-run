@@ -1,0 +1,76 @@
+#!/bin/sh
+# beam launcher. `beam setup` copies this file to ~/.local/bin/beam.
+# Each host keeps a plugin version in its own folder and drops the old folder on
+# update, so this looks for the newest installed version on every run. It prints
+# nothing itself unless no version is installed.
+
+scan() {
+  # $1 = a host's plugin cache; the rest = version folders in it. Prints "version<TAB>folder".
+  where="$1"; shift
+  root="$(cd "$where" 2>/dev/null && pwd -P)" || return 0
+  for dir in "$@"; do
+    if [ ! -f "$dir/bin/beam" ] || [ ! -x "$dir/bin/beam" ] || [ ! -s "$dir/bin/beam" ] || [ ! -r "$dir/VERSION" ]; then continue; fi
+    # A link that leads out of the cache is not something the host installed.
+    case "$(cd "$dir/bin" && pwd -P)" in "$root"/*) ;; *) continue ;; esac
+    if [ -L "$dir/bin/beam" ]; then continue; fi
+    # Claude Code marks a replaced or uninstalled version with this file.
+    if [ -e "$dir/.orphaned_at" ]; then continue; fi
+    # Cursor names folders after its own plugin id, so go by the plugin's name. It also unpacks in
+    # place and writes .cache-complete last; Claude Code and Codex rename a finished copy.
+    case "$where" in */.cursor/plugins/cache)
+      if [ ! -e "$dir/.cache-complete" ]; then continue; fi
+      awk -F'"' '$2 == "name" { name = $4; exit } END { exit name != "beam" }' "$dir/.cursor-plugin/plugin.json" 2>/dev/null || continue ;;
+    esac
+    version=""; IFS= read -r version < "$dir/VERSION" || :
+    printf '%s\t%s\n' "$version" "$dir"
+  done
+}
+
+installed() {
+  home="${HOME:-}"
+  for cache in "${CLAUDE_CODE_PLUGIN_CACHE_DIR:-${CLAUDE_CONFIG_DIR:-$home/.claude}/plugins}/cache" "$home/.claude/plugins/cache" \
+    "${CODEX_HOME:-$home/.codex}/plugins/cache" "$home/.codex/plugins/cache"; do scan "$cache" "$cache"/*/beam/*; done
+  scan "$home/.cursor/plugins/cache" "$home"/.cursor/plugins/cache/*/*/*
+  scan "$home/.cursor/plugins/local" "$home/.cursor/plugins/local/beam"
+  scan "$home/.config/beam-plugin" "$home/.config/beam-plugin/beam"
+  # Caches elsewhere that setup or a host start came from, one per line.
+  if [ -r "$home/.config/beam/plugin-caches" ]; then
+    while IFS= read -r cache; do scan "$cache" "$cache"/*/beam/*; done < "$home/.config/beam/plugin-caches"
+  fi
+}
+
+# SemVer order, with numbers compared as numbers: prism.10 is newer than prism.9,
+# and 0.7.1 is newer than 0.7.1-prism.10. The first of two equal versions wins.
+newest() {
+  LC_ALL=C awk '
+    function key(v,  i, n, p, pre, k) {
+      sub(/[+].*/, "", v)
+      if (i = index(v, "-")) { pre = substr(v, i + 1); v = substr(v, 1, i - 1) }
+      split(v, p, ".")
+      k = sprintf("%09d%09d%09d", p[1], p[2], p[3])
+      if (pre == "") return k "~"
+      n = split(pre, p, ".")
+      for (i = 1; i <= n; i++) k = k " " (p[i] ~ /^[0-9]+$/ ? sprintf("0%09d", p[i]) : "1" p[i])
+      return k
+    }
+    {
+      tab = index($0, "\t"); version = substr($0, 1, tab - 1); gsub(/[ \r]/, "", version)
+      if (version !~ /^[0-9]+[.][0-9]+[.][0-9]+([-+][0-9A-Za-z.+-]+)?$/) next
+      this = key(version)
+      if (this > best) { best = this; dir = substr($0, tab + 1) }
+    }
+    END { if (dir != "") print dir }'
+}
+
+beam_dir="$(installed | newest)"
+if [ -n "$beam_dir" ]; then exec "$beam_dir/bin/beam" "$@"; fi
+
+if command -v claude >/dev/null 2>&1; then
+  how="Install it with: claude plugin marketplace add beam-ai-team/beam-run && claude plugin install beam@beam-run"
+elif command -v codex >/dev/null 2>&1; then
+  how="Install it with: codex plugin marketplace add beam-ai-team/beam-run && codex plugin add beam@beam-run"
+else
+  how="Install it by following https://github.com/beam-ai-team/beam-run/blob/main/GETTING_STARTED.md"
+fi
+printf '{"error":{"code":"beam_not_installed","message":"Beam Run is not installed. %s"}}\n' "$how" >&2
+exit 127

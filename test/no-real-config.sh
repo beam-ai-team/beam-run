@@ -13,7 +13,7 @@ printf '{"mcpServers":{}}\n' > "$scratch/.cursor/mcp.json"
 snapshot() { (cd "$scratch" && find . -type f -exec cksum {} + | sort); }
 before="$(snapshot)"
 
-for suite in smoke playbook-contract cross-host-contract activity-ux-contract supervisor-contract session-checkout e2e connect e2e-agent-builder; do
+for suite in smoke playbook-contract cross-host-contract activity-ux-contract supervisor-contract session-checkout launcher e2e connect e2e-agent-builder; do
   printf '  running %s with a sentinel HOME\n' "$suite"
   env -u CLAUDE_CONFIG_DIR HOME="$scratch" sh "$ROOT/test/$suite.sh" > /dev/null 2>&1 < /dev/null || true
   if [ "$(snapshot)" != "$before" ]; then

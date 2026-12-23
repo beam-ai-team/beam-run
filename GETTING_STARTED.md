@@ -91,6 +91,13 @@ Installing the plugin wires up the connection, but it can't authenticate you: un
 If something doesn't work, the skill's own **Troubleshooting** table covers the common
 symptoms — a plugin that never appears, missing tools after install, and auth failures.
 
+## After an update
+
+Update the plugin in your agent, then start a new session there. `beam` in your terminal runs
+the newest version any of your agents has installed; `beam --version` shows which. Your sign-in
+and settings stay. (Before `0.7.1-prism.10`, `beam` stayed on the version that ran `beam setup`.
+The first new session after the update repairs that.)
+
 ## What's next
 
 Once you're set up, run the bundled **`beam` skill**. It first helps your coding
