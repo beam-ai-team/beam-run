@@ -119,7 +119,7 @@ When fully connected and a tool call has succeeded, **celebrate** — 🎉 — a
 ## Fallbacks (only if needed)
 - **`beam` not found** — resolve the bundled launcher, use its absolute path, then re-run:
   ```bash
-  sh -c 'ls -1dt "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/plugins/cache/*/beam/*/bin/beam "${CODEX_HOME:-$HOME/.codex}"/plugins/cache/*/beam/*/bin/beam "$HOME"/.cursor/plugins/*/beam/bin/beam "$HOME"/.config/beam-plugin/beam/bin/beam 2>/dev/null | head -n1'
+  sh -c 'ls -1dt "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/plugins/cache/*/beam/*/bin/beam "${CODEX_HOME:-$HOME/.codex}"/plugins/cache/*/beam/*/bin/beam "$HOME"/.cursor/plugins/cache/*/*/*/bin/beam "$HOME"/.cursor/plugins/*/beam/bin/beam "$HOME"/.config/beam-plugin/beam/bin/beam 2>/dev/null | head -n1'
   ```
 - **Instance without Connect** — `beam login` answers `auth_missing`. Tell the user to run `beam login` in their own terminal and enter the key at its hidden prompt, then re-run `beam setup` to verify. Do not take the key yourself.
 - **Cursor plugin never appears / org policy** — read `cursor-install.md` (same folder) and follow it.

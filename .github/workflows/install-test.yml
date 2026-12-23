@@ -18,7 +18,7 @@ jobs:
       - name: shellcheck
         run: |
           sudo apt-get update && sudo apt-get install -y shellcheck
-          shellcheck beam/bin/beam test/smoke.sh test/e2e.sh test/e2e-agent-builder.sh test/playbook-contract.sh test/connect.sh test/no-real-config.sh
+          shellcheck beam/bin/beam beam/bin/beam-launcher test/launcher.sh test/smoke.sh test/e2e.sh test/e2e-agent-builder.sh test/playbook-contract.sh test/connect.sh test/no-real-config.sh
 
   smoke:
     needs: lint
@@ -46,6 +46,10 @@ jobs:
         env:
           BEAM_API_KEY: ${{ secrets.BEAM_API_KEY }}
         run: sh test/e2e.sh
+
+      # What `beam` runs after a plugin update, for each host's folder layout.
+      - name: launcher after an update
+        run: sh test/launcher.sh
 
       - name: session checkout safety
         run: sh test/session-checkout.sh

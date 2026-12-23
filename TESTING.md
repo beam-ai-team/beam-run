@@ -15,6 +15,10 @@ ln -sfn "$(pwd)/beam/bin/beam" "$HOME/.local/bin/beam"
 beam --version    # -> beam 0.7.0
 ```
 
+A link to a checkout stays yours: neither a plugin update nor an installed plugin's `beam setup`
+replaces it. Everyone else gets the launcher in `beam/bin/beam-launcher`, which runs the newest
+installed version. To go back to it, remove the link and run `setup` from an installed copy.
+
 ## 2. Smoke test (read-only — never creates tasks)
 ```sh
 sh test/smoke.sh                       # offline checks
@@ -24,6 +28,7 @@ sh test/cross-host-contract.sh          # same public skill surface on every hos
 sh test/activity-ux-contract.sh         # grouped, user-facing operation narration
 sh test/supervisor-contract.sh          # CLI fallback and safety contracts
 sh test/connect.sh                      # browser Connect against a fake Beam (offline)
+sh test/launcher.sh                     # `beam` after an update, per host (offline)
 sh test/no-real-config.sh               # guard: no suite edits a real ~/.claude.json or ~/.cursor config
 BEAM_WORKSPACE_URL='<url>' BEAM_API_KEY='<your key>' sh test/smoke.sh
 ```

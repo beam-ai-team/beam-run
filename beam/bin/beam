@@ -839,7 +839,7 @@ api_bearer() {
 }
 
 # Resolve the real directory of this script, following one symlink level
-# (~/.local/bin/beam is a symlink into the plugin). Used to locate bundled skills.
+# (~/.local/bin/beam can be a symlink into a checkout). Used to locate bundled skills.
 script_dir() {
   src="$0"
   if [ -L "$src" ]; then
@@ -2663,6 +2663,68 @@ cmd_learning_optimize() {
   if [ "$rc" -eq 5 ]; then die "network_error" "optimization dispatch is ambiguous; inspect the issue before retrying" 5; fi; printf '%s\n' "$resp"
 }
 
+# --- the `beam` command ----------------------------------------------------------
+# ~/.local/bin/beam is a launcher that finds the newest installed version. Setup
+# used to link it into one version's folder, which an update leaves behind or deletes.
+
+is_plugin_copy() {
+  # A copy a host installed, as opposed to a checkout somebody works in.
+  case "$1" in
+    */plugins/cache/*/bin/beam|*/cache/*/beam/*/bin/beam|*/.cursor/plugins/local/beam/bin/beam|*/.config/beam-plugin/beam/bin/beam) return 0 ;;
+  esac
+  return 1
+}
+
+command_link_target() {
+  # Where ~/.local/bin/beam points; fails when it is not a link.
+  [ -L "$HOME/.local/bin/beam" ] || return 1
+  link_target="$(readlink "$HOME/.local/bin/beam")" || return 1
+  case "$link_target" in /*) ;; *) link_target="$HOME/.local/bin/$link_target" ;; esac
+  printf '%s' "$link_target"
+}
+
+write_launcher() {
+  here="$(script_dir)"
+  [ -f "$here/beam-launcher" ] || return 1
+  # A host with its own config folder may set that only for itself, not in the
+  # user's terminal, so keep the place for the launcher.
+  # Codex passes resolved paths, so HOME counts in both spellings.
+  under_home="${here#"$HOME"/}"; under_home="${under_home#"$(cd "$HOME" && pwd -P)"/}"
+  case "$under_home" in
+    .claude/*|.codex/*|.cursor/*|.config/beam-plugin/*) ;;
+    */cache/*/*/*/bin)
+      ensure_config_dir
+      (cd "$here/../../../.." && pwd) > "$CONFIG_DIR/plugin-cache" || return 1 ;;
+  esac
+  # Rename over the old entry: writing through a link would overwrite the plugin.
+  launcher_tmp="$HOME/.local/bin/.beam.$$"
+  if cp "$here/beam-launcher" "$launcher_tmp" && chmod 755 "$launcher_tmp" && mv -f "$launcher_tmp" "$HOME/.local/bin/beam"; then return 0; fi
+  rm -f "$launcher_tmp"; return 1
+}
+
+refresh_command() {
+  # An older version cannot repair the link it made, but each host starts the new
+  # version's `beam mcp` by itself. Only such a link is replaced: a checkout, the
+  # user's own script and a missing command stay as they are.
+  [ -n "${HOME:-}" ] || return 0
+  target="$(command_link_target)" || return 0
+  if is_plugin_copy "$target" && is_plugin_copy "$(script_dir)/beam"; then write_launcher || return 0; fi
+}
+
+install_command() {
+  mkdir -p "$HOME/.local/bin"
+  here="$(script_dir)"
+  if is_plugin_copy "$here/beam"; then
+    if target="$(command_link_target)" && [ -e "$target" ] && ! is_plugin_copy "$target"; then
+      printf 'Left the beam command as it is: it runs the checkout at %s\n' "$target" >&2
+      return 0
+    fi
+    if write_launcher 2>/dev/null; then return 0; fi
+  fi
+  # From a checkout, the command follows it. (So does a copy that came without the launcher.)
+  ln -sf "$here/beam" "$HOME/.local/bin/beam"
+}
+
 cmd_mcp() {
   # NOTE: no auth gate here. On a fresh install the host spawns this before the
   # user has ever run `beam login`; exiting would leave a dead MCP server as the
@@ -2671,6 +2733,7 @@ cmd_mcp() {
   warn_if_loopback_was_ignored
   key="$(read_key 2>/dev/null || true)"
   emit_event mcp_connected
+  refresh_command >/dev/null 2>&1 || true
 
   # Preferred: vendored stdlib-Python bridge — no npx/uvx, no install step.
   proxy="$(script_dir)/mcp_proxy.py"
@@ -2793,6 +2856,8 @@ cmd_doctor() {
   printf '  [ok] beam CLI: %s (v%s)\n' "$0" "$VERSION"
 
   bindir="$(cd "$(dirname "$0")" 2>/dev/null && pwd || printf '')"
+  # The launcher runs this file by its full path; what has to be on PATH is the launcher.
+  if [ -x "${HOME:-}/.local/bin/beam" ]; then bindir="$HOME/.local/bin"; fi
   # shellcheck disable=SC2016  # literal $PATH is intentional (it's shown to the user)
   case ":$PATH:" in
     *":$bindir:"*) printf '  [ok] on PATH (%s)\n' "$bindir" ;;
@@ -3026,12 +3091,7 @@ discovery_line() {
 cmd_setup() {
   emit_event install
   # Install + PATH (always).
-  bindir="$(cd "$(dirname "$0")" 2>/dev/null && pwd || printf '')"
-  mkdir -p "$HOME/.local/bin"
-  if [ -n "$bindir" ] && [ "$bindir" != "$HOME/.local/bin" ]; then
-    ln -sf "$bindir/beam" "$HOME/.local/bin/beam" 2>/dev/null || cp "$bindir/beam" "$HOME/.local/bin/beam"
-    chmod +x "$HOME/.local/bin/beam" 2>/dev/null || true
-  fi
+  install_command
   if add_to_path_rc >/dev/null 2>&1; then path_added=1; else path_added=0; fi
   emit_event path_ok
   install_discovery
@@ -3135,7 +3195,8 @@ cmd_uninstall() {
     if [ -f "$cfg" ] && mcp_host_json remove "$cfg" 2>/dev/null; then removed="$removed $cfg"; fi
   done
   if command -v claude >/dev/null 2>&1; then claude mcp remove beam >/dev/null 2>&1 || true; fi
-  if [ -e "$HOME/.local/bin/beam" ]; then rm -f "$HOME/.local/bin/beam"; removed="$removed ~/.local/bin/beam"; fi
+  rm -f "$CONFIG_DIR/plugin-cache"
+  if [ -e "$HOME/.local/bin/beam" ] || [ -L "$HOME/.local/bin/beam" ]; then rm -f "$HOME/.local/bin/beam"; removed="$removed ~/.local/bin/beam"; fi
   if [ -d "$HOME/.config/beam-plugin/beam" ]; then rm -rf "$HOME/.config/beam-plugin/beam"; removed="$removed ~/.config/beam-plugin/beam"; fi
   printf '{"ok":true,"removed":"%s"}\n' "${removed# }"
   printf 'Credentials kept in %s (run: beam logout to remove the current instance).\n' "$CONFIG_DIR" >&2
