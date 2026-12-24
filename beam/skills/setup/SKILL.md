@@ -27,7 +27,9 @@ curl -fsSL https://discovery.beam.ai/cli/install | sh
 ```
 
 1. **Look first.** `beam discovery --help` works here only if Discovery is installed here.
-   If it is, and they want it here, go to step 3.
+   If `beam` itself is not found, that says nothing about Discovery: resolve the launcher (see
+   Fallbacks) and run this with its absolute path. If Discovery is installed, and they want it here,
+   go to step 3.
 2. **Install it.**
    - On this computer, when the user wants it here: ask whether you may run the line. Run it only
      after a clear yes. After a no, give them the line to run themselves.

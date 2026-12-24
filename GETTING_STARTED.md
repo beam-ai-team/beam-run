@@ -157,7 +157,8 @@ longer starts at all, and after a Claude Code update it keeps starting the old v
 `beam register` corrects each one. `beam setup` and `beam doctor` tell you when there is one.
 
 **If Beam's tools show twice in Claude Code**, its plugin and an entry in its settings both start Beam.
-`beam register` takes no entry out. It says how to do that for each entry Beam wrote, for example:
+`beam register` takes no entry out. When the plugin is on in every project, it says how to take out each
+entry Beam wrote, for example:
 
 ```
 To have Beam only once in Claude Code: claude mcp remove --scope user beam
@@ -166,6 +167,9 @@ To have Beam only once in Claude Code: claude mcp remove --scope user beam
 For an entry of one project it prints a line with that project's folder. Where such a line could take
 out another entry, as in a subfolder or a worktree of a git repository, it names the file and the entry
 to take out by hand instead. Follow only what it prints for you, then start a new session.
+
+When the plugin is installed but perhaps not on in every project, Beam still needs its entry for all
+projects, so `beam register` says that Beam can show twice, and how to take out a project's own entry only.
 
 Every time Beam rewrites a settings file, it first saves a copy of the file as it is at that moment
 in `~/.config/beam/settings-backup`. Those copies can hold credentials of other servers, so only you

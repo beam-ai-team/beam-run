@@ -3136,7 +3136,11 @@ def entries(data):
 def is_root(folder):
     """Whether `claude mcp` run in this folder acts on this folder's entry. In a git repository it acts
     on the main checkout's, also from a subfolder or a worktree, so when in doubt: no."""
-    if os.path.realpath(folder) != folder:
+    try:
+        os.chdir(folder)
+    except OSError:
+        return False
+    if os.getcwd() != folder:        # Claude Code goes by this: links resolved, spelled as on disk
         return False
     git = os.path.join(folder, ".git")
     if os.path.lexists(git):         # a worktree and a submodule have a file here

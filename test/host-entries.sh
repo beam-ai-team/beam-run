@@ -262,6 +262,8 @@ for folder in "$repo/sub" "$HOME/tree" "$HOME/link"; do
   says "To have Beam only once in the project '$folder': in $mine, under \"projects\" and that folder, take \"beam\" out"; says "the project '$repo'. If it is your own, keep it."
   python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["projects"][sys.argv[2]]["mcpServers"]["beam"] == json.loads(sys.argv[3])' "$mine" "$repo" "$own" || fail "changed the root's own entry"
 done
+# On a disk that takes SITE for site, Claude Code goes by the name on the disk.
+if [ -d "$HOME/SITE" ]; then in_folders - "$HOME/SITE"; register "$claude/new" >/dev/null; no_command; says "the project '$HOME/SITE': in $mine"; fi
 in_folders - "$repo"; register "$claude/new" >/dev/null; says "To have Beam only once in the project '$repo': (cd '$repo' && claude mcp remove --scope local beam)"
 echo ok
 

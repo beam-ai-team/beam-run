@@ -75,7 +75,10 @@ import re, subprocess
 from pathlib import Path
 
 # Discovery's first words, to tell "beam discovery report" from "Run beam discovery again." in a sentence.
-# In code any word counts. Not caught, because it is also plain English: "a discovery campaign" outside code.
+# In code any word counts. Not caught: "a discovery campaign" outside code, which is also plain English;
+# Discovery's messages in other words or cases, such as "Signed in" and "This environment blocks"; a list
+# of its areas ("campaigns, people, reports"); "Exit 4" outside the beam skill's Process Discovery
+# section; and a command wrapped over two lines.
 WORDS = ("login|logout|whoami|setup|support|workspace|campaign|person|session|interview|remind|language|report|process-report|"
          "build-report|conversation|transcripts|traces?|opportunity|task|company-map|research|copilot|ai|auth")
 COMMAND = r"(?:beam )?discovery +(?!--(?:help|version|json)\b)[a-z-][\w-]*"
@@ -108,7 +111,7 @@ for text in ("Run beam discovery again.", "`discovery --version`", "`beam login 
 
 wrong = []
 for name in subprocess.check_output(["git", "ls-files", "-z"], text=True).split("\0"):
-    if name == "beam/bin/beam" or (name.endswith(".md") and not name.startswith("test/")):
+    if name and not name.startswith("test/") and not name.endswith((".png", ".jpg")):
         wrong += [f"{name}: {copy}" for copy in copies(Path(name).read_text())]
 section = Path("beam/skills/beam/SKILL.md").read_text().split("## Process Discovery\n", 1)[1].split("\n## ", 1)[0]
 wrong += [f"beam/skills/beam/SKILL.md, Process Discovery: {copy}" for copy in copies(section, section=True)]
