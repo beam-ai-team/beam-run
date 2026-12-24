@@ -56,6 +56,7 @@ by_claude() { printf '{"type":"stdio","command":"%s","args":["mcp"],"env":{}}' "
 saved() { ls "$HOME/.config/beam/settings-backup/$(printf '%s' "${1#/}" | tr / - | tail -c 120)"-*; }  # the copies of a file, oldest first
 mode() { python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$1"; }
 says() { grep -qF -- "$1" "$SCRATCH/said" || fail "did not say '$1': $(cat "$SCRATCH/said")"; }
+no_command() { if grep -q 'claude mcp remove' "$SCRATCH/said"; then fail "printed a command: $(cat "$SCRATCH/said")"; fi; }
 host_starts() {  # $1 = version folder
   out="$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}' | "$1/bin/beam" mcp 2>"$SCRATCH/said")" || fail "beam mcp failed"
   if [ "$(printf '%s\n' "$out" | wc -l | tr -d ' ')" -ne 1 ] || ! printf '%s' "$out" | grep -q '"result"'; then fail "beam mcp did not give just its reply: $out"; fi
@@ -213,9 +214,10 @@ for text in 'not json "/bin/beam"' '{"mcpServers":["beam"]}'; do
 done
 echo ok
 
-say "a project's own entry that Beam did not write stays, and register names the command that takes it out"
+say "a project's own entry that Beam did not write stays, and register names the file, not a command"
 new_home; real "$claude/new"; entry='{"command":"my-server","args":["serve"]}'; settings "$mine" - "$entry"; register "$claude/new" >/dev/null
-expect "$mine" "$cmd" "$entry" "a project's entry"; says "(cd '$HOME/site' && claude mcp remove --scope local beam)"
+expect "$mine" "$cmd" "$entry" "a project's entry"; says "the project '$HOME/site'. If it is your own, keep it."; says "To take it out: in $mine, under \"projects\""
+no_command
 settings "$mine" - "$(by_claude "$cmd")"; register "$claude/new" >/dev/null
 if grep -q 'site' "$SCRATCH/said"; then fail "complained about an entry that starts the current version"; fi
 echo ok
@@ -227,7 +229,42 @@ register "$claude/new" | grep -qF '"registered":"claude-code cursor"' || fail "d
 "$claude/new/bin/beam" doctor 2>&1 | grep -q 'registered in: claude cursor' || fail "doctor does not count the plugin"
 settings "$mine" "$claude/gone/bin/beam" "$(by_claude "$claude/gone/bin/beam")"; register "$claude/new" >/dev/null
 expect "$mine" "$cmd" "$(by_claude "$cmd")" "entries beside the plugin"
-says 'Beam can show twice'; says 'claude mcp remove --scope user beam'; says "(cd '$HOME/site' && claude mcp remove --scope local beam)"
+says 'can make Beam show twice'; says "To have Beam only once in the project '$HOME/site': (cd '$HOME/site' && claude mcp remove --scope local beam)"
+[ "$(head -n 1 "$SCRATCH/said")" = 'To have Beam only once in Claude Code: claude mcp remove --scope user beam' ] || fail "what to do does not come first: $(cat "$SCRATCH/said")"
+says 'Corrected the old "beam" entry in'
+settings "$mine" - "$(by_claude "$claude/gone/bin/beam")"; register "$claude/new" >/dev/null
+head -n 1 "$SCRATCH/said" | grep -qF "To have Beam only once in the project '$HOME/site': (cd " || fail "what to do does not come first: $(cat "$SCRATCH/said")"
+echo ok
+
+say "a hand-written entry beside the plugin is no to-do"
+for entry in '{"type":"http","url":"https://example.test/mcp"}' '{"command":"my-server","args":["serve"]}' "$HOME/src/beam/bin/beam"; do
+  settings "$mine" "$entry"; before="$(cksum "$mine")"; "$claude/new/bin/beam" register >/dev/null 2>"$SCRATCH/said" || :
+  [ "$(cksum "$mine")" = "$before" ] || fail "changed $entry"; says "Left as it is: the \"beam\" entry in $mine. If it is your own, keep it."; no_command
+  if grep -q 'only once\|instead' "$SCRATCH/said"; then fail "a to-do for $entry: $(cat "$SCRATCH/said")"; fi
+done
+echo ok
+
+# In a git repository `claude mcp remove` acts on the main checkout's entry, from every folder in it.
+say "no command where it could take out another folder's entry"
+repo="$HOME/repo"; mkdir -p "$repo/sub"; git init -q "$repo"; git -C "$repo" -c user.name=t -c user.email=t@example.test commit -q --allow-empty -m x; git -C "$repo" worktree add -q "$HOME/tree" 2>/dev/null; ln -s "$HOME/site" "$HOME/link"
+own='{"type":"http","url":"https://example.test/mcp"}'
+in_folders() {  # $1 = the entry of the repository's root, then the folders with Beam's old entry
+  python3 - "$mine" "$repo" "$claude/gone/bin/beam" "$@" <<'PY'
+import json, sys
+path, repo, old, root, *folders = sys.argv[1:]
+projects = {folder: {"mcpServers": {"beam": {"command": old, "args": ["mcp"]}}} for folder in folders}
+if root != "-": projects[repo] = {"mcpServers": {"beam": json.loads(root)}}
+json.dump({"projects": projects}, open(path, "w"))
+PY
+}
+for folder in "$repo/sub" "$HOME/tree" "$HOME/link"; do
+  in_folders "$own" "$folder"; register "$claude/new" >/dev/null; no_command
+  says "To have Beam only once in the project '$folder': in $mine, under \"projects\" and that folder, take \"beam\" out"; says "the project '$repo'. If it is your own, keep it."
+  python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["projects"][sys.argv[2]]["mcpServers"]["beam"] == json.loads(sys.argv[3])' "$mine" "$repo" "$own" || fail "changed the root's own entry"
+done
+# On a disk that takes SITE for site, Claude Code goes by the name on the disk.
+if [ -d "$HOME/SITE" ]; then in_folders - "$HOME/SITE"; register "$claude/new" >/dev/null; no_command; says "the project '$HOME/SITE': in $mine"; fi
+in_folders - "$repo"; register "$claude/new" >/dev/null; says "To have Beam only once in the project '$repo': (cd '$repo' && claude mcp remove --scope local beam)"
 echo ok
 
 say "unless the plugin is surely on everywhere, register adds the entry"
@@ -252,7 +289,7 @@ done
 # The old entry of a project that switched the plugin off locally is all that starts Beam there.
 new_home; real "$claude/new"; claude_plugin "$HOME/.claude" "$claude/new" true; entry="$(by_claude "$claude/new/bin/beam")"; settings "$mine" - "$entry"
 mkdir -p "$HOME/site/.claude"; echo "$off" > "$HOME/site/.claude/settings.local.json"; host_starts "$claude/new"; expect "$mine" - "$entry" "that project's entry after a start"
-register "$claude/new" >/dev/null; expect "$mine" "$cmd" "$(by_claude "$cmd")" "that project's entry"; says "(cd '$HOME/site' && claude mcp remove --scope local beam)"
+register "$claude/new" >/dev/null; expect "$mine" "$cmd" "$(by_claude "$cmd")" "that project's entry"; says "If Beam shows twice in the project '$HOME/site': (cd '$HOME/site' && claude mcp remove --scope local beam)"
 echo ok
 
 say "register writes a path that lasts"

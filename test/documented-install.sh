@@ -59,7 +59,7 @@ is_set_up() {
   printf '%s' "$out" | grep -q '✅ Process Discovery installed' || fail "$1: Discovery was not installed: $out"
   cmp -s "$ROOT/beam/bin/beam-launcher" "$cmd" || fail "$1: no launcher at ~/.local/bin/beam"
   [ "$("$cmd" --version)" = "beam $(cat "$ROOT/beam/VERSION")" ] || fail "$1: beam does not run this version"
-  [ "$("$cmd" discovery whoami)" = "discovery: whoami" ] || fail "$1: beam discovery does not run"
+  [ "$("$cmd" discovery --help)" = "discovery: --help" ] || fail "$1: beam discovery does not run"
 }
 
 GUIDE="$ROOT/GETTING_STARTED.md"
@@ -144,7 +144,7 @@ if printf '%s' "$out" | grep -qi 'that URL\|Only here for'; then fail "without a
 new_home; plugin="$HOME/.claude/plugins/cache/beam-run/beam/1"; mkdir -p "$plugin"; cp -R "$ROOT/beam/." "$plugin/"
 in_terminal() { out="$(SHELL=/bin/zsh BEAM_TEST_INTERACTIVE=1 "$plugin/bin/beam" setup 2>&1 </dev/null)" || :; }
 in_terminal
-printf '%s' "$out" | tr '\n' ' ' | grep -q 'open a NEW terminal.*Process Discovery installed.*Only here for Process Discovery.*Ctrl-C, open a new terminal and run: beam discovery login.*Which Beam instance' || fail "in a terminal: $out"
+printf '%s' "$out" | tr '\n' ' ' | grep -q 'open a NEW terminal.*Process Discovery installed.*Only here for Process Discovery.*Ctrl-C, open a new terminal and run: beam discovery --help.*Which Beam instance' || fail "in a terminal: $out"
 if printf '%s' "$out" | grep -qi 'API key'; then fail "setup asks for a key: $out"; fi
 rm "$HOME/.local/bin/discovery"; NO_DISCOVERY=1; export NO_DISCOVERY; in_terminal
 if printf '%s' "$out" | grep -q 'Only here for'; then fail "said Discovery is done when it is not: $out"; fi
