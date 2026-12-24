@@ -13,6 +13,9 @@ stop() { for pid in $FAKE_PID $MCP_PID; do kill "$pid" 2>/dev/null || :; done; r
 trap stop EXIT; trap 'exit 130' HUP INT TERM
 for name in $(env | sed -nE 's/^((BEAM|CLAUDE|CODEX|CURSOR)[A-Z_]*)=.*/\1/p'); do unset "$name"; done
 unset API_ACCESS_TOKEN XDG_CONFIG_HOME
+# Nothing leaves this computer: only loopback addresses are reached without this closed port.
+http_proxy=http://127.0.0.1:1; https_proxy="$http_proxy"; no_proxy=127.0.0.1; export http_proxy https_proxy no_proxy
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy NO_PROXY
 say() { printf '\n=== %s ===\n' "$1"; }
 ok() { printf '  ok   %s\n' "$1"; }
 fail() { printf 'FAIL: %s\n' "$1" >&2; for f in "$tmp/out" "$tmp/err"; do if [ -f "$f" ]; then sed 's/^/  | /' "$f" >&2; fi; done; exit 1; }
@@ -95,7 +98,7 @@ b() {  # $1 = PATH, then beam's arguments. Sets rc; keeps what it printed.
   if run "$path" /bin/sh "$BEAM" "$@" > "$tmp/out" 2> "$tmp/err" < "${INPUT:-/dev/null}"; then rc=0; else rc=$?; fi
   cat "$tmp/out" "$tmp/err" >> "$ALL"
 }
-no_key() {  # $1 = what ran, $2 = the key
+no_key() {  # $1 = what ran, $2 = the key, or the short-lived token
   if grep -qF -- "$2" "$SEEN"; then grep -F -- "$2" "$SEEN" | cut -d' ' -f1 | sort -u >&2; fail "$1: the key is in an argument of the programs above"; fi
   if grep -qF -- "$2" "$ALL"; then fail "$1: the key was printed"; fi
 }
@@ -114,15 +117,16 @@ for args in whoami "workspace list" "checkout app" "agents list" "agents delete 
   b "$WITH" $args
 done
 printf 'x' > "$tmp/file"; b "$WITH" agents transcribe "$tmp/file"
-grep -q 'auth/access-token' "$SEEN" || fail "no short-lived token was asked for"
+TOKEN="jwt-api.beamstudio.ai-$$"; sent="$(grep -c '^curl .*\[DELETE\].*/agent/a\]' "$SEEN")" || fail "nothing was sent with the short-lived token"
 grep -q '^python3 .*beam\.py' "$SEEN" || fail "the agent builder did not run"
 grep -q '^claude \[mcp\] \[add\]' "$SEEN" || fail "register did not ask Claude Code"
-no_key "with python3" "$KEY"
+no_key "with python3" "$KEY"; no_key "with python3" "$TOKEN"
 for args in whoami "agents list" "agents delete a --confirm a" "mcp check" doctor register setup; do
   # shellcheck disable=SC2086
   b "$WITHOUT" $args
 done
-no_key "without python3" "$KEY"
+no_key "without python3" "$KEY"; no_key "without python3" "$TOKEN"
+[ "$(grep -c '^curl .*\[DELETE\].*/agent/a\]' "$SEEN")" -gt "$sent" ] || fail "nothing was sent with the short-lived token, without python3"
 ok "every command, with and without python3"
 for file in "$HOME/.claude.json" "$HOME/.cursor/mcp.json"; do
   grep -q '"beam"' "$file" || fail "no beam entry in $file"
@@ -140,7 +144,7 @@ connection() {  # $1 = what, $2 = PATH, $3 = who answers, $4 = the key, rest = t
   ps -axww -o pid= -o command= > "$tmp/processes"; exec 3>&-; wait "$MCP_PID" || fail "$what: exit $?"; MCP_PID=""
   cat "$tmp/out" "$tmp/err" >> "$ALL"
   grep -Eq '"id": ?7' "$tmp/out" || fail "$what: a wrong answer"
-  grep -qF -- "$tmp" "$tmp/processes" || grep -qF -- "$ROOT/beam/bin/mcp_proxy.py" "$tmp/processes" || fail "$what: the connection is not in the process list"
+  grep -qF -e "$tmp/bridge.py" -e "$ROOT/beam/bin/mcp_proxy.py" "$tmp/processes" || fail "$what: the connection is not in the process list"
   if grep -qF -- "$want" "$tmp/processes"; then fail "$what: the key is in the process list"; fi
   no_key "$what" "$want"
   if [ -n "$who" ]; then
@@ -172,6 +176,12 @@ for bad in "two words" "carriage$(printf '\r')return" "umlaut-ü"; do
     no_key "$with" "$bad"
   done
 done
+for bad in "two words" "$(printf 'invented1\ninvented2')"; do
+  BEAM_API_KEY="$bad" BEAM_WORKSPACE_ID=w b "$WITH" agent-builder models
+  [ "$rc" -eq 3 ] && grep -q 'that no key has' "$tmp/out" || fail "the agent builder started with it (exit $rc)"
+  no_key "the agent builder" "$bad"
+done
+b "$WITHOUT" login app "--api-key=$bad"; no_key "a flag with the key in it" "$bad"
 ok "refused before anything starts, and not printed"
 unset BEAM_API_KEY; mv "$tmp/signed" "$signed"
 

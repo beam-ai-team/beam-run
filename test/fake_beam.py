@@ -322,6 +322,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.tm_route("POST", path, query)
         size = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(size) or b"{}") if size else {}
+        if path == "/auth/access-token":
+            if keys.get(body.get("apiKey")) != host:
+                return self.send(401, {"message": "Unauthorized"})
+            return self.send(200, {"idToken": "jwt-%s%s" % (host, read("keytag"))})
         if path == "/auth/cli/token":
             challenge, redirect = codes.pop(body.get("code"), (None, None))
             digest = base64.urlsafe_b64encode(hashlib.sha256(body.get("code_verifier", "").encode()).digest()).rstrip(b"=").decode()

@@ -113,7 +113,6 @@ SESSION_FILE="$SESSIONS_DIR/$SESSION_ID"
 #     with the key in API_ACCESS_TOKEN
 #   - npx: `mcp-remote` (geelen) — the npm equivalent. NOT npm `mcp-proxy`, which is a
 #     DIFFERENT tool (stdio -> HTTP server) with incompatible args that silently fails.
-# Prefer the DIRECT HTTP MCP registration (type:http) — it needs no proxy at all.
 
 die() {
   # Categorical exit codes agents can branch on:
@@ -1186,7 +1185,7 @@ cmd_login() {
       --wait) wait_mode=1; shift ;;
       --callback) callback_url="${2:-}"; [ -n "$callback_url" ] || die "validation_error" "--callback needs the address the browser ended on" 2; shift 2 ;;
       -h|--help) cmd_help; exit 0 ;;
-      -*) die "validation_error" "unknown flag: $1 (try beam login --help)" 2 ;;
+      -*) die "validation_error" "unknown flag: ${1%%=*} (try beam login --help)" 2 ;;
       *) positional="$1"; shift ;;
     esac
   done
@@ -2827,7 +2826,7 @@ cmd_mcp() {
   fi
   # A header holds printable characters only, so another key stops here with a clear message.
   if [ "$key" != "$(printf '%s' "$key" | LC_ALL=C tr -cd '!-~')" ]; then
-    die "auth_invalid" "the Beam API key has a space, a line break or another character that no key has — run: beam login --replace" 3
+    die "auth_invalid" "the Beam API key has a space, a line break or another character that no key has — run: beam login --replace, or correct BEAM_API_KEY where it is set" 3
   fi
   # These bridges take the key from the environment and send it as the Authorization header.
   vendored="$(script_dir)/mcp-proxy"
