@@ -1,8 +1,11 @@
 #!/bin/sh
 # Beam Run passes the API key to other programs through the environment (to curl, in a private
-# file). Every program it starts here goes through a recorder that notes its arguments, and the
+# file). Every program it finds on PATH here is a recorder that notes its arguments, and the
 # process list is read while a connection is open. Offline, in a scratch HOME, with an invented
 # key, a fake Beam and stand-ins for uvx and npx.
+# A program started by its full path (/usr/bin/curl) passes the recorders by, and a short one is
+# gone before the process list is read. On Linux, strace sees those too. macOS has nothing like it
+# that works without root, so there this test can't see them: CI's Ubuntu run is the one that does.
 # shellcheck disable=SC2015,SC2016,SC2089,SC2090
 set -eu
 
@@ -28,6 +31,13 @@ printf '%s' "-$$" > "$tmp/fake/keytag"  # another run's processes are not this o
 "$PY" "$ROOT/test/fake_beam.py" "$tmp/fake" 2> "$tmp/fake.log" & FAKE_PID=$!
 n=0; while [ ! -s "$tmp/fake/port" ]; do n=$((n + 1)); [ "$n" -lt 100 ] || fail "the fake Beam did not start"; sleep 0.1; done
 PORT="$(cat "$tmp/fake/port")"
+
+# --- strace, on Linux: every program started, also by its full path --------------
+TRACE=""; STARTED="$tmp/started"; : > "$STARTED"
+if [ "$(uname -s)" = Linux ]; then
+  if strace -o /dev/null true 2>/dev/null; then TRACE="$(command -v strace)"
+  elif [ -n "${GITHUB_ACTIONS:-}" ]; then fail "CI's Ubuntu needs strace, to see programs started by their full path"; fi
+fi
 
 # --- recorders: note the arguments, then run the real program -------------------
 recorder() {  # $1 = folder, $2 = name, $3 = the real program
@@ -69,8 +79,10 @@ if name == "npx":
     os.execv("/bin/sh", ["sh", "-c", call])
 headers = {}
 if name == "uvx":
-    assert args[0] == "mcp-proxy" and args[args.index("--transport") + 1] == "streamablehttp", args
-    url, given = args[1], [args[i + 1:i + 3] for i, a in enumerate(args) if a == "-H"]
+    assert args.pop(0) == "mcp-proxy", args
+if name in ("uvx", "mcp-proxy"):
+    assert args[args.index("--transport") + 1] == "streamablehttp", args
+    url, given = args[0], [args[i + 1:i + 3] for i, a in enumerate(args) if a == "-H"]
     headers = dict(given)
     if os.environ.get("API_ACCESS_TOKEN"):
         headers["Authorization"] = "Bearer " + os.environ["API_ACCESS_TOKEN"]
@@ -92,20 +104,38 @@ stand_in() {
 stand_in "$tmp/uvx/uvx"; stand_in "$tmp/npx/npx"; stand_in "$tmp/npx/mcp-remote"
 
 WITH="$tmp/python:$tmp/tools"; WITHOUT="$tmp/tools"
-run() { path="$1"; shift; env PATH="$path" BEAM_SESSION_ID=key-test BEAM_TELEMETRY=0 "$@"; }
+run() {
+  path="$1"; shift; set -- env PATH="$path" BEAM_SESSION_ID=key-test "$@"
+  if [ -n "$TRACE" ]; then set -- "$TRACE" -f -qq -A -xx -s 65535 -e trace=execve -o "$STARTED" "$@"; fi
+  "$@"
+}
 b() {  # $1 = PATH, then beam's arguments. Sets rc; keeps what it printed.
   path="$1"; shift
   if run "$path" /bin/sh "$BEAM" "$@" > "$tmp/out" 2> "$tmp/err" < "${INPUT:-/dev/null}"; then rc=0; else rc=$?; fi
   cat "$tmp/out" "$tmp/err" >> "$ALL"
 }
+strace_saw() {  # $1 = a text in an argument. strace writes every text in hex (-xx).
+  [ -n "$TRACE" ] && grep -qF -- "$(printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n' | sed 's/../\\x&/g')" "$STARTED"
+}
 no_key() {  # $1 = what ran, $2 = the key, or the short-lived token
   if grep -qF -- "$2" "$SEEN"; then grep -F -- "$2" "$SEEN" | cut -d' ' -f1 | sort -u >&2; fail "$1: the key is in an argument of the programs above"; fi
+  if strace_saw "$2"; then fail "$1: strace saw the key in an argument"; fi
   if grep -qF -- "$2" "$ALL"; then fail "$1: the key was printed"; fi
+  # The saved sign-in is the one file that holds the key.
+  files="$(grep -rlF -- "$2" "$HOME/.config" "$HOME/.local" "$HOME/.cursor" "$HOME/.claude.json" 2>/dev/null | grep -vxF "$HOME/.config/beam/instances/app")" || :
+  [ -z "$files" ] || fail "$1: the key is in $files"
 }
+
+if [ -n "$TRACE" ]; then
+  run "$WITHOUT" /bin/sh -c '/bin/echo "seen-$((6 * 7))"' > /dev/null
+  strace_saw seen-42 && ! grep -qF seen-42 "$SEEN" || fail "strace did not see a program started by its full path"
+  ok "strace sees programs started by their full path"
+else printf '  --   programs started by their full path are not seen here, only on Linux with strace\n'; fi
 
 say "signing in and using Beam"
 connect() { b "$WITH" login https://app.beam.ai/ws-api.beamstudio.ai/agents --app-url https://app.beam.ai; }
-connect; [ "$rc" -eq 0 ] || fail "beam login: exit $rc"
+# strace would wait for the sign-in listener, and there is no key before it is done.
+trace="$TRACE"; TRACE=""; connect; TRACE="$trace"; [ "$rc" -eq 0 ] || fail "beam login: exit $rc"
 url="$(sed -n 's/^Connect Beam: https/http/p' "$tmp/err" | sed "s#^http://#http://127.0.0.1:$PORT/#")"
 "$CURL" -sL --noproxy '*' -o /dev/null "$url"
 b "$WITH" login --wait; [ "$rc" -eq 0 ] && grep -q '"status":"connected"' "$tmp/out" || fail "beam login --wait: exit $rc"
@@ -160,6 +190,8 @@ say "beam mcp"
 connection "with python3" "$WITH" "" "$KEY" /bin/sh "$BEAM"
 connection "through uvx" "$tmp/uvx:$tmp/npx:$WITHOUT" uvx "$KEY" /bin/sh "$BEAM"
 connection "through npx" "$tmp/npx:$WITHOUT" mcp-remote "$KEY" /bin/sh "$BEAM"
+copy="$tmp/copy"; cp -R "$ROOT/beam" "$copy"; stand_in "$copy/bin/mcp-proxy"
+connection "through a mcp-proxy next to beam" "$tmp/uvx:$tmp/npx:$WITHOUT" mcp-proxy "$KEY" /bin/sh "$copy/bin/beam"
 version="$HOME/.claude/plugins/cache/beam-run/beam/$(cat "$ROOT/beam/VERSION")"; mkdir -p "$version"; cp -R "$ROOT/beam/." "$version/"
 connection "through the launcher and npx" "$tmp/npx:$WITHOUT" mcp-remote "$KEY" /bin/sh "$ROOT/beam/bin/beam-launcher"
 signed="$HOME/.config/beam"; mv "$signed" "$tmp/signed"
@@ -181,9 +213,10 @@ for bad in "two words" "$(printf 'invented1\ninvented2')"; do
   [ "$rc" -eq 3 ] && grep -q 'that no key has' "$tmp/out" || fail "the agent builder started with it (exit $rc)"
   no_key "the agent builder" "$bad"
 done
-b "$WITHOUT" login app "--api-key=$bad"; no_key "a flag with the key in it" "$bad"
+# The key is in this command as typed, so only what Beam makes of it is looked at.
+TRACE=""; b "$WITHOUT" login app "--api-key=$bad"; no_key "a flag with the key in it" "$bad"; TRACE="$trace"
 ok "refused before anything starts, and not printed"
-unset BEAM_API_KEY; mv "$tmp/signed" "$signed"
+unset BEAM_API_KEY; rm -rf "$signed"; mv "$tmp/signed" "$signed"
 
 b "$WITHOUT" mcp
 [ "$rc" -eq 1 ] && grep -q 'Install Python 3' "$tmp/err" || fail "with none of the three, beam mcp should say to install Python 3 (exit $rc)"
