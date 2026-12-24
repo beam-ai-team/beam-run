@@ -14,7 +14,7 @@ printf '{"sentinel":true}\n' > "$scratch/claude-work/.claude.json"
 snapshot() { (cd "$scratch" && find . -type f -exec cksum {} + | sort); }
 before="$(snapshot)"
 
-for suite in smoke playbook-contract cross-host-contract activity-ux-contract supervisor-contract session-checkout launcher host-entries documented-install e2e connect e2e-agent-builder; do
+for suite in smoke playbook-contract cross-host-contract activity-ux-contract supervisor-contract session-checkout launcher host-entries documented-install e2e connect e2e-agent-builder key-in-environment; do
   printf '  running %s with a sentinel HOME\n' "$suite"
   env CLAUDE_CONFIG_DIR="$scratch/claude-work" HOME="$scratch" sh "$ROOT/test/$suite.sh" > /dev/null 2>&1 < /dev/null || true
   if [ "$(snapshot)" != "$before" ]; then

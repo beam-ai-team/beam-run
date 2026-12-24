@@ -2,7 +2,7 @@
 """A fake Beam (Studio + API) for test/connect.sh. Paths are /<host>/<real path>.
 
 Control files in <dir>: ws.json {host: [{id, name}]}, old (hosts without Connect, one per
-line), bad ("<host> <status>" probe answers), slow (hosts whose probe stalls), deny (exists: the browser step returns error=access_denied), badkey (exists: the token holds a line break). Writes port, revoked
+line), bad ("<host> <status>" probe answers), slow (hosts whose probe stalls), deny (exists: the browser step returns error=access_denied), badkey (exists: the token holds a line break), keytag (ends every new key). Writes port, revoked
 (host key), lastcode and tokens (host key) back into <dir>.
 
 Test mode and connections (host api.test): one agent, agent-1, with a published and a draft
@@ -322,13 +322,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.tm_route("POST", path, query)
         size = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(size) or b"{}") if size else {}
+        if path == "/auth/access-token":
+            if keys.get(body.get("apiKey")) != host:
+                return self.send(401, {"message": "Unauthorized"})
+            return self.send(200, {"idToken": "jwt-%s%s" % (host, read("keytag"))})
         if path == "/auth/cli/token":
             challenge, redirect = codes.pop(body.get("code"), (None, None))
             digest = base64.urlsafe_b64encode(hashlib.sha256(body.get("code_verifier", "").encode()).digest()).rstrip(b"=").decode()
             if challenge is None or digest != challenge or body.get("redirect_uri") != redirect or not body.get("client_name"):
                 return self.send(400, {"errorCode": "invalid_grant"})
             counter[0] += 1
-            key = "key-%s-%d" % (host, counter[0])
+            key = "key-%s-%d%s" % (host, counter[0], read("keytag"))
             if os.path.exists(os.path.join(DIR, "badkey")):  # a hostile server: a key that smuggles a curl option
                 key = key + '\nurl = "http://127.0.0.1:1/x"'
             keys[key] = host

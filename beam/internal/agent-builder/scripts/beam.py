@@ -238,6 +238,12 @@ def resolve_creds():
             next_step="Run `beam login` and approve in the browser. Do not ask the user "
                       "for an API key.",
         )
+    if not re.fullmatch("[!-~]+", api_key):  # a header holds printable characters only
+        raise BeamError(
+            "The Beam API key has a space, a line break or another character that no key has.",
+            code="auth_error",
+            next_step="Run `beam login --replace`, or correct BEAM_API_KEY where it is set.",
+        )
     if not workspace_id:
         raise BeamError(
             "No Beam workspace selected.",

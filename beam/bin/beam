@@ -109,10 +109,10 @@ host_app() {
 SESSION_ID="$(session_id)"
 SESSION_FILE="$SESSIONS_DIR/$SESSION_ID"
 # The stdio bridge needs a REMOTE-streamable-HTTP -> stdio proxy:
-#   - uvx: PyPI `mcp-proxy` (sparfenyuk) — proven; args: <url> --transport streamablehttp -H ...
+#   - uvx: PyPI `mcp-proxy` (sparfenyuk) — proven; args: <url> --transport streamablehttp,
+#     with the key in API_ACCESS_TOKEN
 #   - npx: `mcp-remote` (geelen) — the npm equivalent. NOT npm `mcp-proxy`, which is a
 #     DIFFERENT tool (stdio -> HTTP server) with incompatible args that silently fails.
-# Prefer the DIRECT HTTP MCP registration (type:http) — it needs no proxy at all.
 
 die() {
   # Categorical exit codes agents can branch on:
@@ -1185,7 +1185,7 @@ cmd_login() {
       --wait) wait_mode=1; shift ;;
       --callback) callback_url="${2:-}"; [ -n "$callback_url" ] || die "validation_error" "--callback needs the address the browser ended on" 2; shift 2 ;;
       -h|--help) cmd_help; exit 0 ;;
-      -*) die "validation_error" "unknown flag: $1 (try beam login --help)" 2 ;;
+      -*) die "validation_error" "unknown flag: ${1%%=*} (try beam login --help)" 2 ;;
       *) positional="$1"; shift ;;
     esac
   done
@@ -2824,13 +2824,23 @@ cmd_mcp() {
   if [ -z "$key" ]; then
     die "auth_missing" "not signed in — run beam login before starting MCP" 3
   fi
-  # The endpoint accepts either header; send both so any server build works.
+  # A header holds printable characters only, so another key stops here with a clear message.
+  if [ "$key" != "$(printf '%s' "$key" | LC_ALL=C tr -cd '!-~')" ]; then
+    die "auth_invalid" "the Beam API key has a space, a line break or another character that no key has — run: beam login --replace, or correct BEAM_API_KEY where it is set" 3
+  fi
+  # These bridges take the key from the environment and send it as the Authorization header.
   vendored="$(script_dir)/mcp-proxy"
-  if [ -x "$vendored" ]; then exec "$vendored" "$MCP_URL" --transport streamablehttp -H Authorization "Bearer $key" -H x-api-key "$key"; fi
+  if [ -x "$vendored" ]; then API_ACCESS_TOKEN="$key" exec "$vendored" "$MCP_URL" --transport streamablehttp; fi
   # uvx -> PyPI mcp-proxy (remote streamable-HTTP -> stdio).
-  if command -v uvx >/dev/null 2>&1; then exec uvx mcp-proxy "$MCP_URL" --transport streamablehttp -H Authorization "Bearer $key" -H x-api-key "$key"; fi
-  # npx fallback -> mcp-remote (NOT npm `mcp-proxy`, a different, incompatible tool).
-  if command -v npx >/dev/null 2>&1; then exec npx -y mcp-remote "$MCP_URL" --header "Authorization: Bearer $key" --header "x-api-key: $key"; fi
+  if command -v uvx >/dev/null 2>&1; then API_ACCESS_TOKEN="$key" exec uvx mcp-proxy "$MCP_URL" --transport streamablehttp; fi
+  # npx fallback -> mcp-remote (NOT npm `mcp-proxy`, a different, incompatible tool). It replaces
+  # ${BEAM_API_KEY} in a header itself. npm would do that too in the text after -c, and its shell in
+  # plain arguments, so the header is in a variable of its own and only its name is in that text.
+  if command -v npx >/dev/null 2>&1; then
+    # shellcheck disable=SC2016
+    BEAM_API_KEY="$key" BEAM_MCP_URL="$MCP_URL" BEAM_MCP_HEADER='Authorization: Bearer ${BEAM_API_KEY}' \
+      exec npx -y --package=mcp-remote -c 'mcp-remote "$BEAM_MCP_URL" --header "$BEAM_MCP_HEADER"'
+  fi
   die "internal_error" "no MCP bridge available (python3, uvx and npx all missing). Install Python 3, then restart your agent." 1
 }
 
