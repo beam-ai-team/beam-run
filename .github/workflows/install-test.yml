@@ -18,7 +18,7 @@ jobs:
       - name: shellcheck
         run: |
           sudo apt-get update && sudo apt-get install -y shellcheck
-          shellcheck beam/bin/beam beam/bin/beam-launcher beam/install.sh test/launcher.sh test/host-entries.sh test/documented-install.sh test/smoke.sh test/e2e.sh test/e2e-agent-builder.sh test/playbook-contract.sh test/connect.sh test/no-real-config.sh
+          shellcheck beam/bin/beam beam/bin/beam-launcher beam/install.sh test/launcher.sh test/host-entries.sh test/documented-install.sh test/smoke.sh test/e2e.sh test/e2e-agent-builder.sh test/playbook-contract.sh test/connect.sh test/no-real-config.sh test/key-in-environment.sh
 
   smoke:
     needs: lint
@@ -65,6 +65,10 @@ jobs:
       # Browser Connect (beam login) against a fake Beam: real listener, simulated browser.
       - name: browser connect
         run: sh test/connect.sh
+
+      # The API key goes to other programs through the environment.
+      - name: key in the environment
+        run: sh test/key-in-environment.sh
 
       # No suite may edit a developer's real host configuration.
       - name: no real config touched

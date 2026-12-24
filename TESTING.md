@@ -31,6 +31,7 @@ sh test/connect.sh                      # browser Connect against a fake Beam (o
 sh test/launcher.sh                     # `beam` after an update, per host (offline)
 sh test/host-entries.sh                 # what `beam register` keeps in the hosts' settings (offline)
 sh test/documented-install.sh           # the install lines of GETTING_STARTED.md, run as written (offline)
+sh test/key-in-environment.sh           # the API key goes to other programs through the environment (offline)
 sh test/no-real-config.sh               # guard: no suite edits a real ~/.claude.json or ~/.cursor config
 BEAM_WORKSPACE_URL='<url>' BEAM_API_KEY='<your key>' sh test/smoke.sh
 ```

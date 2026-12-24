@@ -2,7 +2,7 @@
 """A fake Beam (Studio + API) for test/connect.sh. Paths are /<host>/<real path>.
 
 Control files in <dir>: ws.json {host: [{id, name}]}, old (hosts without Connect, one per
-line), bad ("<host> <status>" probe answers), slow (hosts whose probe stalls), deny (exists: the browser step returns error=access_denied), badkey (exists: the token holds a line break). Writes port, revoked
+line), bad ("<host> <status>" probe answers), slow (hosts whose probe stalls), deny (exists: the browser step returns error=access_denied), badkey (exists: the token holds a line break), keytag (ends every new key). Writes port, revoked
 (host key), lastcode and tokens (host key) back into <dir>.
 
 Test mode and connections (host api.test): one agent, agent-1, with a published and a draft
@@ -328,7 +328,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if challenge is None or digest != challenge or body.get("redirect_uri") != redirect or not body.get("client_name"):
                 return self.send(400, {"errorCode": "invalid_grant"})
             counter[0] += 1
-            key = "key-%s-%d" % (host, counter[0])
+            key = "key-%s-%d%s" % (host, counter[0], read("keytag"))
             if os.path.exists(os.path.join(DIR, "badkey")):  # a hostile server: a key that smuggles a curl option
                 key = key + '\nurl = "http://127.0.0.1:1/x"'
             keys[key] = host
