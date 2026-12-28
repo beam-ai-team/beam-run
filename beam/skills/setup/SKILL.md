@@ -1,6 +1,6 @@
 ---
 name: setup
-description: Beam setup — a guided, near-zero-prompt install. Run when the user wants to set up or connect Beam, when `beam` is not found, when `beam whoami`/`beam doctor` fails, or when Beam MCP tools error on auth or don't appear. You drive install + PATH + MCP registration; the user only approves and signs in once.
+description: Beam setup — a guided, near-zero-prompt install. Run when the user wants to set up or connect Beam, when `beam` is not found, when `beam whoami`/`beam doctor` fails, or when Beam MCP tools error on auth or don't appear. You drive install + PATH + MCP registration; the user only approves and signs in once. Also for how to install or set up the Beam Process Discovery CLI, on any computer, with or without a coding agent. Not for using Discovery or signing in to it: that is the beam skill.
 ---
 
 # Beam setup (guided)
@@ -16,10 +16,38 @@ checklist and one clear next action at a time.
 - **Never** ask the user to paste an API key into chat or pass it as `--api-key <key>`. On Connect there is no key to handle at all.
 - **No restart** is needed after connecting. Restart the agent only when the plugin itself was just installed and its tools or skills do not appear.
 
+## Only Process Discovery
+
+For someone who wants only Beam Process Discovery (the Discovery CLI), or its setup steps, on this
+computer or another. Use this section and skip the flow below: Discovery needs no Beam Run, no
+coding agent and no Beam sign-in. Its own install line, for a terminal with Node 22.18 or newer:
+
+```bash
+curl -fsSL https://discovery.beam.ai/cli/install | sh
+```
+
+1. **Look first.** `beam discovery --help` works here only if Discovery is installed here.
+   If `beam` itself is not found, that says nothing about Discovery: resolve the launcher (see
+   Fallbacks) and run this with its absolute path. If Discovery is installed, and they want it here,
+   go to step 3.
+2. **Install it.**
+   - On this computer, when the user wants it here: ask whether you may run the line. Run it only
+     after a clear yes. After a no, give them the line to run themselves.
+   - On another computer, for someone else, or when the user only asks how: run nothing. Give the
+     line; the person at that computer runs it in a terminal.
+   - It prints what is still missing, such as a newer Node or the line that puts `discovery` on
+     PATH. That comes before the next step.
+3. **The steps after that** come from Discovery, not from memory. `discovery --help` lists its
+   commands, and one of them prints the setup steps. If Discovery is installed here, run both through
+   `beam` and give the user all the steps, in order. If not, tell them to do that after installing.
+
+To use Discovery here once it is installed, continue with the beam skill's Process Discovery section.
+If they also want Beam Run in their coding agent, the flow below installs Discovery too.
+
 ## Flow
 
 ### 1 · Offer (one approval)
-> "I'll connect Beam to your agent — about a minute. I'll handle install, PATH, and wiring; you just sign in once. Ready?"
+> "I'll connect Beam to your agent — about a minute. I'll handle install (Beam and Process Discovery), PATH, and wiring; you just sign in once. Ready?"
 
 Wait for clear natural-language approval.
 
@@ -27,9 +55,10 @@ Wait for clear natural-language approval.
 ```bash
 beam setup
 ```
-It installs `beam`, puts it on PATH (and your shell rc), and, in an interactive terminal, immediately starts sign-in. If the caller has no terminal (as in an agent or CI), it prints the next step instead. Once signed in, it registers the Beam MCP server. Branch on the exit code:
+It installs `beam`, puts it on PATH (and your shell rc), installs Process Discovery, and, in an interactive terminal, immediately starts sign-in. If the caller has no terminal (as in an agent or CI), it prints the next step instead. Once signed in, it registers the Beam MCP server. Branch on the exit code:
 - **0** → installed, signed in, registered → go to step 4.
 - **3** (non-interactive and not signed in) → do step 3, then re-run `beam setup`.
+- **Process Discovery ⬜** → not a failed setup. Give the user the reason it printed and carry on.
 - **127 / `beam` not found** → resolve the launcher (see Fallbacks) and re-run with its absolute path.
 
 ### 3 · Connect
@@ -118,7 +147,7 @@ When fully connected and a tool call has succeeded, **celebrate** — 🎉 — a
 ## Fallbacks (only if needed)
 - **`beam` not found** — resolve the bundled launcher, use its absolute path, then re-run:
   ```bash
-  sh -c 'ls -1dt "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/plugins/cache/*/beam/*/bin/beam "${CODEX_HOME:-$HOME/.codex}"/plugins/cache/*/beam/*/bin/beam "$HOME"/.cursor/plugins/*/beam/bin/beam "$HOME"/.config/beam-plugin/beam/bin/beam 2>/dev/null | head -n1'
+  sh -c 'ls -1dt "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/plugins/cache/*/beam/*/bin/beam "${CODEX_HOME:-$HOME/.codex}"/plugins/cache/*/beam/*/bin/beam "$HOME"/.cursor/plugins/cache/*/*/*/bin/beam "$HOME"/.cursor/plugins/*/beam/bin/beam "$HOME"/.config/beam-plugin/beam/bin/beam 2>/dev/null | head -n1'
   ```
 - **Instance without Connect** — `beam login` answers `auth_missing`. Tell the user to run `beam login` in their own terminal and enter the key at its hidden prompt, then re-run `beam setup` to verify. Do not take the key yourself.
 - **Cursor plugin never appears / org policy** — read `cursor-install.md` (same folder) and follow it.

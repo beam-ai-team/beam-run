@@ -18,7 +18,7 @@ jobs:
       - name: shellcheck
         run: |
           sudo apt-get update && sudo apt-get install -y shellcheck
-          shellcheck beam/bin/beam test/smoke.sh test/e2e.sh test/e2e-agent-builder.sh test/playbook-contract.sh test/connect.sh test/no-real-config.sh
+          shellcheck beam/bin/beam beam/bin/beam-launcher beam/install.sh test/launcher.sh test/host-entries.sh test/documented-install.sh test/smoke.sh test/e2e.sh test/e2e-agent-builder.sh test/playbook-contract.sh test/connect.sh test/no-real-config.sh test/key-in-environment.sh
 
   smoke:
     needs: lint
@@ -47,12 +47,28 @@ jobs:
           BEAM_API_KEY: ${{ secrets.BEAM_API_KEY }}
         run: sh test/e2e.sh
 
+      # What `beam` runs after a plugin update, for each host's folder layout.
+      - name: launcher after an update
+        run: sh test/launcher.sh
+
+      # What `beam register` keeps in Claude Code's and Cursor's settings, across updates.
+      - name: host entries after an update
+        run: sh test/host-entries.sh
+
+      # The lines of GETTING_STARTED.md, run as written.
+      - name: documented install
+        run: sh test/documented-install.sh
+
       - name: session checkout safety
         run: sh test/session-checkout.sh
 
       # Browser Connect (beam login) against a fake Beam: real listener, simulated browser.
       - name: browser connect
         run: sh test/connect.sh
+
+      # The API key goes to other programs through the environment.
+      - name: key in the environment
+        run: sh test/key-in-environment.sh
 
       # No suite may edit a developer's real host configuration.
       - name: no real config touched

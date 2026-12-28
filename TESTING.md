@@ -15,6 +15,10 @@ ln -sfn "$(pwd)/beam/bin/beam" "$HOME/.local/bin/beam"
 beam --version    # -> beam 0.7.0
 ```
 
+A link to a checkout stays yours: neither a plugin update nor an installed plugin's `beam setup`
+replaces it. Everyone else gets the launcher in `beam/bin/beam-launcher`, which runs the newest
+installed version. To go back to it, remove the link and run `setup` from an installed copy.
+
 ## 2. Smoke test (read-only — never creates tasks)
 ```sh
 sh test/smoke.sh                       # offline checks
@@ -24,6 +28,10 @@ sh test/cross-host-contract.sh          # same public skill surface on every hos
 sh test/activity-ux-contract.sh         # grouped, user-facing operation narration
 sh test/supervisor-contract.sh          # CLI fallback and safety contracts
 sh test/connect.sh                      # browser Connect against a fake Beam (offline)
+sh test/launcher.sh                     # `beam` after an update, per host (offline)
+sh test/host-entries.sh                 # what `beam register` keeps in the hosts' settings (offline)
+sh test/documented-install.sh           # the install lines of GETTING_STARTED.md, run as written (offline)
+sh test/key-in-environment.sh           # the API key goes to other programs through the environment (offline)
 sh test/no-real-config.sh               # guard: no suite edits a real ~/.claude.json or ~/.cursor config
 BEAM_WORKSPACE_URL='<url>' BEAM_API_KEY='<your key>' sh test/smoke.sh
 ```
@@ -78,19 +86,12 @@ beam workspace list    # narrow by name or ID when needed
 beam agents list
 ```
 
-## 4. Tier A — direct HTTP MCP (no proxy, no Node/uv) on Claude Code
-```sh
-claude mcp add --transport http beam https://api.beamstudio.ai/mcp \
-  --header "Authorization: Bearer <your key>"
-```
-Then ask *"list my Beam agents."* (restart Claude Code only if the entry was just added and the tools do not appear).
-
 ## Notes
 - **Never** pass the key as `beam login --api-key <key>` — it leaks to shell history. Connect needs no key; for the older flow use the masked prompt (`--api-key`), `BEAM_API_KEY`, or `--api-key -`.
 - No restart is required after connecting: the MCP bridge re-reads the saved connection on every message. It is needed only when the plugin itself was just installed.
 - Local dev: `BEAM_LOCAL_DEV=1 beam login http://localhost:3000` (API from `BEAM_LOCAL_API_URL`, default `http://localhost:4000`).
 - The committed `beam/.mcp.json` uses the stdio bridge, now backed by the vendored
   `beam/bin/mcp_proxy.py` (stdlib only — no npx/uvx). Signed out, it serves a live
-  `beam_setup_status` tool instead of failing to start. `beam register` additionally wires
-  the direct-HTTP entry, which is preferred where the host supports it.
+  `beam_setup_status` tool instead of failing to start. `beam register` writes the
+  same command into the hosts' settings, without a key.
 - Telemetry is a **local placeholder** (`~/.config/beam/events.log`), disabled with `BEAM_TELEMETRY=0`; no network sink yet (SPEC-00).
