@@ -677,6 +677,38 @@ operations:
     cli: beam integrations custom-remove <id> --confirm <id>
     status: ready
 
+  connection.health:
+    execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":128}},"required":["agentId"],"additionalProperties":false},"commands":[[{"literal":"agent"},{"literal":"health"},{"field":"agentId","kind":"value"}]]}
+    safety: read
+    mcp: null
+    cli: beam agent health <agentId>
+    status: ready
+    notes: "Inspect draft test bindings and saved Slack consent. Account status alone cannot verify provider permissions."
+  connection.check-slack:
+    execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":128}},"required":["agentId"],"additionalProperties":false},"commands":[[{"literal":"agent"},{"literal":"health"},{"field":"agentId","kind":"value"},{"literal":"--check-slack"}]]}
+    safety: external-effect
+    confirmation: always
+    mcp: null
+    cli: beam agent health <agentId> --check-slack
+    postRead: connection.health
+    status: ready
+    notes: "Look up static channels with the selected test accounts. Beam may disconnect a rejected credential. Never sends a message."
+  testmode.preview:
+    execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":128},"input":{"type":"string","maxLength":200000}},"required":["agentId"],"additionalProperties":false},"commands":[[{"literal":"agent"},{"literal":"first-test"},{"field":"agentId","kind":"value"},{"field":"input","kind":"value","optional":true,"flag":"--input"}]]}
+    safety: read
+    mcp: null
+    cli: beam agent first-test <agentId> [--input <text>]
+    status: ready
+    notes: "Show the sample, accounts, actions and run budget. A local preview records an expiring approval challenge. Never starts a session or task."
+  task.first-test:
+    execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":128},"input":{"type":"string","maxLength":200000},"confirm":{"type":"string","maxLength":128}},"required":["agentId","confirm"],"additionalProperties":false},"commands":[[{"literal":"agent"},{"literal":"first-test"},{"field":"agentId","kind":"value"},{"field":"input","kind":"value","optional":true,"flag":"--input"},{"field":"confirm","kind":"value","flag":"--confirm"}]]}
+    safety: external-effect
+    confirmation: always
+    mcp: null
+    cli: beam agent first-test <agentId> [--input <text>] --confirm <token>
+    postRead: task.get
+    status: ready
+    notes: "Submit one Test Mode task for the approved preview. Never reuse the confirmation or retry an ambiguous response."
   connection.plan:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":128}},"required":["agentId"],"additionalProperties":false},"commands":[[{"literal":"agent"},{"literal":"setup"},{"field":"agentId","kind":"value"},{"literal":"--dry-run"}]]}
     safety: read

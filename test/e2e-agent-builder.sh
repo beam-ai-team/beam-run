@@ -282,6 +282,8 @@ assert module._readiness_report(saved)["ready"], module._readiness_report(saved)
 PY
 
 group "first-run draft setup and approval checks"
+"$BEAM" agent health --help 2>&1 | grep -q -- '--check-slack' && ok "optional Slack probe" || bad "missing health check"
+"$BEAM" agent first-test --help 2>&1 | grep -q -- '--confirm ' && ok "first test approval" || bad "missing first-test CLI"
 "$BEAM" agent setup --help 2>&1 | grep -q -- '--dry-run' && ok "guided setup supports preview" || bad "missing setup CLI"
 if "$BEAM" agent setup agent --mode live >/dev/null 2>&1; then bad "setup allows live mode"; else ok "setup rejects live mode"; fi
 python3 "$ROOT/test/test_first_run.py" && ok "draft setup and approval checks" || bad "first-run regression"

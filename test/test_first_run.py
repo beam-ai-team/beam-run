@@ -52,12 +52,203 @@ class DraftSetup(unittest.TestCase):
         if path == "/agent-trigger/agent":
             return self.triggers
         if path == "/agents/agent/test-mode/status":
-            return {"isTestModeEnabled": True, "maxTestRuns": 5}
+            return {"isTestModeEnabled": True, "maxTestRuns": 5, "currentTestRuns": 0}
         self.assertEqual(path, "/integration-provider/connected-integrations")
         return {"connectedIntegrations": self.connections}
 
     def setup_report(self, valid=True):
         return beam._draft_setup(self.api, "agent", "draft", valid)
+
+    def health(self, check_slack=False):
+        args = argparse.Namespace(agent_id="agent", check_slack=check_slack)
+        with patch.object(beam, "evaluate_agent_readiness", return_value={"ready": True, "graphId": "draft"}):
+            report = beam.cmd_agent_health(self.api, args)
+        self.assertNotIn("never-print", json.dumps(report))
+        return report
+
+    def test_agent_health_distinguishes_missing_inactive_and_live_accounts(self):
+        self.nodes[1]["toolConfiguration"]["testIntegrationProviderId"] = "stale"
+        self.nodes[2]["toolConfiguration"]["testIntegrationProviderId"] = "shared"
+        self.triggers.append({"id": "trigger", "integrationProviderId": "shared"})
+        self.connections = [{"id": "stale", "integrationId": "hubspot", "status": "inactive"},
+                            {"id": "shared", "integrationId": "slack", "status": "active"}]
+        with patch.object(beam.webbrowser, "open") as browser:
+            report = self.health()
+        self.assertEqual(report["status"], "blocked")
+        rows = {r["nodeId"]: r for r in report["actions"]}
+        self.assertEqual({key: r["health"] for key, r in rows.items()},
+                         {"company": "missing", "meetings": "inactive", "send": "shared_live"})
+        self.assertEqual(rows["meetings"]["setupUrl"], beam._integration_url(self.api, "hubspot"))
+        browser.assert_not_called()
+        self.api.patch_with_body.assert_not_called()
+
+    def bind_for_test(self, *, slack=False):
+        self.nodes[:] = [self.nodes[-1 if slack else 0]]
+        tool = self.nodes[0]["toolConfiguration"]
+        integration = tool["originalTool"]["integrationId"]
+        self.connections = [{"id": "sandbox", "status": "active", "integrationId": integration,
+                             "connectionName": "Test account", "credentials": {"secret": "never-print"}}]
+        tool["testIntegrationProviderId"] = "sandbox"
+        tool["toolFunctionName"] = "SlackAction_SendMessageToChannel" if slack else "HubSpot_GetCompany"
+        if slack:
+            tool["inputParams"] = [{"paramName": "channel", "fillType": "static", "staticValue": "#sales"}]
+        return tool
+
+    def test_agent_health_only_checks_exact_slack_channel_on_request(self):
+        self.bind_for_test(slack=True)
+        # The default stub rejects any request to the Slack channel picker.
+        self.assertEqual(self.health()["actions"][0]["slack"]["visibility"], "unchecked")
+        channels = [{"value": "C001", "label": "sales-emea"}]
+
+        def lookup(path, params=None):
+            if path == "/agent-trigger/agent/integration/actions/GetSlackChannelMessages/channelId":
+                self.assertEqual(params, {"integrationProviderId": "sandbox", "search": "sales"})
+                return {"dropDownData": channels}
+            return self.t_get(path, params)
+
+        self.api.t_get.side_effect = lookup
+        miss = self.health(check_slack=True)["actions"][0]["slack"]
+        self.assertEqual(miss["visibility"], "not_found")
+        self.assertIsNot(miss["canPost"], True)
+        channels.append({"value": "C002", "label": "sales"})
+        match = self.health(check_slack=True)["actions"][0]["slack"]
+        self.assertEqual(match["visibility"], "visible")
+        self.assertIsNone(match["canPost"])
+        self.api.post.assert_not_called()
+        self.api.t_post.assert_not_called()
+
+    def first_test(self, query=None, confirm=None):
+        args = argparse.Namespace(agent_id="agent", input=query, confirm=confirm)
+        with patch.object(beam, "evaluate_agent_readiness", return_value={"ready": True, "graphId": "draft"}):
+            result = beam.cmd_agent_first_test(self.api, args)
+        self.assertNotIn("never-print", json.dumps(result))
+        return result
+
+    def test_first_test_previews_sample_then_starts_one_approved_test_task(self):
+        self.bind_for_test()
+        self.api.post.return_value = {"id": "test-task", "status": "queued"}
+        preview = self.first_test()
+        self.assertEqual(preview["status"], "approval_required")
+        self.assertTrue(preview["input"].strip())
+        self.api.post.assert_not_called()
+        self.api.t_post.assert_not_called()
+        started = self.first_test(confirm=preview["confirmationToken"])
+        self.assertEqual(started["status"], "started")
+        self.assertEqual(started["taskId"], "test-task")
+        self.api.post.assert_called_once_with("/agent-tasks", {"agentId": "agent", "isTestTask": True,
+                                                             "taskQuery": {"query": preview["input"]}})
+
+    def test_first_test_rejects_approval_after_input_tool_or_consent_change(self):
+        tool = self.bind_for_test()
+        for field, value in [(None, "different"), ("toolFunctionName", "HubSpot_UpdateCompany"),
+                             ("requiresConsent", True)]:
+            with self.subTest(field=field):
+                token = self.first_test("sample")["confirmationToken"]
+                if field:
+                    tool[field] = value
+                try:
+                    result = self.first_test("sample" if field else value, token)
+                    self.assertIn(result["status"], ("approval_required", "blocked"))
+                except beam.BeamError as exc:
+                    self.assertIn(exc.code, ("confirmation_required", "validation_error"))
+                self.api.post.assert_not_called()
+                self.api.t_post.assert_not_called()
+
+    def test_first_test_blocks_slack_post_without_step_consent(self):
+        self.bind_for_test(slack=True)["requiresConsent"] = False
+        report = self.first_test()
+        self.assertEqual(report["status"], "blocked")
+        self.assertNotIn("confirmationToken", report)
+        self.api.post.assert_not_called()
+        self.api.t_post.assert_not_called()
+
+    def test_slack_search_does_not_require_posting_permissions(self):
+        tool = self.bind_for_test(slack=True)
+        tool.update(toolFunctionName="SlackAction_SearchChannels", requiresConsent=False)
+        self.connections[0]["grantedScopes"] = ["channels:read"]
+        self.assertEqual(self.first_test()["status"], "approval_required")
+        tool.update(toolFunctionName="slack_v2-post-message", requiresConsent=True)
+        self.assertEqual(self.first_test()["status"], "blocked")
+
+    def test_slack_id_uses_selected_account_and_suppresses_duplicate_probes(self):
+        tool = self.bind_for_test(slack=True)
+        tool["inputParams"][0]["staticValue"] = "C000123"
+        tool["inputParams"].append({"paramName": "sendAsBot", "fillType": "static", "staticValue": "true"})
+        self.nodes.append({"id": "second", "toolConfiguration": dict(tool)})
+        count = []
+
+        def lookup(path, params=None):
+            if path.endswith("/channelId"):
+                count.append(params)
+                return {"dropDownData": [{"label": "sales", "value": "C000123"}]}
+            return self.t_get(path, params)
+
+        self.api.t_get.side_effect = lookup
+        self.connections[0]["grantedScopes"] = ["chat:write"]
+        report = self.health(check_slack=True)
+        self.assertEqual(count, [{"integrationProviderId": "sandbox"}])
+        self.assertEqual(report["status"], "review_required")
+        for action in report["actions"]:
+            self.assertEqual(action["slack"]["visibility"], "visible")
+            self.assertIsNone(action["slack"]["canPost"])
+            self.assertIs(action["slack"]["sendAsBot"], True)
+            self.assertEqual(action["slack"]["postingPermission"], "unverified")
+
+    def test_slack_probe_failure_stops_lookups_and_marks_account_unverified(self):
+        tool = self.bind_for_test(slack=True)
+        self.nodes.append({"id": "second", "toolConfiguration": dict(tool, inputParams=[
+            {"paramName": "channel", "fillType": "static", "staticValue": "other"}])})
+        calls = []
+
+        def rejected(path, params=None):
+            if path.endswith("/channelId"):
+                calls.append(params)
+                raise beam.BeamError("never-print", code="auth_error")
+            return self.t_get(path, params)
+
+        self.api.t_get.side_effect = rejected
+        result = self.health(check_slack=True)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual({a["health"] for a in result["actions"]}, {"unverified"})
+
+    def test_first_test_blocks_malformed_session_or_exhausted_budget(self):
+        self.bind_for_test()
+        for enabled, used, limit in [("false", 0, 2), (True, -1, 5), (True, None, 2),
+                                     (True, 2, 2), (True, 0, True), (False, 0, 2)]:
+            def session(path, params=None):
+                if path.endswith("/test-mode/status"):
+                    return {"isTestModeEnabled": enabled, "currentTestRuns": used, "maxTestRuns": limit}
+                return self.t_get(path, params)
+            self.api.t_get.side_effect = session
+            with self.subTest(enabled=enabled, used=used, limit=limit):
+                try:
+                    self.assertEqual(self.first_test()["status"], "blocked")
+                except beam.BeamError as exc:
+                    self.assertEqual(exc.code, "api_error")
+        self.api.post.assert_not_called()
+
+    def test_first_test_ambiguous_dispatch_is_not_retried(self):
+        self.bind_for_test()
+        token = self.first_test()["confirmationToken"]
+        self.api.post.side_effect = beam.BeamError("never-print", code="network_error", next_step="Retry")
+        with self.assertRaises(beam.BeamError) as err:
+            self.first_test(confirm=token)
+        self.assertIn("beam tasks list", err.exception.next_step)
+        self.assertNotIn("never-print", str(err.exception))
+        with self.assertRaises(beam.BeamError):
+            self.first_test(confirm=token)
+        self.api.post.assert_called_once()
+
+    def test_first_test_refuses_other_workspace_and_changed_account(self):
+        self.bind_for_test()
+        token = self.first_test()["confirmationToken"]
+        self.connections[0]["workspace"] = "different"
+        self.assertEqual(self.first_test(confirm=token)["status"], "blocked")
+        self.connections[0]["workspace"] = self.api.workspace_id
+        self.connections[0]["connectionName"] = "replacement"
+        with self.assertRaises(beam.BeamError):
+            self.first_test(confirm=token)
+        self.api.post.assert_not_called()
 
     def test_graph_passes_while_two_apps_are_missing(self):
         with patch.object(beam, "evaluate_agent_readiness", return_value={"ready": True, "graphId": "draft"}):
