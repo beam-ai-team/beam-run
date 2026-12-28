@@ -81,14 +81,15 @@ additional cases only when a regression risk justifies it.
 ## Live task API
 
 ```bash
-curl -X POST "$BEAM_API_URL/agent-tasks" \
-  -H "x-api-key: $BEAM_API_KEY" \
+# The key goes to curl on stdin (-H @-).
+printf 'x-api-key: %s\n' "$BEAM_API_KEY" | curl -X POST "$BEAM_API_URL/agent-tasks" \
+  -H @- \
   -H "current-workspace-id: $BEAM_WORKSPACE_ID" \
   -H "Content-Type: application/json" \
   -d '{"agentId": "<id>", "input": "<task input text>"}'
 
-curl "$BEAM_API_URL/agent-tasks/<taskId>" \
-  -H "x-api-key: $BEAM_API_KEY" \
+printf 'x-api-key: %s\n' "$BEAM_API_KEY" | curl "$BEAM_API_URL/agent-tasks/<taskId>" \
+  -H @- \
   -H "current-workspace-id: $BEAM_WORKSPACE_ID"
 ```
 

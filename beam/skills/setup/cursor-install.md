@@ -16,7 +16,7 @@ case "$(uname -s)" in
 esac
 statedb="$cursor_appsup/User/globalStorage/state.vscdb"
 
-python3 - "$statedb" <<'PY'
+python3 -I - "$statedb" <<'PY'
 import json, sqlite3, sys
 
 path = sys.argv[1]
@@ -94,29 +94,18 @@ Fully quit and reopen Cursor (Cmd/Ctrl+Q). Confirm **beam** appears under Settin
 
 When plugins are blocked entirely, register MCP only — skills won't auto-load, but tools will:
 
-1. Install the PATH forwarder from the setup skill (step 3) after copying `beam/bin/beam` somewhere durable, e.g.:
+1. Install Beam Run without the plugin and run setup (the same lines as "Without the plugin" in `GETTING_STARTED.md`):
 
 ```bash
-mkdir -p "$HOME/.config/beam-plugin/beam/bin"
-curl -fsSL https://raw.githubusercontent.com/beam-ai-team/beam-run/main/beam/bin/beam \
-  -o "$HOME/.config/beam-plugin/beam/bin/beam"
-chmod +x "$HOME/.config/beam-plugin/beam/bin/beam"
+new="$(mktemp -d)" &&
+curl -fsSL https://github.com/beam-ai-team/beam-run/archive/refs/heads/main.tar.gz -o "$new/beam-run.tar.gz" &&
+tar -xzf "$new/beam-run.tar.gz" -C "$new" &&
+sh "$new/beam-run-main/beam/install.sh"
 ```
 
-2. Merge into `~/.cursor/mcp.json`:
+2. Run `beam login <instance>` and approve the Connect link in your browser. That also adds Beam to `~/.cursor/mcp.json`. If there is no `beam` entry in it afterwards, run `beam register`.
 
-```json
-{
-  "mcpServers": {
-    "beam": {
-      "command": "beam",
-      "args": ["mcp"]
-    }
-  }
-}
-```
-
-3. Run `beam login <instance>` and approve the Connect link in your browser, then fully restart Cursor (needed only because the plugin was just installed).
+3. Fully restart Cursor, so that it reads `~/.cursor/mcp.json` again.
 
 ## Don't run two paths at once
 
