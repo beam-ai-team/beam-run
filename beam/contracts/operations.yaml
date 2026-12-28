@@ -677,6 +677,13 @@ operations:
     cli: beam integrations custom-remove <id> --confirm <id>
     status: ready
 
+  connection.plan:
+    execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":128}},"required":["agentId"],"additionalProperties":false},"commands":[[{"literal":"agent"},{"literal":"setup"},{"field":"agentId","kind":"value"},{"literal":"--dry-run"}]]}
+    safety: read
+    mcp: null
+    cli: beam agent setup <agentId> --dry-run
+    status: ready
+    notes: "Group missing draft test actions by integration. This preview never opens a browser or writes connections."
   connection.authorize:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":128},"integrationId":{"type":"string","maxLength":128},"resume":{"type":"string","maxLength":64}},"required":["agentId","integrationId"],"additionalProperties":false},"commands":[[{"literal":"connections"},{"literal":"authorize"},{"field":"agentId","kind":"value"},{"field":"integrationId","kind":"value"},{"field":"resume","kind":"value","optional":true,"flag":"--resume"}]]}
     safety: read

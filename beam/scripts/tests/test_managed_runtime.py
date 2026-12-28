@@ -99,10 +99,15 @@ class ManagedRuntimeTests(unittest.TestCase):
         result = subprocess.run(['python3', str(ROOT / 'beam/bin/operation_manifest.py')], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         operations = json.loads(result.stdout)['operations']
-        self.assertEqual(len(operations), 135)
+        self.assertEqual(len(operations), 136)
         by_id = {op['id']: op for op in operations}
         self.assertEqual(len(by_id), len(operations))
         self.assertEqual(by_id['connection.authorize']['safety'], 'read')
+        plan = by_id['connection.plan']
+        self.assertEqual(plan['safety'], 'read')
+        self.assertEqual(plan['execution']['commands'], [[{'literal': 'agent'}, {'literal': 'setup'},
+                                                          {'field': 'agentId', 'kind': 'value'},
+                                                          {'literal': '--dry-run'}]])
         for action in ('task.create-draft', 'graph.test-node'):
             operation = by_id[action]
             self.assertEqual(operation['safety'], 'external-effect')

@@ -318,6 +318,154 @@ class DraftSetup(unittest.TestCase):
             os.environ["BEAM_APP_URL"] = origin
             self.assertIsNone(beam._integration_url(self.api, "a"))
 
+    def run_setup(self, answers=(), *, tty=True, dry_run=False):
+        args = argparse.Namespace(agent_id="agent", dry_run=dry_run)
+        readiness = {"ready": True, "graphId": "draft"}
+        with patch.object(beam, "evaluate_agent_readiness", return_value=readiness), \
+                patch("sys.stdin.isatty", return_value=tty), patch("sys.stderr", new_callable=io.StringIO) as err, \
+                patch.object(err, "isatty", return_value=tty), patch("builtins.input", side_effect=answers) as prompt:
+            result = beam.cmd_agent_setup(self.api, args)
+            self.assertNotIn("never-print", err.getvalue() + str(prompt.call_args_list) + json.dumps(result))
+            return result
+
+    def save_test_binding(self, path, body):
+        node = next(n for n in self.nodes if path == f"/agent-graphs/agent/nodes/{n['id']}/connection")
+        expected = "test-slack" if node["id"] == "send" else "test-hubspot"
+        self.assertEqual(body, {"mode": "test", "connectionId": expected})
+        node["toolConfiguration"]["testIntegrationProviderId"] = body["connectionId"]
+
+    def test_agent_setup_groups_actions_and_resumes_after_browser_approval(self):
+        self.api.patch_with_body.side_effect = self.save_test_binding
+        self.connections = [{"id": "test-hubspot", "integrationId": "hubspot", "status": "active",
+                             "connectionName": "CRM Sandbox", "credentials": {"secret": "never-print"}}]
+
+        def approve(url, new):
+            self.assertIn("workspace-full-id/integrations?activeTab=not_connected&integrationId=slack", url)
+            self.connections.append({"id": "test-slack", "integrationId": "slack", "status": "active",
+                                     "connectionName": "Team Sandbox"})
+            return True
+
+        with patch.object(beam.webbrowser, "open", side_effect=approve) as browser:
+            result = self.run_setup(["1", "yes", "1", "yes"])
+            browser.assert_called_once()
+            self.assertEqual(result["status"], "ready")
+            self.assertTrue(result["firstRun"]["ready"])
+            self.assertEqual(len(result["updated"]), 3)
+            self.assertTrue(self.nodes[-1]["toolConfiguration"]["requiresConsent"])
+            self.assertEqual(self.run_setup()["updated"], [])
+            self.assertEqual(self.api.patch_with_body.call_count, 3)
+            self.api.post.assert_not_called()
+            self.api.t_post.assert_not_called()
+
+    def test_agent_setup_dry_run_and_nonterminal_have_no_side_effects(self):
+        with patch.object(beam.webbrowser, "open") as browser:
+            with patch.dict(os.environ, {"BEAM_MANAGED_CONTEXT": "1"}):
+                managed = self.run_setup()
+            for result in (self.run_setup(dry_run=True), self.run_setup(tty=False), managed):
+                self.assertEqual(result["status"], "review_required")
+                self.assertEqual(len(result["firstRun"]["missing"]), 3)
+                self.assertEqual(result["updated"], [])
+            browser.assert_not_called()
+        self.api.patch_with_body.assert_not_called()
+
+    def test_agent_setup_explains_blocked_graph_before_missing_connections(self):
+        with patch.object(beam, "evaluate_agent_readiness", return_value={"ready": False, "graphId": "draft"}):
+            plan = beam._setup_plan(self.api, "agent")
+        self.assertEqual(plan["status"], "blocked")
+        self.assertEqual(plan["nextStep"], "beam agent-builder readiness agent")
+        self.assertIn("graph", plan["firstRun"]["summary"].lower())
+        self.assertEqual(len(plan["groups"]), 2)
+
+    def test_agent_setup_shows_underlying_function_and_another_account_link(self):
+        self.nodes[0]["toolConfiguration"]["originalTool"]["toolFunctionName"] = "HubSpot_GetCompany"
+        self.connections = [{"id": "test-hubspot", "integrationId": "hubspot", "status": "active"}]
+        report = self.authorize()
+        with patch("sys.stderr", new_callable=io.StringIO) as err, patch("builtins.input", return_value=""):
+            self.assertIsNone(beam._choose_test_account(report))
+            self.assertIn("HubSpot_GetCompany", err.getvalue())
+            self.assertIn(report["setupUrl"], err.getvalue())
+
+    def test_agent_setup_timeout_preserves_the_link_without_relaunching(self):
+        ticks = iter(range(0, 1000, 31))
+        with patch.object(beam.webbrowser, "open", return_value=False) as browser, \
+                patch.object(beam.time, "monotonic", side_effect=ticks):
+            result = self.run_setup()
+        self.assertEqual(result["status"], "timed_out")
+        browser.assert_called_once_with(result["firstRun"]["missing"][0]["nextStep"], new=2)
+        self.api.patch_with_body.assert_not_called()
+
+    def test_agent_setup_does_not_replace_an_existing_binding_or_apply_declined_group(self):
+        self.api.patch_with_body.side_effect = self.save_test_binding
+        self.connections = [{"id": "test-" + name, "integrationId": name, "status": "active"}
+                            for name in ("hubspot", "slack")]
+        self.nodes[0]["toolConfiguration"]["testIntegrationProviderId"] = "test-hubspot"
+        result = self.run_setup(["1", "yes", "1", "no"])
+        self.assertEqual(result["status"], "cancelled")
+        self.assertEqual(len(result["updated"]), 1)
+        self.api.patch_with_body.assert_called_once_with("/agent-graphs/agent/nodes/meetings/connection",
+                                                        {"mode": "test", "connectionId": "test-hubspot"})
+        self.assertEqual([a["nodeId"] for a in result["firstRun"]["missing"]], ["send"])
+
+    def test_agent_setup_rechecks_draft_after_user_confirms(self):
+        self.connections = [{"id": "test-hubspot", "integrationId": "hubspot", "status": "active"}]
+
+        def answers():
+            yield "1"
+            self.nodes[-1]["toolConfiguration"]["requiresConsent"] = False
+            yield "yes"
+
+        try:
+            self.assertEqual(self.run_setup(answers())["status"], "blocked")
+        except beam.BeamError as error:
+            self.assertEqual(error.code, "validation_error")
+        self.api.patch_with_body.assert_not_called()
+
+    def test_agent_setup_binds_only_selected_nested_account(self):
+        tool = dict(self.nodes[-1]["toolConfiguration"], id="tool-send")
+        self.nodes[:] = [{"id": "assistant", "agentGraphNodeTools": [tool]}]
+        self.connections = [{"id": key, "status": "active", "integrationId": "slack"}
+                            for key in ("first", "second", "live")]
+        self.triggers.append({"id": "trigger", "integrationProviderId": "live"})
+
+        def save(path, body):
+            self.assertEqual(path, "/agent-graphs/agent/nodes/assistant/connection")
+            self.assertEqual(body, {"mode": "test", "connectionId": "second", "toolConfigurationId": "tool-send"})
+            tool["testIntegrationProviderId"] = body["connectionId"]
+
+        self.api.patch_with_body.side_effect = save
+        self.assertEqual(self.run_setup(["3"])["status"], "cancelled")
+        self.assertEqual(self.run_setup(["2", "yes"])["status"], "ready")
+        self.api.patch_with_body.assert_called_once()
+
+    def test_agent_setup_stops_mid_group_when_permissions_change(self):
+        self.connections = [{"id": "test-hubspot", "integrationId": "hubspot", "status": "active",
+                             "grantedScopes": ["read"]}]
+
+        def save(path, body):
+            self.save_test_binding(path, body)
+            self.connections[0]["grantedScopes"] = ["read", "write"]
+
+        self.api.patch_with_body.side_effect = save
+        with self.assertRaises(beam.BeamError) as err:
+            self.run_setup(["1", "yes"])
+        self.assertEqual(err.exception.code, "validation_error")
+        self.assertEqual([row["nodeId"] for row in err.exception.extra["updated"]], ["company"])
+        self.api.patch_with_body.assert_called_once()
+
+    def test_agent_setup_does_not_open_browser_for_a_replaced_draft(self):
+        initial = beam._setup_plan
+        def switch_after_plan(api, agent_id):
+            report = initial(api, agent_id)
+            draft = self.graphs.pop("draft")
+            draft["id"] = "replacement"
+            self.graphs["replacement"] = draft
+            return report
+        with patch.object(beam, "_setup_plan", side_effect=switch_after_plan), \
+                patch.object(beam.webbrowser, "open") as browser, self.assertRaises(beam.BeamError):
+            self.run_setup()
+        browser.assert_not_called()
+        self.api.patch_with_body.assert_not_called()
+
     def authorize(self, resume=None, launch=False):
         args = argparse.Namespace(agent_id="agent", integration_id="hubspot", open=launch, resume=resume)
         return beam.cmd_connections_authorize(self.api, args)

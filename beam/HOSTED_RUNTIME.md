@@ -11,6 +11,12 @@ as `confirmLive` only for the approved request. The token expires after ten minu
 and is tied to the session, workspace, draft, actions and input. Since workers are
 ephemeral, the host must consume each approval once and prevent duplicate dispatch.
 
+For guided draft setup, `connection.plan` always runs `beam agent setup <agentId> --dry-run`.
+Managed mode also forces a preview when the flag is omitted. Use the existing
+`connection.authorize` handoff for each group and require confirmation before
+each `connection.set`. A successful preview only means the check completed.
+Inspect `status` and `firstRun.ready` before reporting readiness for Test Mode.
+
 Managed mode never reads a local profile. Checkout is read-only and locked;
 login, logout, registration, local MCP and instance/workspace selection are
 unavailable. Credential values must remain outside command arguments, persistent
