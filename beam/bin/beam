@@ -36,6 +36,8 @@ VERSION=""
 REPO="beam-ai-team/beam-run"
 PRODUCTION_API_BASE="https://api.beamstudio.ai"
 PRODUCTION_MCP_URL="https://api.beamstudio.ai/mcp"
+# These two get the API key, so a new release of theirs is used only after someone here chose it.
+UVX_BRIDGE_VERSION="0.15.4"; NPX_BRIDGE_VERSION="0.20.0"
 DISCOVERY_INSTALL="curl -fsSL https://discovery.beam.ai/cli/install | sh"
 
 # A developer shell often exports localhost endpoints for a running Beam stack.
@@ -2838,14 +2840,14 @@ cmd_mcp() {
   vendored="$(script_dir)/mcp-proxy"
   if [ -x "$vendored" ]; then API_ACCESS_TOKEN="$key" exec "$vendored" "$MCP_URL" --transport streamablehttp; fi
   # uvx -> PyPI mcp-proxy (remote streamable-HTTP -> stdio).
-  if command -v uvx >/dev/null 2>&1; then API_ACCESS_TOKEN="$key" exec uvx mcp-proxy "$MCP_URL" --transport streamablehttp; fi
+  if command -v uvx >/dev/null 2>&1; then API_ACCESS_TOKEN="$key" exec uvx "mcp-proxy==$UVX_BRIDGE_VERSION" "$MCP_URL" --transport streamablehttp; fi
   # npx fallback -> mcp-remote (NOT npm `mcp-proxy`, a different, incompatible tool). It replaces
   # ${BEAM_API_KEY} in a header itself. npm would do that too in the text after -c, and its shell in
   # plain arguments, so the header is in a variable of its own and only its name is in that text.
   if command -v npx >/dev/null 2>&1; then
     # shellcheck disable=SC2016
     BEAM_API_KEY="$key" BEAM_MCP_URL="$MCP_URL" BEAM_MCP_HEADER='Authorization: Bearer ${BEAM_API_KEY}' \
-      exec npx -y --package=mcp-remote -c 'mcp-remote "$BEAM_MCP_URL" --header "$BEAM_MCP_HEADER"'
+      exec npx -y "--package=mcp-remote@$NPX_BRIDGE_VERSION" -c 'mcp-remote "$BEAM_MCP_URL" --header "$BEAM_MCP_HEADER"'
   fi
   die "internal_error" "no MCP bridge available (python3, uvx and npx all missing). Install Python 3, then restart your agent." 1
 }

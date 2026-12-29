@@ -154,23 +154,27 @@ def parse_body(raw, content_type):
         return None
 
 
+def add_credentials(req, headers):
+    # urllib repeats ordinary headers at the address a redirect names, also on another host.
+    for name, value in headers.items():
+        req.add_unredirected_header(name, value)
+
+
 def request_json(url, key):
-    headers = {"Accept": "application/json", "x-api-key": key, "Authorization": "Bearer " + key}
-    req = urllib.request.Request(url, headers=headers, method="GET")
+    req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+    add_credentials(req, {"x-api-key": key, "Authorization": "Bearer " + key})
     with urllib.request.urlopen(req, timeout=TIMEOUT) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
 def forward(msg, context):
-    headers = {
-        "Content-Type": "application/json", "Accept": "application/json, text/event-stream",
-        "Authorization": "Bearer " + context["key"], "x-api-key": context["key"],
-    }
+    headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
     if context.get("workspace_id"):
         headers["current-workspace-id"] = context["workspace_id"]
     req = urllib.request.Request(
         context["mcp"], data=json.dumps(msg).encode("utf-8"), headers=headers, method="POST"
     )
+    add_credentials(req, {"Authorization": "Bearer " + context["key"], "x-api-key": context["key"]})
     with urllib.request.urlopen(req, timeout=TIMEOUT) as response:
         return parse_body(response.read(), response.headers.get("Content-Type"))
 

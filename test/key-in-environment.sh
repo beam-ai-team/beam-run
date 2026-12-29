@@ -74,12 +74,12 @@ import json, os, re, sys
 name, args = os.path.basename(sys.argv[1]), sys.argv[2:]
 fill = lambda text: re.sub(r"\$\{([^}]+)}", lambda m: os.environ.get(m[1], m[0]), text)
 if name == "npx":
-    assert args[0] == "-y"
+    assert args[0] == "-y" and re.fullmatch(r"--package=mcp-remote@\d+\.\d+\.\d+", args[1]), args
     call = fill(args[args.index("-c") + 1]) if "-c" in args else " ".join([args[1]] + [json.dumps(a) for a in args[2:]])
     os.execv("/bin/sh", ["sh", "-c", call])
 headers = {}
 if name == "uvx":
-    assert args.pop(0) == "mcp-proxy", args
+    assert re.fullmatch(r"mcp-proxy==\d+\.\d+\.\d+", args.pop(0)), args
 if name in ("uvx", "mcp-proxy"):
     assert args[args.index("--transport") + 1] == "streamablehttp", args
     url, given = args[0], [args[i + 1:i + 3] for i, a in enumerate(args) if a == "-H"]

@@ -277,7 +277,10 @@ def _http(method, url, headers, body=None, params=None, timeout=HTTP_TIMEOUT):
     if body is not None:
         data = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    req = urllib.request.Request(url, data=data, method=method)
+    for name, value in headers.items():
+        # urllib repeats ordinary headers, the key among them, at the address a redirect names.
+        req.add_unredirected_header(name, value)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             _record_managed_http_status(resp.status)
