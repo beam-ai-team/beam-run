@@ -36,6 +36,8 @@ VERSION=""
 REPO="beam-ai-team/beam-run"
 PRODUCTION_API_BASE="https://api.beamstudio.ai"
 PRODUCTION_MCP_URL="https://api.beamstudio.ai/mcp"
+# These two get the API key, so a new release of theirs is used only after someone here chose it.
+UVX_BRIDGE_VERSION="0.15.4"; NPX_BRIDGE_VERSION="0.20.0"
 DISCOVERY_INSTALL="curl -fsSL https://discovery.beam.ai/cli/install | sh"
 
 # A developer shell often exports localhost endpoints for a running Beam stack.
@@ -840,17 +842,17 @@ api_bearer() {
   fi
 }
 
-# Resolve the real directory of this script, following one symlink level
-# (~/.local/bin/beam can be a symlink into a checkout). Used to locate bundled skills.
+# Resolve the real directory of this script, following symlinks (~/.local/bin/beam can be one into
+# a checkout, and Yarn's command is a link to a link). Used to locate bundled skills.
 script_dir() {
   src="$0"
-  if [ -L "$src" ]; then
-    target="$(readlink "$src" 2>/dev/null || true)"
+  while [ -L "$src" ]; do
+    target="$(readlink "$src" 2>/dev/null)" || break
     case "$target" in
       /*) src="$target" ;;
       *) src="$(dirname "$src")/$target" ;;
     esac
-  fi
+  done
   (cd "$(dirname "$src")" 2>/dev/null && pwd) || printf '%s' "$(dirname "$0")"
 }
 
@@ -2707,7 +2709,8 @@ plugin_cache() {
 
 save_cache() {
   # Keep a cache the launcher would not look in by itself: the host may have the variable
-  # that names it while the user's terminal does not.
+  # that names it while the user's terminal does not. For npm's copy, whose folder is on the
+  # terminal's PATH but often not on the host's, this is the folder of the copy.
   if [ -z "$1" ] || [ "$1" = "$(resolved "$HOME/.claude/plugins/cache")" ] || [ "$1" = "$(resolved "$HOME/.codex/plugins/cache")" ]; then return 0; fi
   saved="$HOME/.config/beam/plugin-caches"
   if grep -Fqx -- "$1" "$saved" 2>/dev/null; then return 0; fi
@@ -2725,7 +2728,9 @@ command_link_target() {
 write_launcher() {
   here="$(script_dir)"
   [ -f "$here/beam-launcher" ] || return 1
-  if from="$(plugin_cache "$here/beam")"; then save_cache "$from" || return 1; fi
+  if from="$(plugin_cache "$here/beam")"; then save_cache "$from" || return 1
+  # Links resolved: a Node version manager may put a folder on PATH that is gone with the terminal.
+  elif npm_copy "$here/beam"; then save_cache "$(resolved "${here%/bin}")" || return 1; fi
   # The old link may lead to another host's cache; keep that one findable too.
   if target="$(command_link_target)" && from="$(plugin_cache "$target")"; then save_cache "$from" || return 1; fi
   launcher_tmp="$HOME/.local/bin/.beam.$$"
@@ -2740,18 +2745,35 @@ write_launcher() {
 refresh_command() {
   # An older version cannot repair the link it made, but each host starts the new
   # version's `beam mcp` by itself. Only such a link is replaced: a checkout, the
-  # user's own script and a missing command stay as they are.
+  # user's own script and a missing command stay as they are. A launcher from before npm
+  # is replaced too: an older plugin's setup may have put it back.
   [ -n "${HOME:-}" ] || return 0
+  if is_launcher "$HOME/.local/bin/beam" && ! grep -q '^from_npm()' "$HOME/.local/bin/beam" && installed_copy "$(script_dir)/beam"; then
+    write_launcher || return 0
+  fi
   target="$(command_link_target)" || return 0
-  if plugin_cache "$target" && plugin_cache "$(script_dir)/beam"; then write_launcher || return 0; fi
+  if plugin_cache "$target" >/dev/null && installed_copy "$(script_dir)/beam"; then write_launcher || return 0; fi
+}
+
+npm_copy() { case "$1" in */node_modules/@beam-ai/cli/bin/beam) return 0 ;; *) return 1 ;; esac; }
+installed_copy() { plugin_cache "$1" >/dev/null || npm_copy "$1"; }  # by a host or npm, so not a checkout
+
+installed_line() {
+  if npm_copy "$(script_dir)/beam"; then printf '  ✅ Beam CLI installed with npm\n'; else printf '  ✅ Plugin installed\n'; fi
 }
 
 install_command() {
   mkdir -p "$HOME/.local/bin"
   here="$(script_dir)"
-  if plugin_cache "$here/beam" >/dev/null; then
+  if installed_copy "$here/beam" && [ -e "$HOME/.local/bin/beam" ] && [ ! -L "$HOME/.local/bin/beam" ] && ! is_launcher "$HOME/.local/bin/beam"; then
+    printf 'Left %s as it is: Beam did not write it. If it runs instead of Beam, move it away.\n' "$HOME/.local/bin/beam" >&2
+    return 0
+  fi
+  if installed_copy "$here/beam"; then
     if target="$(command_link_target)" && [ -e "$target" ] && ! plugin_cache "$target" >/dev/null; then
-      printf 'Left the beam command as it is: it runs the checkout at %s\n' "$target" >&2
+      # With ~/.local as npm's own folder this is the link npm made, and npm updates only its own link.
+      if [ "$(resolved "$(dirname "$target")")" = "$(resolved "$here")" ]; then return 0; fi
+      printf 'Left the beam command as it is: it runs %s\n' "$target" >&2
       return 0
     fi
     if write_launcher 2>/dev/null; then return 0; fi
@@ -2768,8 +2790,10 @@ stable_command() {
   # update, so it is the launcher's, put in place when there is no beam command yet. A link to a
   # checkout stays the user's choice. Next to a script of their own, all that is left is this copy.
   here="$(script_dir)/beam"; beam_command="$HOME/.local/bin/beam"
-  if plugin_cache "$here" >/dev/null; then
-    if [ -e "$beam_command" ] || [ -L "$beam_command" ]; then refresh_command
+  if installed_copy "$here"; then
+    # A launcher a plugin wrote may be from before npm, or not know where this copy is.
+    if npm_copy "$here" && is_launcher "$beam_command"; then write_launcher || :
+    elif [ -e "$beam_command" ] || [ -L "$beam_command" ]; then refresh_command
     elif mkdir -p "$HOME/.local/bin"; then write_launcher || :; fi
     if is_launcher "$beam_command"; then printf '%s' "$beam_command"; return 0; fi
     if target="$(command_link_target)" && [ -x "$target" ] && [ -r "$(dirname "$target")/../VERSION" ] &&
@@ -2779,8 +2803,8 @@ stable_command() {
 }
 
 own_old_entry() {
-  # Succeeds when $1, the command of an entry, is in a copy of Beam that a host or the guide installed.
-  case "$1" in /*) plugin_cache "$1" >/dev/null || return 1 ;; *) return 1 ;; esac
+  # Succeeds when $1, the command of an entry, is in a copy of Beam that a host, npm or the guide installed.
+  case "$1" in /*) installed_copy "$1" || return 1 ;; *) return 1 ;; esac
   case "$1" in "$HOME/.cursor/plugins/cache/"*)  # Cursor names folders after its own id, so go by the plugin's name
     grep -q '"name": *"beam"' "${1%/bin/beam}/.cursor-plugin/plugin.json" 2>/dev/null || return 1 ;;
   esac
@@ -2838,14 +2862,14 @@ cmd_mcp() {
   vendored="$(script_dir)/mcp-proxy"
   if [ -x "$vendored" ]; then API_ACCESS_TOKEN="$key" exec "$vendored" "$MCP_URL" --transport streamablehttp; fi
   # uvx -> PyPI mcp-proxy (remote streamable-HTTP -> stdio).
-  if command -v uvx >/dev/null 2>&1; then API_ACCESS_TOKEN="$key" exec uvx mcp-proxy "$MCP_URL" --transport streamablehttp; fi
+  if command -v uvx >/dev/null 2>&1; then API_ACCESS_TOKEN="$key" exec uvx "mcp-proxy==$UVX_BRIDGE_VERSION" "$MCP_URL" --transport streamablehttp; fi
   # npx fallback -> mcp-remote (NOT npm `mcp-proxy`, a different, incompatible tool). It replaces
   # ${BEAM_API_KEY} in a header itself. npm would do that too in the text after -c, and its shell in
   # plain arguments, so the header is in a variable of its own and only its name is in that text.
   if command -v npx >/dev/null 2>&1; then
     # shellcheck disable=SC2016
     BEAM_API_KEY="$key" BEAM_MCP_URL="$MCP_URL" BEAM_MCP_HEADER='Authorization: Bearer ${BEAM_API_KEY}' \
-      exec npx -y --package=mcp-remote -c 'mcp-remote "$BEAM_MCP_URL" --header "$BEAM_MCP_HEADER"'
+      exec npx -y "--package=mcp-remote@$NPX_BRIDGE_VERSION" -c 'mcp-remote "$BEAM_MCP_URL" --header "$BEAM_MCP_HEADER"'
   fi
   die "internal_error" "no MCP bridge available (python3, uvx and npx all missing). Install Python 3, then restart your agent." 1
 }
@@ -2934,6 +2958,10 @@ cmd_doctor() {
   fail=0
   printf 'Beam doctor — checking your setup:\n\n'
   printf '  [ok] beam CLI: %s (v%s)\n' "$0" "$VERSION"
+  if npm_copy "$(script_dir)/beam"; then printf '  [ok] installed with npm\n'; fi
+  if [ -f "$(script_dir)/beam-launcher" ] && older="$(sh "$(script_dir)/beam-launcher" --older-npm-copy 2>/dev/null)" && [ -n "$older" ]; then
+    printf '  [--] the copy from npm (%s) is older than the plugin'"'"'s (%s). Update it the way you installed it: npm install -g @beam-ai/cli@latest, or the release link again\n' "${older%% *}" "${older#* }"
+  fi
 
   bindir="$(cd "$(dirname "$0")" 2>/dev/null && pwd || printf '')"
   # The launcher runs this file by its full path; what has to be on PATH is the launcher.
@@ -3418,7 +3446,7 @@ cmd_setup() {
   if [ -z "$key" ] && [ "$(profile_count)" -gt 1 ]; then
     if cmd_register auto >/dev/null 2>&1; then emit_event mcp_connected; fi
     printf '🎉 Beam is connected!\n\n'
-    printf '  ✅ Plugin installed\n'
+    installed_line
     path_line
     discovery_line
     printf '  ✅ %s Beam instances saved\n' "$(profile_count)"
@@ -3461,7 +3489,7 @@ cmd_setup() {
       return 0
     fi
     printf '🚀 Beam is installed — one quick step to finish.\n\n'
-    printf '  ✅ Plugin installed\n'
+    installed_line
     path_line
     discovery_line
     printf '  ⬜ Sign in\n'
@@ -3472,7 +3500,7 @@ cmd_setup() {
 
   if [ "$registered" = "1" ]; then printf '🎉 Beam is connected!\n\n'
   else printf '🚀 Almost there — one step left.\n\n'; fi
-  printf '  ✅ Plugin installed\n'
+  installed_line
   path_line
   discovery_line
   printf '  ✅ Signed in\n'
@@ -3511,16 +3539,21 @@ cmd_discovery() {
 }
 
 cmd_uninstall() {
-  removed=""
+  removed=""; npm_left=""; own_link=""
+  # npm keeps its copy until npm removes it. With ~/.local as npm's own folder the link there is npm's.
+  if target="$(command_link_target)" && [ -e "$target" ] && npm_copy "$target"; then own_link=1; fi
+  if [ -n "$own_link" ] || npm_copy "$(script_dir)/beam" ||
+    { [ -f "$(script_dir)/beam-launcher" ] && [ -n "$(sh "$(script_dir)/beam-launcher" --older-npm-copy 2>/dev/null)" ]; }; then npm_left=1; fi
   # Undo the MCP registration we created, rather than leaving it to the user.
   for cfg in "$HOME/.claude.json" "$HOME/.cursor/mcp.json"; do
     if [ -f "$cfg" ] && mcp_host_json remove "$cfg" 2>/dev/null; then removed="$removed $cfg"; fi
   done
   if command -v claude >/dev/null 2>&1; then claude mcp remove beam >/dev/null 2>&1 || true; fi
   rm -f "$HOME/.config/beam/plugin-caches"
-  if [ -e "$HOME/.local/bin/beam" ] || [ -L "$HOME/.local/bin/beam" ]; then rm -f "$HOME/.local/bin/beam"; removed="$removed ~/.local/bin/beam"; fi
+  if [ -z "$own_link" ] && { [ -L "$HOME/.local/bin/beam" ] || is_launcher "$HOME/.local/bin/beam"; }; then rm -f "$HOME/.local/bin/beam"; removed="$removed ~/.local/bin/beam"; fi
   if [ -d "$HOME/.config/beam-plugin/beam" ]; then rm -rf "$HOME/.config/beam-plugin/beam"; removed="$removed ~/.config/beam-plugin/beam"; fi
   printf '{"ok":true,"removed":"%s"}\n' "${removed# }"
+  if [ -n "$npm_left" ]; then printf 'The copy from npm is still there. Remove it with: npm uninstall -g @beam-ai/cli\n' >&2; fi
   printf 'Credentials kept in %s (run: beam logout to remove the current instance).\n' "$CONFIG_DIR" >&2
   if [ -d "$CONFIG_DIR/settings-backup" ]; then
     printf 'Copies of your agents'"'"' settings files kept in %s. They can hold credentials of other servers. You can delete that folder.\n' "$CONFIG_DIR/settings-backup" >&2
@@ -3528,6 +3561,12 @@ cmd_uninstall() {
 }
 
 main() {
+  # npm's folder may come before the launcher's on PATH, and a newer plugin's copy would never run.
+  # So npm's copy lets the launcher choose, unless the launcher started it.
+  if [ "${BEAM_LAUNCHED:-}" != 1 ] && npm_copy "$(script_dir)/beam" && [ -f "$(script_dir)/beam-launcher" ]; then
+    here="$(script_dir)"; BEAM_NPM_COPY="${here%/bin}" exec sh "$here/beam-launcher" "$@"
+  fi
+  unset BEAM_LAUNCHED BEAM_NPM_COPY
   if [ $# -eq 0 ]; then cmd_help; exit 0; fi
   cmd="$1"; shift
   if [ "${BEAM_MANAGED_CONTEXT:-}" = "1" ]; then

@@ -1,0 +1,34 @@
+{
+  "name": "@beam-ai/cli",
+  "version": "0.8.0",
+  "description": "The beam command: use Beam agents, tasks and workspaces from your terminal or coding agent",
+  "homepage": "https://github.com/beam-ai-team/beam-run#readme",
+  "bugs": "https://github.com/beam-ai-team/beam-run/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/beam-ai-team/beam-run.git",
+    "directory": "beam"
+  },
+  "license": "MIT",
+  "author": "Beam AI",
+  "bin": {
+    "beam": "bin/beam"
+  },
+  "os": [
+    "darwin",
+    "linux"
+  ],
+  "files": [
+    "VERSION",
+    "bin",
+    "contracts",
+    "internal",
+    "playbooks",
+    "skills",
+    "!**/evals",
+    "!**/__pycache__"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

@@ -18,7 +18,7 @@ jobs:
       - name: shellcheck
         run: |
           sudo apt-get update && sudo apt-get install -y shellcheck
-          shellcheck beam/bin/beam beam/bin/beam-launcher beam/install.sh test/launcher.sh test/host-entries.sh test/documented-install.sh test/smoke.sh test/e2e.sh test/e2e-agent-builder.sh test/playbook-contract.sh test/connect.sh test/no-real-config.sh test/key-in-environment.sh
+          shellcheck beam/bin/beam beam/bin/beam-launcher beam/install.sh test/launcher.sh test/host-entries.sh test/documented-install.sh test/smoke.sh test/e2e.sh test/e2e-agent-builder.sh test/playbook-contract.sh test/connect.sh test/no-real-config.sh test/key-in-environment.sh test/npm-package.sh
 
   smoke:
     needs: lint
@@ -69,6 +69,13 @@ jobs:
       # The API key goes to other programs through the environment.
       - name: key in the environment
         run: sh test/key-in-environment.sh
+
+      # `npm install -g` of the package this checkout makes, and which copy of beam runs.
+      - name: npm package
+        run: sh test/npm-package.sh
+
+      - name: no credentials at another address
+        run: python3 test/test_redirects.py
 
       # No suite may edit a developer's real host configuration.
       - name: no real config touched
