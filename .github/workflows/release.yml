@@ -37,6 +37,7 @@ jobs:
           sh test/launcher.sh
           sh test/key-in-environment.sh
           python3 test/test_redirects.py
+          python3 test/test_agent_builder_safety.py
           sh test/npm-package.sh
       - name: pack
         run: |

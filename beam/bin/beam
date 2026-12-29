@@ -1764,7 +1764,7 @@ cmd_agents_deploy() {
   builder="$(script_dir)/../internal/agent-builder/scripts/beam.py"
   [ -f "$builder" ] || die "internal_error" "bundled graph builder not found ($builder) — reinstall the plugin (beam setup)" 1
   BEAM_API_KEY="$key" BEAM_WORKSPACE_ID="$ws" BEAM_API_URL="$API_BASE" \
-    BEAM_APP_URL="${APP_URL:-$(app_url_from_api "$API_BASE")}" python3 "$builder" deploy "$spec" "$@"
+    BEAM_APP_URL="${APP_URL:-$(app_url_from_api "$API_BASE")}" python3 -I "$builder" deploy "$spec" "$@"
 }
 
 cmd_agent_builder() {
@@ -1776,15 +1776,16 @@ cmd_agent_builder() {
   builder="$(script_dir)/../internal/agent-builder/scripts/beam.py"
   [ -f "$builder" ] || die "internal_error" "bundled agent builder not found ($builder) — reinstall the plugin, then run: beam setup" 1
   if [ $# -eq 0 ]; then set -- --help; fi
-  # The builder only reads the legacy single-instance credentials file, so hand it
-  # the checked-out instance's key, workspace and API, as `agents deploy` does.
+  # The builder reads its key, workspace and API from the environment only, so hand it those of
+  # the checked-out instance, as `agents deploy` does. A workspace this session did not choose must
+  # not reach it. -I: Python would otherwise take modules from a folder that PYTHONPATH names.
   key="$(read_key 2>/dev/null || true)"
   ws="$(read_workspace 2>/dev/null || true)"
   if [ -n "$key" ]; then export BEAM_API_KEY="$key" BEAM_API_URL="$API_BASE"; fi
-  if [ -n "$ws" ]; then export BEAM_WORKSPACE_ID="$ws"; fi
+  if [ -n "$ws" ]; then export BEAM_WORKSPACE_ID="$ws"; else unset BEAM_WORKSPACE_ID; fi
   BEAM_APP_URL="${APP_URL:-$(app_url_from_api "$API_BASE")}"
   export BEAM_APP_URL BEAM_SESSION_ID="$SESSION_ID" BEAM_CONFIG_DIR="$CONFIG_DIR"
-  exec python3 "$builder" "$@"
+  exec python3 -I "$builder" "$@"
 }
 
 cmd_agents_publish() {
@@ -3582,7 +3583,7 @@ main() {
   case "$cmd" in
     -h|--help|help) cmd_help ;;
     --version|version) printf 'beam %s\n' "$VERSION" ;;
-    manifest) python3 "$(script_dir)/operation_manifest.py" ;;
+    manifest) python3 -I "$(script_dir)/operation_manifest.py" ;;
     setup) cmd_setup "$@" ;;
     doctor) cmd_doctor "$@" ;;
     login) cmd_login "$@" ;;
