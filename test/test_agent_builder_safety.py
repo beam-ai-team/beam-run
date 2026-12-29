@@ -126,7 +126,7 @@ class Safety(unittest.TestCase):
             (tools / name).chmod(0o755)
         for folder in ("/usr/bin", "/bin"):
             for name in os.listdir(folder):
-                if not name.startswith(("python", "uvx", "npx")) and not (tools / name).exists():
+                if not name.startswith(("python", "uvx", "npx")) and not os.path.lexists(tools / name):
                     (tools / name).symlink_to(os.path.join(folder, name))
         return str(tools)
 
