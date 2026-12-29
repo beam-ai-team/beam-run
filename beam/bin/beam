@@ -2748,15 +2748,25 @@ refresh_command() {
   if plugin_cache "$target" && plugin_cache "$(script_dir)/beam"; then write_launcher || return 0; fi
 }
 
+npm_copy() { case "$1" in */node_modules/@beam-ai/cli/bin/beam) return 0 ;; *) return 1 ;; esac; }
+
+installed_line() {
+  if npm_copy "$(script_dir)/beam"; then printf '  ✅ Beam CLI installed with npm\n'; else printf '  ✅ Plugin installed\n'; fi
+}
+
 install_command() {
   mkdir -p "$HOME/.local/bin"
   here="$(script_dir)"
   if plugin_cache "$here/beam" >/dev/null; then
     if target="$(command_link_target)" && [ -e "$target" ] && ! plugin_cache "$target" >/dev/null; then
-      printf 'Left the beam command as it is: it runs the checkout at %s\n' "$target" >&2
+      printf 'Left the beam command as it is: it runs %s\n' "$target" >&2
       return 0
     fi
     if write_launcher 2>/dev/null; then return 0; fi
+  fi
+  if npm_copy "$here/beam" && [ -e "$HOME/.local/bin/beam" ] && [ ! -L "$HOME/.local/bin/beam" ] && ! is_launcher "$HOME/.local/bin/beam"; then
+    printf 'Left %s as it is: Beam did not write it. If it runs instead of Beam, move it away.\n' "$HOME/.local/bin/beam" >&2
+    return 0
   fi
   # From a checkout, the command follows it. (So does a copy that came without the launcher.)
   ln -sf "$here/beam" "$HOME/.local/bin/beam"
@@ -2936,6 +2946,7 @@ cmd_doctor() {
   fail=0
   printf 'Beam doctor — checking your setup:\n\n'
   printf '  [ok] beam CLI: %s (v%s)\n' "$0" "$VERSION"
+  if npm_copy "$(script_dir)/beam"; then printf '  [ok] installed with npm; it runs instead of a plugin'"'"'s copy in your terminal\n'; fi
 
   bindir="$(cd "$(dirname "$0")" 2>/dev/null && pwd || printf '')"
   # The launcher runs this file by its full path; what has to be on PATH is the launcher.
@@ -3420,7 +3431,7 @@ cmd_setup() {
   if [ -z "$key" ] && [ "$(profile_count)" -gt 1 ]; then
     if cmd_register auto >/dev/null 2>&1; then emit_event mcp_connected; fi
     printf '🎉 Beam is connected!\n\n'
-    printf '  ✅ Plugin installed\n'
+    installed_line
     path_line
     discovery_line
     printf '  ✅ %s Beam instances saved\n' "$(profile_count)"
@@ -3463,7 +3474,7 @@ cmd_setup() {
       return 0
     fi
     printf '🚀 Beam is installed — one quick step to finish.\n\n'
-    printf '  ✅ Plugin installed\n'
+    installed_line
     path_line
     discovery_line
     printf '  ⬜ Sign in\n'
@@ -3474,7 +3485,7 @@ cmd_setup() {
 
   if [ "$registered" = "1" ]; then printf '🎉 Beam is connected!\n\n'
   else printf '🚀 Almost there — one step left.\n\n'; fi
-  printf '  ✅ Plugin installed\n'
+  installed_line
   path_line
   discovery_line
   printf '  ✅ Signed in\n'

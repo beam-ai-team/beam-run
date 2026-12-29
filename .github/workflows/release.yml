@@ -1,0 +1,91 @@
+# Push a tag such as v0.8.0 to release what is in beam/ at that commit.
+#  - GitHub: a release with beam.tgz, for `npm install -g <link>`.
+#  - npm: only when the repository variable NPM_PUBLISH is "true". The job hands the same file to
+#    npm's staging area with a short-lived token; it goes live after a maintainer approves it with 2FA.
+name: release
+
+on:
+  push:
+    tags: [ "v*" ]
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: the tag is this version, and is on main
+        run: |
+          [ "$GITHUB_REF_NAME" = "v$(cat beam/VERSION)" ] || { echo "Tag $GITHUB_REF_NAME, but beam/VERSION is $(cat beam/VERSION)"; exit 1; }
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "$GITHUB_SHA is not on main"; exit 1; }
+      - name: test
+        run: |
+          sh test/smoke.sh
+          sh test/launcher.sh
+          sh test/key-in-environment.sh
+          python3 test/test_redirects.py
+          sh test/npm-package.sh
+      - name: pack
+        run: |
+          mkdir out
+          npm pack ./beam --pack-destination out
+          mv out/*.tgz out/beam.tgz
+          cd out && sha256sum beam.tgz > beam.tgz.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: out/
+          if-no-files-found: error
+
+  github:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+      - name: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set --
+          case "$GITHUB_REF_NAME" in *-*) set -- --prerelease ;; esac
+          gh release create "$GITHUB_REF_NAME" beam.tgz beam.tgz.sha256 --verify-tag --generate-notes "$@"
+
+  npm:
+    needs: package
+    if: vars.NPM_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+      - name: hand to npm for approval
+        run: |
+          npm install -g npm@11.21.0
+          tag=latest
+          case "$GITHUB_REF_NAME" in *-*) tag=next ;; esac
+          npm stage publish ./beam.tgz --access public --tag "$tag"

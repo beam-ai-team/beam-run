@@ -1,8 +1,9 @@
 #!/bin/sh
 # beam launcher. `beam setup` copies this file to ~/.local/bin/beam.
 # Each host keeps a plugin version in its own folder and drops the old folder on
-# update, so this looks for the newest installed version on every run. It prints
-# nothing itself unless no version is installed.
+# update, so this looks for the newest installed version on every run. A copy somebody
+# installed with npm goes first: they update that one themselves. It prints nothing
+# itself unless no version is installed.
 
 scan() {
   # $1 = a host's plugin cache; the rest = version folders in it. Prints "version<TAB>folder".
@@ -61,6 +62,20 @@ newest() {
     }
     END { if (dir != "") print dir }'
 }
+
+from_npm() {
+  # Prints the program of `npm install -g @beam-ai/cli` when its command is on PATH. npm links the
+  # command to the program, so the link's target tells it from this launcher and from other programs.
+  rest="${PATH:-}:"
+  while [ -n "$rest" ]; do
+    dir="${rest%%:*}"; rest="${rest#*:}"
+    if [ -z "$dir" ] || [ ! -L "$dir/beam" ] || [ ! -x "$dir/beam" ]; then continue; fi
+    case "$(readlink "$dir/beam")" in */node_modules/@beam-ai/cli/bin/beam) printf '%s' "$dir/beam"; return ;; esac
+  done
+}
+
+npm_beam="$(from_npm)"
+if [ -n "$npm_beam" ]; then exec "$npm_beam" "$@"; fi
 
 beam_dir="$(installed | newest)"
 if [ -n "$beam_dir" ]; then exec "$beam_dir/bin/beam" "$@"; fi
