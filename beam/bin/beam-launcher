@@ -64,6 +64,8 @@ newest() {
 }
 
 from_npm() {
+  # npm's copy hands over to this launcher, and says where it is.
+  if [ -n "${BEAM_NPM_COPY:-}" ]; then scan "$BEAM_NPM_COPY" "$BEAM_NPM_COPY"; fi
   # npm links its command to the program, so the link's target tells it from this launcher and from
   # other programs.
   rest="${PATH:-}:"
@@ -72,8 +74,8 @@ from_npm() {
     if [ -z "$dir" ] || [ ! -L "$dir/beam" ]; then continue; fi
     link="$(readlink "$dir/beam")"
     case "$link" in */node_modules/@beam-ai/cli/bin/beam) ;; *) continue ;; esac
-    case "$link" in /*) ;; *) link="$(cd "$dir" && pwd -P)/$link" ;; esac
-    scan "${link%/bin/beam}" "${link%/bin/beam}"
+    copy="$(cd -P "$dir" && cd "${link%/bin/beam}" && pwd)" 2>/dev/null || continue
+    scan "$copy" "$copy"
   done
   # An agent may start Beam without npm's folder on PATH, so setup saved where its copy is.
   if [ -r "${HOME:-}/.config/beam/plugin-caches" ]; then
@@ -94,9 +96,11 @@ if [ "${1:-}" = --older-npm-copy ]; then
   exit 0
 fi
 
-if [ -n "$beam_dir" ]; then exec "$beam_dir/bin/beam" "$@"; fi
+if [ -n "$beam_dir" ]; then BEAM_LAUNCHED=1 exec "$beam_dir/bin/beam" "$@"; fi
 
-if command -v claude >/dev/null 2>&1; then
+if grep -q '/node_modules/@beam-ai/cli$' "${HOME:-}/.config/beam/plugin-caches" 2>/dev/null; then
+  how="The copy installed with npm is gone. Install it again in the Node version you use now, then run: beam setup"
+elif command -v claude >/dev/null 2>&1; then
   how="Install it with: claude plugin marketplace add beam-ai-team/beam-run && claude plugin install beam@beam-run"
 elif command -v codex >/dev/null 2>&1; then
   how="Install it with: codex plugin marketplace add beam-ai-team/beam-run && codex plugin add beam@beam-run"

@@ -64,6 +64,16 @@ plugin "$VERSION"
 if doctor "$npm_bin/beam" | grep -q "$older"; then fail "doctor calls an equal copy older"; fi
 plugin 99.0.0
 runs "$no_npm:$npm_bin" 99.0.0 "a newer plugin: the plugin's copy runs"
+[ "$(PATH="$npm_bin:$no_npm" beam --version)" = "beam 99.0.0" ] || fail "npm's older copy runs when its folder is first on PATH"
+[ "$("$npm_bin/beam" --version)" = "beam 99.0.0" ] || fail "npm's older copy runs when it is started by its full path"
+printf 'a b' > "$SCRATCH/in"
+# shellcheck disable=SC2016  # expanded by the stand-in, not here
+echo '#!/bin/sh
+for a in "$@"; do printf "[%s]" "$a"; done; cat; echo problem >&2; exit 42' > "$plugins/99.0.0/bin/beam"
+set +e; out="$("$npm_bin/beam" "two words" "" '*' < "$SCRATCH/in" 2>"$SCRATCH/err")"; rc=$?; set -e
+[ "$out/$rc/$(cat "$SCRATCH/err")" = "[two words][][*]a b/42/problem" ] || fail "changed on the way to the newer copy: $out/$rc"
+plugin 99.0.0
+ok "also when npm's folder is first on PATH"
 for copy in "$npm_bin/beam" "$plugins/99.0.0/bin/beam"; do
   doctor "$copy" | grep "$older" | grep -qF 'npm install -g @beam-ai/cli@latest' || fail "doctor of $copy does not say how to update npm's copy"
 done
@@ -78,6 +88,10 @@ runs "$no_npm:$npm_bin" 0.0.1 "it runs the plugin's copy"
 set +e; out="$(PATH="$no_npm:$npm_bin" "$npm_bin/beam" setup 2>&1 </dev/null)"; set -e
 runs "$no_npm:$npm_bin" "$VERSION" "setup by npm's full path, as the README says, replaces it"
 grep -qF 'npm prefix -g)/bin/beam" setup' "$ROOT/beam/README.md" || fail "the README does not say so"
+# The old plugin's setup can put it back. The next start of a copy that knows npm repairs that.
+printf '#!/bin/sh\n# beam launcher.\nexec "%s/0.0.1/bin/beam" "$@"\n' "$plugins" > "$cmd"
+"$plugins/0.0.1/bin/beam" mcp </dev/null >/dev/null 2>&1 || fail "beam mcp"
+runs "$no_npm:$npm_bin" "$VERSION" "a host that starts Beam replaces it too"
 
 say "another Node version"
 newer="$SCRATCH/newer"; mkdir "$newer"; tar -xzf "$tgz" -C "$newer"; echo 98.0.0 > "$newer/package/VERSION"
@@ -102,6 +116,11 @@ runs "$no_npm" 98.0.0 "the agent's entry works without npm's folder on PATH"
 say "npm's copy is removed"
 npm_remove "$SCRATCH/npm2"
 runs "$no_npm:$npm2_bin" 0.0.1 "the plugin's copy runs again"
+rm -rf "$plugins"
+if "$cmd" whoami >/dev/null 2>"$SCRATCH/err"; then fail "beam runs, but nothing is installed"; fi
+grep -q 'installed with npm is gone' "$SCRATCH/err" || fail "without a plugin, beam does not say what to do: $(cat "$SCRATCH/err")"
+ok "without a plugin, beam says what to do"
+plugin 0.0.1
 
 say "npm's own folder is ~/.local"
 rm "$cmd"; npm_add "$HOME/.local" "$tgz"
@@ -111,9 +130,17 @@ if printf '%s' "$out" | grep -q 'Left the beam command'; then fail "setup warns 
 "$plugins/0.0.1/bin/beam" setup >/dev/null 2>&1 </dev/null || :
 [ "$(readlink "$cmd")" = "$link" ] || fail "the plugin's setup replaced npm's own link"
 npm_add "$HOME/.local" "$tgz"
+"$cmd" uninstall >"$SCRATCH/said" 2>&1 </dev/null || fail "uninstall"
+[ "$(readlink "$cmd")" = "$link" ] || fail "beam uninstall took npm's link and left npm's copy"
+grep -qF 'npm uninstall -g @beam-ai/cli' "$SCRATCH/said" || fail "uninstall does not say how to remove npm's copy"
 ok "npm's own link stays"
 npm_remove "$HOME/.local"; npm_bin="$SCRATCH/npm/bin"
 npm_add "$SCRATCH/npm" "$tgz"
+
+say "a command that is a link to a link, as Yarn makes it"
+mkdir "$SCRATCH/yarn" "$SCRATCH/yarn/.bin"; ln -s ../../npm/lib/node_modules/@beam-ai/cli/bin/beam "$SCRATCH/yarn/.bin/beam"; ln -s .bin/beam "$SCRATCH/yarn/beam"
+[ "$("$SCRATCH/yarn/beam" --version)" = "beam $VERSION" ] || fail "beam does not start"
+ok "it starts"
 
 say "what the user wrote stays"
 rm -f "$cmd"; printf '#!/bin/sh\necho mine\n' > "$cmd"; chmod +x "$cmd"

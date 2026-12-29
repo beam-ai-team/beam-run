@@ -20,6 +20,9 @@ the plugin's older copy:
 - **Needs:** macOS or Linux, Python 3, and Node 22.18.0 or newer for Process Discovery.
 - **Update:** `npm install -g @beam-ai/cli@latest`
 - **Another Node version:** install it there again, then run `beam setup`.
+- **npm says `~/.local/bin/beam` already exists:** if its second line says `beam launcher`, it is
+  Beam's own. Add `--force` to the install command.
+- **Remove:** `beam uninstall`, then `npm uninstall -g @beam-ai/cli`.
 - **Help:** `beam --help`, or `beam doctor` when something doesn't work.
 
 To give Claude Code, Codex or Cursor Beam's playbooks as well, add the
