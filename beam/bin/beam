@@ -2709,7 +2709,8 @@ plugin_cache() {
 
 save_cache() {
   # Keep a cache the launcher would not look in by itself: the host may have the variable
-  # that names it while the user's terminal does not.
+  # that names it while the user's terminal does not. For npm's copy, whose folder is on the
+  # terminal's PATH but often not on the host's, this is the folder of the copy.
   if [ -z "$1" ] || [ "$1" = "$(resolved "$HOME/.claude/plugins/cache")" ] || [ "$1" = "$(resolved "$HOME/.codex/plugins/cache")" ]; then return 0; fi
   saved="$HOME/.config/beam/plugin-caches"
   if grep -Fqx -- "$1" "$saved" 2>/dev/null; then return 0; fi
@@ -2727,7 +2728,9 @@ command_link_target() {
 write_launcher() {
   here="$(script_dir)"
   [ -f "$here/beam-launcher" ] || return 1
-  if from="$(plugin_cache "$here/beam")"; then save_cache "$from" || return 1; fi
+  if from="$(plugin_cache "$here/beam")"; then save_cache "$from" || return 1
+  # Links resolved: a Node version manager may put a folder on PATH that is gone with the terminal.
+  elif npm_copy "$here/beam"; then save_cache "$(resolved "${here%/bin}")" || return 1; fi
   # The old link may lead to another host's cache; keep that one findable too.
   if target="$(command_link_target)" && from="$(plugin_cache "$target")"; then save_cache "$from" || return 1; fi
   launcher_tmp="$HOME/.local/bin/.beam.$$"
@@ -2745,10 +2748,11 @@ refresh_command() {
   # user's own script and a missing command stay as they are.
   [ -n "${HOME:-}" ] || return 0
   target="$(command_link_target)" || return 0
-  if plugin_cache "$target" && plugin_cache "$(script_dir)/beam"; then write_launcher || return 0; fi
+  if plugin_cache "$target" >/dev/null && installed_copy "$(script_dir)/beam"; then write_launcher || return 0; fi
 }
 
 npm_copy() { case "$1" in */node_modules/@beam-ai/cli/bin/beam) return 0 ;; *) return 1 ;; esac; }
+installed_copy() { plugin_cache "$1" >/dev/null || npm_copy "$1"; }  # by a host or npm, so not a checkout
 
 installed_line() {
   if npm_copy "$(script_dir)/beam"; then printf '  ✅ Beam CLI installed with npm\n'; else printf '  ✅ Plugin installed\n'; fi
@@ -2757,16 +2761,18 @@ installed_line() {
 install_command() {
   mkdir -p "$HOME/.local/bin"
   here="$(script_dir)"
-  if plugin_cache "$here/beam" >/dev/null; then
+  if npm_copy "$here/beam" && [ -e "$HOME/.local/bin/beam" ] && [ ! -L "$HOME/.local/bin/beam" ] && ! is_launcher "$HOME/.local/bin/beam"; then
+    printf 'Left %s as it is: Beam did not write it. If it runs instead of Beam, move it away.\n' "$HOME/.local/bin/beam" >&2
+    return 0
+  fi
+  if installed_copy "$here/beam"; then
     if target="$(command_link_target)" && [ -e "$target" ] && ! plugin_cache "$target" >/dev/null; then
+      # With ~/.local as npm's own folder this is the link npm made, and npm updates only its own link.
+      if [ "$(resolved "$(dirname "$target")")" = "$(resolved "$here")" ]; then return 0; fi
       printf 'Left the beam command as it is: it runs %s\n' "$target" >&2
       return 0
     fi
     if write_launcher 2>/dev/null; then return 0; fi
-  fi
-  if npm_copy "$here/beam" && [ -e "$HOME/.local/bin/beam" ] && [ ! -L "$HOME/.local/bin/beam" ] && ! is_launcher "$HOME/.local/bin/beam"; then
-    printf 'Left %s as it is: Beam did not write it. If it runs instead of Beam, move it away.\n' "$HOME/.local/bin/beam" >&2
-    return 0
   fi
   # From a checkout, the command follows it. (So does a copy that came without the launcher.)
   ln -sf "$here/beam" "$HOME/.local/bin/beam"
@@ -2780,8 +2786,10 @@ stable_command() {
   # update, so it is the launcher's, put in place when there is no beam command yet. A link to a
   # checkout stays the user's choice. Next to a script of their own, all that is left is this copy.
   here="$(script_dir)/beam"; beam_command="$HOME/.local/bin/beam"
-  if plugin_cache "$here" >/dev/null; then
-    if [ -e "$beam_command" ] || [ -L "$beam_command" ]; then refresh_command
+  if installed_copy "$here"; then
+    # A launcher a plugin wrote may be from before npm, or not know where this copy is.
+    if npm_copy "$here" && is_launcher "$beam_command"; then write_launcher || :
+    elif [ -e "$beam_command" ] || [ -L "$beam_command" ]; then refresh_command
     elif mkdir -p "$HOME/.local/bin"; then write_launcher || :; fi
     if is_launcher "$beam_command"; then printf '%s' "$beam_command"; return 0; fi
     if target="$(command_link_target)" && [ -x "$target" ] && [ -r "$(dirname "$target")/../VERSION" ] &&
@@ -2791,8 +2799,8 @@ stable_command() {
 }
 
 own_old_entry() {
-  # Succeeds when $1, the command of an entry, is in a copy of Beam that a host or the guide installed.
-  case "$1" in /*) plugin_cache "$1" >/dev/null || return 1 ;; *) return 1 ;; esac
+  # Succeeds when $1, the command of an entry, is in a copy of Beam that a host, npm or the guide installed.
+  case "$1" in /*) installed_copy "$1" || return 1 ;; *) return 1 ;; esac
   case "$1" in "$HOME/.cursor/plugins/cache/"*)  # Cursor names folders after its own id, so go by the plugin's name
     grep -q '"name": *"beam"' "${1%/bin/beam}/.cursor-plugin/plugin.json" 2>/dev/null || return 1 ;;
   esac
@@ -2946,7 +2954,10 @@ cmd_doctor() {
   fail=0
   printf 'Beam doctor — checking your setup:\n\n'
   printf '  [ok] beam CLI: %s (v%s)\n' "$0" "$VERSION"
-  if npm_copy "$(script_dir)/beam"; then printf '  [ok] installed with npm; it runs instead of a plugin'"'"'s copy in your terminal\n'; fi
+  if npm_copy "$(script_dir)/beam"; then printf '  [ok] installed with npm\n'; fi
+  if [ -f "$(script_dir)/beam-launcher" ] && older="$(sh "$(script_dir)/beam-launcher" --older-npm-copy 2>/dev/null)" && [ -n "$older" ]; then
+    printf '  [--] the copy from npm (%s) is older than the plugin'"'"'s (%s). Update it: npm install -g @beam-ai/cli@latest\n' "${older%% *}" "${older#* }"
+  fi
 
   bindir="$(cd "$(dirname "$0")" 2>/dev/null && pwd || printf '')"
   # The launcher runs this file by its full path; what has to be on PATH is the launcher.

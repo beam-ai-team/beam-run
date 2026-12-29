@@ -10,10 +10,18 @@ beam setup
 `beam setup` also installs Beam Process Discovery (`beam discovery`) and connects Beam in your
 browser. There is no API key to copy.
 
+If you already have the Beam plugin, run setup by its full path this once. `beam` may still start
+the plugin's older copy:
+
+```
+"$(npm prefix -g)/bin/beam" setup
+```
+
 - **Needs:** macOS or Linux, Python 3, and Node 22.18.0 or newer for Process Discovery.
 - **Update:** `npm install -g @beam-ai/cli@latest`
+- **Another Node version:** install it there again, then run `beam setup`.
 - **Help:** `beam --help`, or `beam doctor` when something doesn't work.
 
 To give Claude Code, Codex or Cursor Beam's playbooks as well, add the
 [Beam Run plugin](https://github.com/beam-ai-team/beam-run/blob/main/GETTING_STARTED.md). With both
-installed, the copy from npm is the one your terminal runs.
+installed, `beam` runs the newer of the two.

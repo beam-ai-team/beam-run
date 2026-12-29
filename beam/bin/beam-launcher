@@ -1,9 +1,9 @@
 #!/bin/sh
 # beam launcher. `beam setup` copies this file to ~/.local/bin/beam.
 # Each host keeps a plugin version in its own folder and drops the old folder on
-# update, so this looks for the newest installed version on every run. A copy somebody
-# installed with npm goes first: they update that one themselves. It prints nothing
-# itself unless no version is installed.
+# update, so this looks for the newest installed version on every run, a copy from
+# `npm install -g @beam-ai/cli` included. It prints nothing itself unless no version
+# is installed, or `beam doctor` asks it about npm's copy.
 
 scan() {
   # $1 = a host's plugin cache; the rest = version folders in it. Prints "version<TAB>folder".
@@ -64,20 +64,36 @@ newest() {
 }
 
 from_npm() {
-  # Prints the program of `npm install -g @beam-ai/cli` when its command is on PATH. npm links the
-  # command to the program, so the link's target tells it from this launcher and from other programs.
+  # npm links its command to the program, so the link's target tells it from this launcher and from
+  # other programs.
   rest="${PATH:-}:"
   while [ -n "$rest" ]; do
     dir="${rest%%:*}"; rest="${rest#*:}"
-    if [ -z "$dir" ] || [ ! -L "$dir/beam" ] || [ ! -x "$dir/beam" ]; then continue; fi
-    case "$(readlink "$dir/beam")" in */node_modules/@beam-ai/cli/bin/beam) printf '%s' "$dir/beam"; return ;; esac
+    if [ -z "$dir" ] || [ ! -L "$dir/beam" ]; then continue; fi
+    link="$(readlink "$dir/beam")"
+    case "$link" in */node_modules/@beam-ai/cli/bin/beam) ;; *) continue ;; esac
+    case "$link" in /*) ;; *) link="$(cd "$dir" && pwd -P)/$link" ;; esac
+    scan "${link%/bin/beam}" "${link%/bin/beam}"
   done
+  # An agent may start Beam without npm's folder on PATH, so setup saved where its copy is.
+  if [ -r "${HOME:-}/.config/beam/plugin-caches" ]; then
+    while IFS= read -r copy; do
+      case "$copy" in */node_modules/@beam-ai/cli) scan "$copy" "$copy" ;; esac
+    done < "$HOME/.config/beam/plugin-caches"
+  fi
 }
 
-npm_beam="$(from_npm)"
-if [ -n "$npm_beam" ]; then exec "$npm_beam" "$@"; fi
+# npm's copies go first, so of two equal versions npm's runs.
+beam_dir="$({ from_npm; installed; } | newest)"
 
-beam_dir="$(installed | newest)"
+if [ "${1:-}" = --older-npm-copy ]; then
+  # Prints npm's version and the plugin's when the plugin's is newer.
+  case "$beam_dir" in */node_modules/@beam-ai/cli) exit 0 ;; esac
+  npm_dir="$(from_npm | newest)"
+  if [ -n "$npm_dir" ]; then printf '%s %s\n' "$(cat "$npm_dir/VERSION")" "$(cat "$beam_dir/VERSION")"; fi
+  exit 0
+fi
+
 if [ -n "$beam_dir" ]; then exec "$beam_dir/bin/beam" "$@"; fi
 
 if command -v claude >/dev/null 2>&1; then
