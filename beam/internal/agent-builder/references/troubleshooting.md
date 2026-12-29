@@ -12,7 +12,7 @@ and makes it unparseable.
 
 | Symptom | Cause | Fix |
 |---------|-------|-----|
-| `Not signed in to Beam.` (`auth_error`, exit 3) | No API key in the environment or in `~/.config/beam/credentials`. | Run `beam login`; the user approves in the browser. **Never** ask them for a key. |
+| `Not signed in to Beam.` (`auth_error`, exit 3) | `beam` has no saved key for this session, and `BEAM_API_KEY` is not set. | Run `beam login`; the user approves in the browser. **Never** ask them for a key. |
 | `No Beam workspace selected.` (`validation_error`, exit 2) | A key resolved but no workspace is set. | Use explicit request context; otherwise ask once, then remember it with `beam workspace <id>`. Do not guess — the wrong workspace looks empty. |
 | `beam: command not found` | The CLI is not on PATH. | Run the plugin's `setup` skill, or `beam setup`. Open a new terminal afterwards. |
 | `bundled agent builder not found` | Plugin files are incomplete. | Reinstall the plugin, then `beam setup`. |

@@ -23,6 +23,8 @@ the plugin's older copy:
 - **npm says `~/.local/bin/beam` already exists:** if its second line says `beam launcher`, it is
   Beam's own. Add `--force` to the install command.
 - **Remove:** `beam uninstall`, then `npm uninstall -g @beam-ai/cli`.
+- **Keeping the plugin?** Run only `npm uninstall -g @beam-ai/cli`. If `beam` is then not found, run
+  the plugin's setup again.
 - **Help:** `beam --help`, or `beam doctor` when something doesn't work.
 
 To give Claude Code, Codex or Cursor Beam's playbooks as well, add the

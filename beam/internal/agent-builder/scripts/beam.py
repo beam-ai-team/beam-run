@@ -15,8 +15,8 @@ CREDENTIALS
 --------------------------------------------------------------------------
 Resolved automatically, first hit wins. There is no .env file:
 
-  BEAM_API_KEY        env var, else ~/.config/beam/credentials (from `beam login`)
-  BEAM_WORKSPACE_ID   env var, else ~/.config/beam/credentials
+  BEAM_API_KEY        env var; `beam` sets it from what `beam login` saved
+  BEAM_WORKSPACE_ID   env var; `beam` sets it to the workspace of this session
   BEAM_API_URL        env var, else https://api.beamstudio.ai. Loopback URLs
                       require BEAM_LOCAL_DEV=1 so a developer shell cannot
                       redirect a production plugin installation.
@@ -185,50 +185,23 @@ def _base_url():
     candidate = os.environ.get("BEAM_API_URL", "").strip()
     if _is_loopback_url(candidate) and not _local_development_enabled():
         return DEFAULT_API_URL
+    if candidate and not candidate.startswith("https://") and not _is_loopback_url(candidate):
+        raise BeamError("BEAM_API_URL must start with https://, or the API key would travel unencrypted.",
+                        code="validation_error", next_step="Correct BEAM_API_URL where it is set, or unset it.")
     return candidate or DEFAULT_API_URL
-
-
-def _creds_file_values():
-    """Read BEAM_* values from the `beam` CLI's credentials file, if present.
-
-    The CLI already stores the key and workspace after `beam login`; reading
-    them here means the agent never has to ask the user to paste an API key
-    into the chat (which the plugin's setup skill explicitly forbids).
-    Parsed line by line - the file is never sourced or executed.
-    """
-    if os.environ.get("BEAM_MANAGED_CONTEXT") == "1":
-        return {}
-    config_dir = _config_dir()
-    path = os.path.join(config_dir, "credentials")
-    values = {}
-    try:
-        with open(path) as handle:
-            for line in handle:
-                line = line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                name, _, value = line.partition("=")
-                values[name.strip()] = value.strip()
-    except OSError:
-        pass
-    return values
 
 
 def resolve_creds():
     """Return (api_key, workspace_id, base_url).
 
-    Resolution order, first hit wins:
-      1. environment variables (explicit caller intent)
-      2. ~/.config/beam/credentials, written by `beam login`
-      3. for the URL only: the public Beam API
+    They come from the environment, where `beam` puts those of the instance and workspace
+    this session uses. The URL defaults to the public Beam API.
 
     Never ask the user to paste an API key into the chat - if nothing resolves,
     the fix is `beam login`, which stores it once for the CLI and this script.
     """
-    stored = _creds_file_values()
-    api_key = os.environ.get("BEAM_API_KEY", "").strip() or stored.get("BEAM_API_KEY", "")
-    workspace_id = (os.environ.get("BEAM_WORKSPACE_ID", "").strip()
-                    or stored.get("BEAM_WORKSPACE_ID", ""))
+    api_key = os.environ.get("BEAM_API_KEY", "").strip()
+    workspace_id = os.environ.get("BEAM_WORKSPACE_ID", "").strip()
     base_url = _base_url()
 
     if not api_key:
@@ -1982,11 +1955,38 @@ def cmd_models(api, args):
                      "that is not in this list is not valid for this workspace.")}
 
 
-def _fetch_text(url, timeout=HTTP_TIMEOUT):
-    """GET a public text resource (no Beam credentials)."""
+def _docs_url(ref):
+    """The address of a page on the docs site, or None when *ref* leads anywhere else.
+
+    *ref* can come from a text an agent read, so it must not choose a file or another host.
+    """
+    try:
+        base = urllib.parse.urlsplit(DOCS_BASE_URL + "/")
+        url = urllib.parse.urlsplit(urllib.parse.urljoin(DOCS_BASE_URL + "/", ref.strip()))
+    except ValueError:
+        return None
+    if url[:2] != base[:2] or not (base.scheme == "https" or _is_loopback_url(DOCS_BASE_URL)):
+        return None
+    return urllib.parse.urlunsplit(url[:3] + ("", ""))
+
+
+class _StayOnDocs(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _docs_url(newurl):
+            raise BeamError(f"GET {req.full_url} redirects to another site.", code="api_error",
+                            next_step="Open the page in a browser.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _fetch_text(ref, timeout=HTTP_TIMEOUT):
+    """GET a page of the docs site (no Beam credentials)."""
+    url = _docs_url(ref)
+    if not url:
+        raise BeamError(f"{ref} is not a page on {DOCS_BASE_URL}.", code="validation_error",
+                        next_step="Find the page with: beam agent-builder docs <query>.")
     req = urllib.request.Request(url, headers={"User-Agent": "beam-run/agent-builder"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.build_opener(_StayOnDocs).open(req, timeout=timeout) as resp:
             return resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         raise BeamError(f"GET {url} failed ({exc.code}).", code="api_error",
@@ -2009,9 +2009,9 @@ def _docs_index():
     for line in text.splitlines():
         m = _DOCS_LINE.match(line.strip())
         if m:
-            url = m.group("url").strip()
-            if not url.startswith(("http://", "https://", "file://")):
-                url = DOCS_BASE_URL + "/" + url.lstrip("/")
+            url = _docs_url(m.group("url"))
+            if not url:
+                continue
             pages.append({"title": m.group("title").strip(), "url": url,
                           "description": (m.group("desc") or "").strip()})
     if not pages:
@@ -2047,8 +2047,7 @@ def cmd_docs(api, args):
               "pageCount": len(pages), "matches": matches}
     target = None
     if page_ref:
-        target = (page_ref if page_ref.startswith(("http://", "https://", "file://"))
-                  else DOCS_BASE_URL + "/" + page_ref.lstrip("/"))
+        target = _docs_url(page_ref) or page_ref  # _fetch_text says no to anything else
     elif matches and (len(matches) == 1 or matches[0]["score"] > matches[1]["score"]):
         target = matches[0]["url"]
     if target:
@@ -4935,8 +4934,8 @@ def build_parser():
         prog="beam.py",
         description="Beam Agent Builder CLI - build and deploy Beam AI agents.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="Credentials resolve from env vars, then ~/.config/beam/credentials "
-               "(written by `beam login`); BEAM_API_URL defaults to the public API. "
+        epilog="`beam` passes the credentials that `beam login` saved in env vars; "
+               "BEAM_API_URL defaults to the public API. "
                "There is no .env file. Every command prints JSON to stdout; errors "
                "carry a 'code' and usually a 'next'. Do not merge stderr into stdout "
                "with 2>&1 before parsing.",

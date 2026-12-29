@@ -57,7 +57,7 @@ block a publish.
 Search the live product docs and read a page. Needs no credentials. The index
 is `docs.beam.ai/llms.txt`; the page body is the Markdown the docs site
 publishes beside every page. The top match is fetched when it leads clearly;
-`--page` reads a specific one. `BEAM_DOCS_URL` overrides the docs host.
+`--page` reads a specific one, on the docs site only. `BEAM_DOCS_URL` overrides the docs host.
 ```bash
 beam agent-builder docs "loop node"
 beam agent-builder docs --page https://docs.beam.ai/03-running-operations/task-management/automation-modes/automation-modes

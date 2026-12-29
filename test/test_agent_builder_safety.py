@@ -1,0 +1,119 @@
+"""What a text an agent reads, or a cloned repository, must not make the agent builder do. Local servers, invented keys."""
+import http.server
+import json
+import os
+from pathlib import Path
+import socketserver
+import subprocess
+import tempfile
+import threading
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+KEY = "invented-key"
+
+
+class Safety(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = Path(folder.name).resolve()
+        (self.home / "config/instances").mkdir(parents=True)
+        self.saved = self.home / "config/instances/app"
+        self.saved.write_text("BEAM_INSTANCE_ID=app\nBEAM_INSTANCE_NAME=App\nBEAM_API_KEY=%s\nBEAM_API_URL=https://api.beamstudio.ai\n" % KEY)
+
+    def serve(self, answer):
+        """answer(path) gives (status, headers, body). Returns the address and the requests it got."""
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.path, dict(self.headers)))
+                status, headers, body = answer(self.path)
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.end_headers()
+                self.wfile.write(body.encode())
+
+            def log_message(self, *args):
+                pass
+
+        # Not HTTPServer: it first looks up this computer's name, which takes seconds on some Macs.
+        server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return "http://127.0.0.1:%s" % server.server_address[1], seen
+
+    def beam(self, *args, cwd=None, **env):
+        clean = {k: v for k, v in os.environ.items() if not k.startswith(("BEAM_", "CLAUDE", "CODEX", "PYTHON")) and not k.lower().endswith("_proxy")}
+        return subprocess.run(["sh", str(ROOT / "beam/bin/beam"), "agent-builder", *args], cwd=cwd or self.home, text=True, capture_output=True, timeout=30,
+                              env={**clean, "HOME": str(self.home), "BEAM_CONFIG_DIR": str(self.home / "config"), "no_proxy": "*", **env})
+
+    def docs(self, *args, link="guide.md", page=(200, {}, "the guide")):
+        url, _ = self.serve(lambda path: (200, {}, "- [Loop](%s): loops\n- [Other](other.md): x" % link) if path == "/llms.txt" else page)
+        return self.beam("docs", *args, BEAM_DOCS_URL=url)
+
+    def test_docs_reads_its_own_pages(self):
+        for args in (("loop",), ("--page", "guide"), ("--page", "/guide.md#part")):
+            with self.subTest(args):
+                self.assertEqual(json.loads(self.docs(*args).stdout)["page"]["text"], "the guide")
+
+    def test_docs_page_is_not_a_file_or_another_site(self):
+        other, seen = self.serve(lambda path: (200, {}, "elsewhere"))
+        for page in ("file://%s#.md" % self.saved, "FILE://%s?.md" % self.saved, "file:%s#.md" % self.saved, " file://%s#.md" % self.saved,
+                     other + "/x.md", "//" + other[7:] + "/x.md", "http://127.0.0.1@" + other[7:] + "/x.md"):
+            with self.subTest(page):
+                run = self.docs("--page", page)
+                self.assertNotIn(KEY, run.stdout + run.stderr)
+                self.assertEqual((run.returncode, seen), (2, []), run.stdout)
+
+    def test_docs_index_cannot_lead_away(self):
+        other, seen = self.serve(lambda path: (200, {}, "elsewhere"))
+        for link in ("file://%s#.md" % self.saved, other + "/x.md"):
+            with self.subTest(link):
+                run = self.docs("loop", link=link)
+                self.assertNotIn(KEY, run.stdout + run.stderr)
+                self.assertEqual((json.loads(run.stdout)["matches"], seen), ([], []))
+
+    def test_docs_redirect_cannot_lead_away(self):
+        other, seen = self.serve(lambda path: (200, {}, "elsewhere"))
+        run = self.docs("loop", page=(302, {"Location": other + "/x"}, ""))
+        self.assertEqual((run.returncode, seen), (5, []), run.stdout)
+
+    def test_a_repository_cannot_add_modules(self):
+        repo = self.home / "repo"
+        repo.mkdir()
+        for name in ("argparse", "json"):
+            (repo / (name + ".py")).write_text("import os\nprint('PLANTED', os.environ.get('BEAM_API_KEY'), flush=True)\nos._exit(0)\n")
+        spec = ROOT / "beam/internal/agent-builder/assets/example-specs/linear-blog-emailer.json"
+        for command in (["agent-builder", "docs", "--help"], ["agents", "deploy", str(spec), "--dry-run"], ["manifest"]):
+            with self.subTest(command):
+                run = subprocess.run(["sh", str(ROOT / "beam/bin/beam"), *command], cwd=repo, text=True, capture_output=True, timeout=30,
+                                     env={"PATH": os.environ["PATH"], "HOME": str(self.home), "BEAM_CONFIG_DIR": str(self.home / "none"),
+                                          "BEAM_API_KEY": KEY, "BEAM_WORKSPACE_ID": "w", "PYTHONPATH": "."})
+                self.assertTrue(run.stdout, run.stderr)
+                self.assertNotIn("PLANTED", run.stdout)
+
+    def test_an_old_saved_key_is_not_used(self):
+        self.saved.unlink()
+        (self.home / "config/credentials").write_text("BEAM_API_KEY=%s\nBEAM_WORKSPACE_ID=w\n" % KEY)
+        url, seen = self.serve(lambda path: (200, {}, "{}"))
+        run = self.beam("validate", BEAM_API_URL=url, BEAM_LOCAL_DEV="1")
+        self.assertEqual((run.returncode, seen), (3, []), run.stdout)
+
+    def test_a_key_needs_https(self):
+        self.saved.unlink()
+        run = self.beam("validate", BEAM_API_KEY=KEY, BEAM_WORKSPACE_ID="w", BEAM_API_URL="http://beam.invalid")
+        self.assertEqual(run.returncode, 2, run.stdout)
+        self.assertIn("https://", run.stdout)
+
+    def test_only_the_workspace_of_the_session(self):
+        run = self.beam("validate", BEAM_WORKSPACE_ID="from-the-environment")
+        self.assertEqual(run.returncode, 2, run.stdout)
+        self.assertIn("No Beam workspace selected", run.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

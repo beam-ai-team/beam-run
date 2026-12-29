@@ -1,6 +1,6 @@
 {
   "name": "@beam-ai/cli",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "The beam command: use Beam agents, tasks and workspaces from your terminal or coding agent",
   "homepage": "https://github.com/beam-ai-team/beam-run#readme",
   "bugs": "https://github.com/beam-ai-team/beam-run/issues",

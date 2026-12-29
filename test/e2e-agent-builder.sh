@@ -26,7 +26,7 @@ ok()    { pass=$((pass+1)); printf '  ok   %s\n' "$1"; }
 bad()   { fail=$((fail+1)); printf '  FAIL %s\n' "$1"; }
 group() { printf '\n=== %s ===\n' "$1"; }
 
-cleanup() { rm -rf "$WORK"; }
+cleanup() { [ -z "${DOCS_PID:-}" ] || kill "$DOCS_PID" 2>/dev/null; rm -rf "$WORK"; }
 trap cleanup EXIT INT TERM
 mkdir -p "$WORK"
 
@@ -384,13 +384,23 @@ PY
 group "live docs and model catalog (offline)"
 # `docs` needs no Beam credentials and reads the index the docs site publishes.
 # The fixture stands in for docs.beam.ai so this stays deterministic offline.
+# TCPServer, as HTTPServer first looks up this computer's name, which takes seconds on some Macs.
+python3 -I -c 'import functools, http.server, socketserver, sys
+class Quiet(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *args): pass
+server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=sys.argv[1]))
+print(server.server_address[1], flush=True); server.serve_forever()' "$ROOT/test/fixtures/docs" > "$WORK/docs-port" &
+DOCS_PID=$!
+tries=0; until [ -s "$WORK/docs-port" ] || [ "$tries" -ge 120 ]; do tries=$((tries+1)); sleep 0.25; done
+[ -s "$WORK/docs-port" ] || bad "the local docs server did not start"
+DOCS="http://127.0.0.1:$(cat "$WORK/docs-port")"; export no_proxy=127.0.0.1
 OUT="$(env -u BEAM_API_KEY -u BEAM_WORKSPACE_ID BEAM_CONFIG_DIR="$WORK/empty" \
-  BEAM_DOCS_URL="file://$ROOT/test/fixtures/docs" "$BEAM" agent-builder docs "loop node" 2>/dev/null)"; rc=$?
+  BEAM_DOCS_URL="$DOCS" "$BEAM" agent-builder docs "loop node" 2>/dev/null)"; rc=$?
 [ "$rc" -eq 0 ] && ok "docs works without credentials" || bad "docs failed offline (rc=$rc): $OUT"
 printf '%s' "$OUT" | grep -q '"title": "Loop Nodes"' && ok "docs matches the loop-node page" || bad "docs missed the loop-node page"
 printf '%s' "$OUT" | grep -q 'iterationCount or linkedVariableId' && ok "docs returns the page body" || bad "docs did not fetch the page"
 OUT="$(env -u BEAM_API_KEY -u BEAM_WORKSPACE_ID BEAM_CONFIG_DIR="$WORK/empty" \
-  BEAM_DOCS_URL="file://$ROOT/test/fixtures/docs" "$BEAM" agent-builder docs 2>/dev/null)"; rc=$?
+  BEAM_DOCS_URL="$DOCS" "$BEAM" agent-builder docs 2>/dev/null)"; rc=$?
 [ "$rc" -eq 2 ] && [ "$(printf '%s' "$OUT" | code_of)" = "validation_error" ] \
   && ok "docs without a query is a validation error" || bad "docs without a query: rc=$rc"
 # `models` is a workspace read: no key -> auth_error naming beam login, never a guess.
@@ -416,7 +426,7 @@ mkdir -p "$WORK/two/instances"
 printf 'BEAM_INSTANCE_ID=one\nBEAM_INSTANCE_NAME=One\n' > "$WORK/two/instances/one"
 printf 'BEAM_INSTANCE_ID=two\nBEAM_INSTANCE_NAME=Two\n' > "$WORK/two/instances/two"
 OUT="$(env -u BEAM_API_KEY -u BEAM_WORKSPACE_ID BEAM_CONFIG_DIR="$WORK/two" \
-  BEAM_DOCS_URL="file://$ROOT/test/fixtures/docs" "$BEAM" agent-builder docs "loop node" 2>/dev/null)"; rc=$?
+  BEAM_DOCS_URL="$DOCS" "$BEAM" agent-builder docs "loop node" 2>/dev/null)"; rc=$?
 [ "$rc" -eq 0 ] && printf '%s' "$OUT" | grep -q '"title": "Loop Nodes"' \
   && ok "agent-builder docs works with two instances and no checkout" || bad "agent-builder docs still gated on checkout (rc=$rc)"
 # The shell gate reports on stderr in the CLI's {"error":{"code":...}} shape.
