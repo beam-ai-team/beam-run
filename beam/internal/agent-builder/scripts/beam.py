@@ -267,6 +267,21 @@ def _record_managed_http_status(status):
             stream.write(str(status))
 
 
+class KeepCredentialsAtSameAddress(urllib.request.HTTPRedirectHandler):
+    """urllib drops unredirected headers at every redirect. At the same address they are still needed."""
+
+    def redirect_request(self, req, *args):
+        new = super().redirect_request(req, *args)
+        if new is not None and urllib.parse.urlsplit(new.full_url)[:2] == urllib.parse.urlsplit(req.full_url)[:2]:
+            for name, value in req.unredirected_hdrs.items():
+                if not name.lower().startswith("content-"):  # of a body the new request does not have
+                    new.add_unredirected_header(name, value)
+        return new
+
+
+urllib.request.install_opener(urllib.request.build_opener(KeepCredentialsAtSameAddress))
+
+
 def _http(method, url, headers, body=None, params=None, timeout=HTTP_TIMEOUT):
     """Perform an HTTP request; return parsed JSON (or {} when the body is empty)."""
     if params:

@@ -56,6 +56,26 @@ class Redirects(unittest.TestCase):
         self.assertIn(KEY, self.beam[0])
         self.assertNotIn(KEY, "".join(self.elsewhere))
 
+    def test_same_address_keeps_the_key(self):
+        seen = []
+
+        class Beam(Quiet):
+            def do_GET(self):
+                if self.path == "/a":
+                    self.send_response(307)
+                    self.send_header("Location", "/a/")
+                    self.end_headers()
+                    return
+                seen.append(self.headers.get("x-api-key"))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+        url = self.serve(Beam) + "/a"
+        self.load("beam/bin/mcp_proxy.py").request_json(url, KEY)
+        self.load("beam/internal/agent-builder/scripts/beam.py")._http("GET", url, {"x-api-key": KEY})
+        self.assertEqual(seen, [KEY, KEY])
+
     def test_mcp_bridge(self):
         with tempfile.TemporaryDirectory() as config:
             for folder, name, extra in (("instances", "t", "BEAM_API_KEY=%s\nBEAM_API_URL=%s\nBEAM_MCP_URL=%s/mcp\n" % (KEY, self.url, self.url)),

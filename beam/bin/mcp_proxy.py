@@ -154,6 +154,21 @@ def parse_body(raw, content_type):
         return None
 
 
+class KeepCredentialsAtSameAddress(urllib.request.HTTPRedirectHandler):
+    """urllib drops unredirected headers at every redirect. At the same address they are still needed."""
+
+    def redirect_request(self, req, *args):
+        new = super().redirect_request(req, *args)
+        if new is not None and urllib.parse.urlsplit(new.full_url)[:2] == urllib.parse.urlsplit(req.full_url)[:2]:
+            for name, value in req.unredirected_hdrs.items():
+                if not name.lower().startswith("content-"):  # of a body the new request does not have
+                    new.add_unredirected_header(name, value)
+        return new
+
+
+urllib.request.install_opener(urllib.request.build_opener(KeepCredentialsAtSameAddress))
+
+
 def add_credentials(req, headers):
     # urllib repeats ordinary headers at the address a redirect names, also on another host.
     for name, value in headers.items():
