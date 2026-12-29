@@ -3,8 +3,8 @@ import http.server
 import json
 import os
 from pathlib import Path
+import socketserver
 import subprocess
-import sys
 import tempfile
 import threading
 import unittest
@@ -39,7 +39,8 @@ class Safety(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        # Not HTTPServer: it first looks up this computer's name, which takes seconds on some Macs.
+        server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)

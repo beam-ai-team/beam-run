@@ -384,13 +384,15 @@ PY
 group "live docs and model catalog (offline)"
 # `docs` needs no Beam credentials and reads the index the docs site publishes.
 # The fixture stands in for docs.beam.ai so this stays deterministic offline.
-python3 -I -c 'import functools, http.server, sys
+# TCPServer, as HTTPServer first looks up this computer's name, which takes seconds on some Macs.
+python3 -I -c 'import functools, http.server, socketserver, sys
 class Quiet(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *args): pass
-server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=sys.argv[1]))
+server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=sys.argv[1]))
 print(server.server_address[1], flush=True); server.serve_forever()' "$ROOT/test/fixtures/docs" > "$WORK/docs-port" &
 DOCS_PID=$!
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -s "$WORK/docs-port" ] && break; sleep 0.25; done
+tries=0; until [ -s "$WORK/docs-port" ] || [ "$tries" -ge 120 ]; do tries=$((tries+1)); sleep 0.25; done
+[ -s "$WORK/docs-port" ] || bad "the local docs server did not start"
 DOCS="http://127.0.0.1:$(cat "$WORK/docs-port")"; export no_proxy=127.0.0.1
 OUT="$(env -u BEAM_API_KEY -u BEAM_WORKSPACE_ID BEAM_CONFIG_DIR="$WORK/empty" \
   BEAM_DOCS_URL="$DOCS" "$BEAM" agent-builder docs "loop node" 2>/dev/null)"; rc=$?
