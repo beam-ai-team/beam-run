@@ -169,7 +169,13 @@ class KeepCredentialsAtSameAddress(urllib.request.HTTPRedirectHandler):
 urllib.request.install_opener(urllib.request.build_opener(KeepCredentialsAtSameAddress))
 
 
+class AddressIsNotHttps(Exception):
+    pass
+
+
 def add_credentials(req, headers):
+    if not req.full_url.lower().startswith("https://") and not _is_loopback_url(req.full_url):
+        raise AddressIsNotHttps(req.full_url)
     # urllib repeats ordinary headers at the address a redirect names, also on another host.
     for name, value in headers.items():
         req.add_unredirected_header(name, value)

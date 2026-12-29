@@ -4,6 +4,8 @@ A host supplies `BEAM_MANAGED_CONTEXT=1`, `BEAM_API_KEY`, `BEAM_API_URL`,
 `BEAM_WORKSPACE_ID`, and `BEAM_SESSION_ID` for one admitted command. The host
 must authenticate the caller, enforce workspace membership, validate operation
 arguments, park required approvals, and reconcile ambiguous mutations before retry.
+`BEAM_API_URL` must start with `https://`. Commands that would send the key to any other address,
+an internal one included, exit 2. Only localhost with `BEAM_LOCAL_DEV=1` is excepted.
 
 A draft test can return `confirmation_required` with the actions and accounts
 it would use. Ask for explicit permission for that input. Pass `confirmationToken`

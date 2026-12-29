@@ -185,7 +185,7 @@ def _base_url():
     candidate = os.environ.get("BEAM_API_URL", "").strip()
     if _is_loopback_url(candidate) and not _local_development_enabled():
         return DEFAULT_API_URL
-    if candidate and not candidate.startswith("https://") and not _is_loopback_url(candidate):
+    if candidate and not candidate.lower().startswith("https://") and not _is_loopback_url(candidate):
         raise BeamError("BEAM_API_URL must start with https://, or the API key would travel unencrypted.",
                         code="validation_error", next_step="Correct BEAM_API_URL where it is set, or unset it.")
     return candidate or DEFAULT_API_URL
