@@ -130,17 +130,21 @@ incomplete, but `publish` and every `--publish` path refuse to publish until
 
 ## Create & deploy
 
-### `deploy <specFile> [--agent-id ID] [--publish] [--dry-run]`
+### `deploy <specFile> [--agent-id ID] [--publish --confirm ID] [--dry-run]`
 The main command. Creates or updates the agent, attaches every integration in
 the spec, re-links downstream params, and verifies — in one call. **Deploys as
 a draft** unless `--publish` is given. `--publish` runs `readiness` after all
 nodes and integrations are saved, and blocks publication if any required field
-or graph contract is incomplete.
+or graph contract is incomplete. Every `--publish` needs the user's yes and then
+`--confirm` with the agent's ID, or `--confirm publish` for a new agent.
+
+An update keeps the approval a step has when the spec leaves out
+`requires_consent`. Only an explicit `false` turns it off, and `steps` says so.
 ```bash
 beam agent-builder deploy spec.json                  # create, draft
 beam agent-builder deploy spec.json --agent-id ID    # update existing
 beam agent-builder deploy spec.json --dry-run        # show payload only
-beam agent-builder deploy spec.json --publish        # create + go live
+beam agent-builder deploy spec.json --publish --confirm publish   # create + go live
 ```
 → `{"agentId", "graphId", "published", "verificationPassed", "steps": [...], "note"}`.
 
@@ -158,12 +162,12 @@ beam agent-builder create spec.json
 ```
 → `{"agentId", "agentName", "draftGraphId", "activeGraphId"}`.
 
-### `publish <graphId> --agent-id <agentId>`
+### `publish <graphId> --agent-id <agentId> --confirm <graphId>`
 Publish a draft graph — makes the agent live. Only run this when the user
 explicitly asked to publish. The agent ID is required so the CLI can evaluate
 the current draft before performing the live action.
 ```bash
-beam agent-builder publish GRAPH_ID --agent-id AGENT_ID
+beam agent-builder publish GRAPH_ID --agent-id AGENT_ID --confirm GRAPH_ID
 ```
 
 ---
@@ -172,7 +176,7 @@ beam agent-builder publish GRAPH_ID --agent-id AGENT_ID
 
 Each prefers a dedicated endpoint — faster and safer than a full redeploy.
 
-### `update-node-prompt <agentId> <nodeId> <promptFile> [--publish]`
+### `update-node-prompt <agentId> <nodeId> <promptFile> [--publish --confirm AGENT_ID]`
 Replace a node's prompt. `promptFile` is a text/markdown file. Fetches the node,
 sets the prompt, updates it, and **re-reads to confirm it persisted** — it fails
 loudly rather than reporting a false success. Returns `verified: true`.
@@ -202,7 +206,7 @@ the node to verify that the setting persisted.
 beam agent-builder update-node-consent AGENT_ID NODE_ID true
 ```
 
-### `update-node-params <agentId> <nodeId> [--input-params-file F] [--output-params-file F] [--publish]`
+### `update-node-params <agentId> <nodeId> [--input-params-file F] [--output-params-file F] [--publish --confirm AGENT_ID]`
 Replace a node's input and/or output params. Each file is a JSON array of param
 objects (camelCase: `paramName`, `fillType`, `dataType`, …).
 ```bash
@@ -217,14 +221,14 @@ from `get-node` (`childEdges[].id`).
 beam agent-builder update-edge EDGE_ID --agent-id AGENT_ID --condition "score is above 80"
 ```
 
-### `update-metadata <agentId> [--name] [--description] [--personality] [--restrictions] [--prompts-file F] [--publish]`
+### `update-metadata <agentId> [--name] [--description] [--personality] [--restrictions] [--prompts-file F] [--publish --confirm AGENT_ID]`
 Change agent-level metadata without touching nodes. Only the flags you pass are
 changed.
 ```bash
 beam agent-builder update-metadata AGENT_ID --name "New Name"
 ```
 
-### `add-node <agentId> <nodeFile> [--source-node-id ID] [--target-node-id ID] [--integration-file F] [--publish]`
+### `add-node <agentId> <nodeFile> [--source-node-id ID] [--target-node-id ID] [--integration-file F] [--publish --confirm AGENT_ID]`
 Add one node. `nodeFile` is a single node spec (same shape as a `nodes[]` entry).
 `--source-node-id` wires an edge into the new node; `--target-node-id` wires one
 out. `--integration-file` attaches an integration after adding.
@@ -232,11 +236,11 @@ out. `--integration-file` attaches an integration after adding.
 beam agent-builder add-node AGENT_ID node.json --source-node-id SRC --target-node-id TGT
 ```
 
-### `remove-node <agentId> <nodeId> [--rewire-to ID] [--publish]`
+### `remove-node <agentId> <nodeId> --confirm <nodeId> [--rewire-to ID] [--publish]`
 Remove a node. By default its parents are rewired to its children; with
 `--rewire-to` they are pointed at the given node instead.
 ```bash
-beam agent-builder remove-node AGENT_ID NODE_ID
+beam agent-builder remove-node AGENT_ID NODE_ID --confirm NODE_ID
 ```
 
 ### `attach-tool <agentId> <graphId> <nodeId> <toolConfigFile> [--objective TEXT]`
@@ -286,10 +290,10 @@ is read-only and returns `ready`, every criterion, failures, and warnings.
 beam agent-builder validate-trigger AGENT_ID ENTRY_NODE_ID
 ```
 
-### `delete-trigger <triggerId>`
+### `delete-trigger <triggerId> --confirm <triggerId>`
 Delete a trigger.
 
-### `toggle-trigger <triggerId>`
+### `toggle-trigger <triggerId> --confirm <triggerId>`
 Activate or deactivate a trigger.
 
 ### `create-webhook <agentId> [--entry-node-id ID]`
@@ -306,7 +310,7 @@ Validate that the webhook is persisted, enabled, HTTPS-scoped to the agent, and
 beam agent-builder validate-webhook AGENT_ID --entry-node-id ENTRY_NODE_ID
 ```
 
-### `delete-webhook <agentId>`
+### `delete-webhook <agentId> --confirm <agentId>`
 Remove an agent's webhook.
 
 ---

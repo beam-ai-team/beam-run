@@ -26,8 +26,9 @@ class Safety(unittest.TestCase):
         self.saved.write_text("BEAM_INSTANCE_ID=app\nBEAM_INSTANCE_NAME=App\nBEAM_API_KEY=%s\nBEAM_API_URL=https://api.beamstudio.ai\n" % KEY)
 
     def serve(self, answer):
-        """answer(path) gives (status, headers, body). Returns the address and the requests it got."""
-        seen = []
+        """answer(path) gives (status, headers, body). Returns the address and the requests it got. self.writes has what changes something."""
+        seen, writes = [], []
+        self.writes = writes
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
@@ -39,6 +40,14 @@ class Safety(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(body.encode())
 
+            def write(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                if self.path != "/auth/access-token":
+                    writes.append((self.command, self.path, json.loads(body or "null")))
+                self.do_GET()
+
+            do_POST = do_PUT = do_PATCH = do_DELETE = write
+
             def log_message(self, *args):
                 pass
 
@@ -49,9 +58,9 @@ class Safety(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return "http://127.0.0.1:%s" % server.server_address[1], seen
 
-    def beam(self, *args, cwd=None, **env):
+    def beam(self, *args, cwd=None, program="agent-builder", **env):
         clean = {k: v for k, v in os.environ.items() if not k.startswith(("BEAM_", "CLAUDE", "CODEX", "PYTHON")) and not k.lower().endswith("_proxy")}
-        return subprocess.run(["sh", str(ROOT / "beam/bin/beam"), "agent-builder", *args], cwd=cwd or self.home, text=True, capture_output=True, timeout=30,
+        return subprocess.run(["sh", str(ROOT / "beam/bin/beam"), program, *args], cwd=cwd or self.home, text=True, capture_output=True, timeout=30,
                               env={**clean, "HOME": str(self.home), "BEAM_CONFIG_DIR": str(self.home / "config"), "no_proxy": "*", **env})
 
     def docs(self, *args, link="guide.md", page=(200, {}, "the guide")):
@@ -201,6 +210,112 @@ class Safety(unittest.TestCase):
         run = self.beam("validate", BEAM_WORKSPACE_ID="from-the-environment")
         self.assertEqual(run.returncode, 2, run.stdout)
         self.assertIn("No Beam workspace selected", run.stdout)
+
+    def local(self, *args, answers=None, program="agent-builder"):
+        """Run a command signed in to a local server. Gives the run, its answer, and every request."""
+        self.saved.unlink(missing_ok=True)
+        url, seen = self.serve(lambda path: (200, {}, json.dumps({"/auth/access-token": {"idToken": "t"}, **(answers or {})}.get(path.split("?")[0], {}))))
+        run = self.beam(*args, BEAM_API_KEY=KEY, BEAM_WORKSPACE_ID="w", BEAM_API_URL=url, BEAM_LOCAL_DEV="1", program=program)
+        return run, seen
+
+    def file(self, content, name="input.json"):
+        path = self.home / name
+        path.write_text(json.dumps(content))
+        return str(path)
+
+    def test_an_id_cannot_reach_another_operation(self):
+        bad = "agent/a?x="
+        commands = [["get-node", "agent", one] for one in ("a/b", "../agent/a", "a?b=c", "a#b", "..", "a b", "a%2fb", "", "a\nb")]
+        commands += [["get-graph", bad], ["toggle-trigger", bad, "--confirm", bad], ["delete-webhook", bad, "--confirm", bad],
+                     ["publish", bad, "--agent-id", "agent", "--confirm", bad], ["publish", "graph", "--agent-id", bad, "--confirm", "graph"]]
+        for command in commands:
+            with self.subTest(command):
+                run, seen = self.local(*command)
+                self.assertEqual((run.returncode, seen), (2, []), run.stdout + run.stderr)
+
+    def test_an_id_from_a_file_cannot_either(self):
+        node = self.file({"id": "../../agent/a?x=", "toolConfiguration": {"toolFunctionName": "t"}})
+        run, seen = self.local("update-node", "agent", "graph", node)
+        self.assertEqual((run.returncode, [path for path, _ in seen]), (2, ["/auth/access-token"]), run.stdout + run.stderr)
+
+    def test_a_change_that_goes_live_or_deletes_needs_its_id_again(self):
+        text = self.home / "prompt.md"
+        text.write_text("Do it.")
+        spec = str(ROOT / "beam/internal/agent-builder/assets/example-specs/linear-blog-emailer.json")
+        for expected, command in (
+                ("graph", ["publish", "graph", "--agent-id", "agent"]), ("node", ["remove-node", "agent", "node"]),
+                ("node", ["remove-node", "agent", "node", "--publish"]), ("trigger", ["delete-trigger", "trigger"]),
+                ("trigger", ["toggle-trigger", "trigger"]), ("agent", ["delete-webhook", "agent"]),
+                ("publish", ["deploy", spec, "--publish"]), ("agent", ["deploy", spec, "--agent-id", "agent", "--publish"]),
+                ("agent", ["update-node-prompt", "agent", "node", str(text), "--publish"]),
+                ("agent", ["update-node-params", "agent", "node", "--publish"]),
+                ("agent", ["update-metadata", "agent", "--name", "x", "--publish"]),
+                ("agent", ["add-node", "agent", self.file({}), "--publish"])):
+            for extra in ([], ["--confirm", "yes"]):
+                with self.subTest(command + extra):
+                    run, seen = self.local(*command, *extra)
+                    self.assertEqual((run.returncode, seen), (2, []), run.stdout + run.stderr)
+                    self.assertIn("confirmation_required", run.stdout)
+                    self.assertIn("--confirm " + expected, run.stdout)
+
+    def test_a_confirmed_change_is_made(self):
+        for method, path, command in (("DELETE", "/agent-trigger/one", ["delete-trigger", "one", "--confirm", "one"]),
+                                      ("PATCH", "/agent-trigger/one/toggle-deactivation", ["toggle-trigger", "one", "--confirm", "one"]),
+                                      ("DELETE", "/agent/webhook", ["delete-webhook", "agent", "--confirm", "agent"])):
+            with self.subTest(command):
+                run, _ = self.local(*command)
+                self.assertEqual((run.returncode, [w[:2] for w in self.writes]), (0, [(method, path)]), run.stdout + run.stderr)
+
+    def test_publishing_a_graph_needs_its_id_again(self):
+        for args in (["graph"], ["graph", "--confirm"], ["graph", "--confirm", "other"], ["a/b", "--confirm", "a/b"], ["graph", "--yes"]):
+            with self.subTest(args):
+                run, seen = self.local("publish", *args, program="agents")
+                self.assertEqual((run.returncode, seen), (2, []), run.stdout + run.stderr)
+        run, _ = self.local("publish", "graph", "--confirm", "graph", program="agents")
+        self.assertEqual((run.returncode, [w[:2] for w in self.writes]), (0, [("PATCH", "/agent-graphs/graph/publish")]), run.stdout + run.stderr)
+
+    def update(self, steps, integrations):
+        """Dry-run an update. steps: (objective, tool, asks for approval now)."""
+        def saved(name, objective, **more):
+            return {"id": name, "objective": objective, "nodeType": "executionNode", **more}
+        graph = {"graph": {"nodes": [saved("e", "Start", isEntryNode=True)] + [
+            saved("n%d" % i, objective, toolConfiguration={"id": "t%d" % i, "toolFunctionName": tool, "requiresConsent": asks})
+            for i, (objective, tool, asks) in enumerate(steps)]}}
+        spec = {"agentName": "A", "agentDescription": "d", "nodes": [
+            {"key": "entry", "name": "Entry", "objective": "Start", "is_entry": True, "edges": [{"target": "k0"}]}] + [
+            {"key": "k%d" % i, "name": "Step %d" % i, "objective": objective, "edges": [{"target": "k%d" % (i + 1)}] if i + 1 < len(integrations) else []}
+            for i, (objective, _, _) in enumerate(integrations)],
+            "integrations": [{"node_key": "k%d" % i, "tool_function_name": tool, "tool_name": "T", **more}
+                             for i, (_, tool, more) in enumerate(integrations)]}
+        run, _ = self.local("deploy", self.file(spec), "--agent-id", "agent", "--dry-run", answers={"/agent-graphs/agent": graph})
+        self.assertEqual((run.returncode, self.writes), (0, []), run.stdout + run.stderr)
+        result = json.loads(run.stdout)
+        return [i.get("requires_consent") for i in result["integrationsToAttach"]], json.dumps(result.get("steps"))
+
+    def test_an_update_keeps_an_approval_the_spec_leaves_out(self):
+        now = [("Send it", "Mail_Send", True), ("File it", "Mail_Send", False)]
+        kept, steps = self.update(now, [("Send it", "Mail_Send", {}), ("File it", "Mail_Send", {})])
+        self.assertEqual(kept, [True, None])
+        self.assertIn("Still ask a person first: Send it", steps)
+        self.assertEqual(self.update(now, [("Send it", "Other_Send", {})])[0], [True])
+        self.assertEqual(self.update(now, [("Send the reworded mail", "Mail_Send", {})])[0], [True])
+
+    def test_an_update_that_turns_an_approval_off_says_so(self):
+        now = [("Send it", "Mail_Send", True)]
+        kept, steps = self.update(now, [("Send it", "Mail_Send", {"requires_consent": False})])
+        self.assertEqual(kept, [False])
+        self.assertIn("No longer ask a person first: Send it", steps)
+
+    def test_a_step_change_keeps_an_approval_the_file_leaves_out(self):
+        saved = {"/agent-graphs/agent/nodes/node": {"id": "node", "toolConfiguration": {"requiresConsent": True}}}
+        for more, expected in (({}, True), ({"requiresConsent": None}, True), ({"requiresConsent": False}, False)):
+            tool = {"toolFunctionName": "Mail_Send", "toolName": "Mail", "inputParams": [], **more}
+            for command in (["attach-tool", "agent", "graph", "node", self.file(tool, "tool.json")],
+                            ["update-node", "agent", "graph", self.file({"id": "node", "objective": "o", "toolConfiguration": tool})]):
+                with self.subTest(command=command[0], more=more):
+                    run, _ = self.local(*command, answers=saved)
+                    self.assertTrue(self.writes, run.stdout + run.stderr)
+                    self.assertIs(self.writes[0][2]["node"]["toolConfiguration"].get("requiresConsent"), expected)
 
 
 if __name__ == "__main__":

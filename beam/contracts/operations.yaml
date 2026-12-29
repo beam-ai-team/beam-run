@@ -197,11 +197,11 @@ operations:
     status: ready
     notes: "Lint and run with --dry-run --summary first. With --agent-id it rewrites the whole graph: include every node to keep; node ids change and an existing trigger is deleted. Stays a draft unless --publish is passed, which needs graph.publish's confirmation. Returns a readiness report; resolve every failure before testing or publishing."
   graph.publish:
-    execution: {"inputSchema":{"type":"object","properties":{"graphId":{"type":"string","maxLength":200000},"agentId":{"type":"string","maxLength":200000}},"required":["graphId","agentId"],"additionalProperties":false},"commands":[[{"literal":"agent-builder"},{"literal":"publish"},{"field":"graphId","kind":"value"},{"literal":"--agent-id"},{"field":"agentId","kind":"value"}]]}
+    execution: {"inputSchema":{"type":"object","properties":{"graphId":{"type":"string","maxLength":200000},"agentId":{"type":"string","maxLength":200000}},"required":["graphId","agentId"],"additionalProperties":false},"commands":[[{"literal":"agent-builder"},{"literal":"publish"},{"field":"graphId","kind":"value"},{"literal":"--agent-id"},{"field":"agentId","kind":"value"},{"literal":"--confirm"},{"field":"graphId","kind":"value"}]]}
     safety: external-effect
     confirmation: explicit-publish-intent
     mcp: null
-    cli: beam agent-builder publish <graphId> --agent-id <agentId>
+    cli: beam agent-builder publish <graphId> --agent-id <agentId> --confirm <graphId>
     postRead: graph.get
     status: ready
     notes: "Makes the draft live. After graph.readiness passes, show the exact draft and live effect and wait for confirmation, even if the initial request explicitly asked to publish. A yes to that concrete proposal authorizes this publication only; a no leaves the draft unpublished."
@@ -237,11 +237,11 @@ operations:
     status: ready
     notes: "Rewrites the graph: node ids change and an existing trigger is deleted. Re-read nodes afterwards and re-create the trigger."
   graph.remove-node:
-    execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"nodeId":{"type":"string","maxLength":200000}},"required":["agentId","nodeId"],"additionalProperties":false},"commands":[[{"literal":"agent-builder"},{"literal":"remove-node"},{"field":"agentId","kind":"value"},{"field":"nodeId","kind":"value"}]]}
+    execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"nodeId":{"type":"string","maxLength":200000}},"required":["agentId","nodeId"],"additionalProperties":false},"commands":[[{"literal":"agent-builder"},{"literal":"remove-node"},{"field":"agentId","kind":"value"},{"field":"nodeId","kind":"value"},{"literal":"--confirm"},{"field":"nodeId","kind":"value"}]]}
     safety: destructive-write
     confirmation: explicit
     mcp: null
-    cli: beam agent-builder remove-node <agentId> <nodeId>
+    cli: beam agent-builder remove-node <agentId> <nodeId> --confirm <nodeId>
     postRead: graph.readiness
     status: ready
     notes: "Rewrites the graph: node ids change and an existing trigger is deleted. Re-read nodes afterwards."
@@ -341,20 +341,20 @@ operations:
     postRead: graph.trigger-readiness
     status: ready
   graph.toggle-trigger:
-    execution: {"inputSchema":{"type":"object","properties":{"triggerId":{"type":"string","maxLength":200000}},"required":["triggerId"],"additionalProperties":false},"commands":[[{"literal":"agent-builder"},{"literal":"toggle-trigger"},{"field":"triggerId","kind":"value"}]]}
+    execution: {"inputSchema":{"type":"object","properties":{"triggerId":{"type":"string","maxLength":200000}},"required":["triggerId"],"additionalProperties":false},"commands":[[{"literal":"agent-builder"},{"literal":"toggle-trigger"},{"field":"triggerId","kind":"value"},{"literal":"--confirm"},{"field":"triggerId","kind":"value"}]]}
     safety: external-effect
     confirmation: explicit
     mcp: null
-    cli: beam agent-builder toggle-trigger <triggerId>
+    cli: beam agent-builder toggle-trigger <triggerId> --confirm <triggerId>
     postRead: graph.triggers
     status: ready
     notes: "Switching a trigger on makes the agent start runs on its own; say which way it is switching."
   graph.delete-trigger:
-    execution: {"inputSchema":{"type":"object","properties":{"triggerId":{"type":"string","maxLength":200000}},"required":["triggerId"],"additionalProperties":false},"commands":[[{"literal":"agent-builder"},{"literal":"delete-trigger"},{"field":"triggerId","kind":"value"}]]}
+    execution: {"inputSchema":{"type":"object","properties":{"triggerId":{"type":"string","maxLength":200000}},"required":["triggerId"],"additionalProperties":false},"commands":[[{"literal":"agent-builder"},{"literal":"delete-trigger"},{"field":"triggerId","kind":"value"},{"literal":"--confirm"},{"field":"triggerId","kind":"value"}]]}
     safety: destructive-write
     confirmation: always
     mcp: null
-    cli: beam agent-builder delete-trigger <triggerId>
+    cli: beam agent-builder delete-trigger <triggerId> --confirm <triggerId>
     postRead: graph.triggers
     status: ready
   graph.create-webhook:
@@ -367,11 +367,11 @@ operations:
     status: ready
     notes: "Anyone with the URL can start runs; treat it as a secret."
   graph.delete-webhook:
-    execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000}},"required":["agentId"],"additionalProperties":false},"commands":[[{"literal":"agent-builder"},{"literal":"delete-webhook"},{"field":"agentId","kind":"value"}]]}
+    execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000}},"required":["agentId"],"additionalProperties":false},"commands":[[{"literal":"agent-builder"},{"literal":"delete-webhook"},{"field":"agentId","kind":"value"},{"literal":"--confirm"},{"field":"agentId","kind":"value"}]]}
     safety: destructive-write
     confirmation: always
     mcp: null
-    cli: beam agent-builder delete-webhook <agentId>
+    cli: beam agent-builder delete-webhook <agentId> --confirm <agentId>
     postRead: graph.webhook
     status: ready
   graph.webhook-readiness:

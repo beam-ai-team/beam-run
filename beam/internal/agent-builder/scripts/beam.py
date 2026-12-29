@@ -255,8 +255,26 @@ class KeepCredentialsAtSameAddress(urllib.request.HTTPRedirectHandler):
 urllib.request.install_opener(urllib.request.build_opener(KeepCredentialsAtSameAddress))
 
 
+_ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*")
+_ID_ARGUMENTS = ("agent_id", "graph_id", "node_id", "node_ids", "edge_id", "trigger_id", "entry_node_id", "source_node_id",
+                 "target_node_id", "rewire_to", "integration_id", "node", "tool", "trigger", "connection", "task")
+
+
+def _check_ids(args):
+    """An id becomes part of an address, so one with a slash or a question mark would reach another operation."""
+    for name in _ID_ARGUMENTS:
+        value = getattr(args, name, None)
+        for one in value if isinstance(value, list) else [value]:
+            if one is not None and not _ID.fullmatch(one):
+                raise BeamError(f"{one!r} is not an id.", code="validation_error",
+                                next_step="Ids have only letters, digits, - and _. Copy it from the command that lists it.")
+
+
 def _http(method, url, headers, body=None, params=None, timeout=HTTP_TIMEOUT):
     """Perform an HTTP request; return parsed JSON (or {} when the body is empty)."""
+    path = urllib.parse.urlsplit(url)
+    if path.query or path.fragment or re.search(r"[^A-Za-z0-9_/.~-]|/\.{1,2}(/|$)", path.path):
+        raise BeamError("An id in this request has characters that no id has. This request was not sent.", code="validation_error")
     if params:
         query = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
         url = url + ("&" if "?" in url else "?") + query
@@ -1753,6 +1771,39 @@ def _check_consent(agent_id, graph_id, node_id, expected, saved_node):
                       f"update-node-consent {agent_id} {node_id} {str(expected).lower()}. Verify before continuing.")
 
 
+def _keep_approvals(integrations, spec, existing):
+    """An update that leaves requires_consent out keeps the approval its step has now.
+
+    The update rewrites the graph under new node ids, so a step is recognised by its objective or, when
+    that was reworded, by its tool. Returns what was kept and what the spec turns off, by objective.
+    """
+    nodes = [n for n in (existing.get("graph") or {}).get("nodes") or [] if n.get("toolConfiguration")]
+    by_objective, by_tool = {}, {}
+    for node in nodes:
+        asks = node["toolConfiguration"].get("requiresConsent") is True
+        for index, name in ((by_objective, (node.get("objective") or "").strip()),
+                            (by_tool, node["toolConfiguration"].get("toolFunctionName"))):
+            if name:
+                index[name] = index.get(name, False) or asks
+    spec_objectives = {n["key"]: (n.get("objective") or "").strip() for n in spec["nodes"]}
+    kept, turned_off = [], []
+    for integ in integrations:
+        objective = spec_objectives.get(integ.get("node_key"), "")
+        if not by_objective.get(objective, by_tool.get(integ.get("tool_function_name"), False)):
+            continue
+        if "requires_consent" not in integ:
+            integ["requires_consent"] = True
+            kept.append(objective)
+        elif not integ["requires_consent"]:
+            turned_off.append(objective)
+    return {"kept": kept, "turnedOff": turned_off}
+
+
+def _saved_approval(api, agent_id, node_id):
+    node = api.get(f"/agent-graphs/{agent_id}/nodes/{node_id}")
+    return (node.get("toolConfiguration") or {}).get("requiresConsent") is True
+
+
 def do_verify(api, agent_id, node_list=None, *, consent=None, graph_id=None):
     """Verify every input param across the graph is wired: linked params have a
     source, and static params have a non-empty value.
@@ -2279,6 +2330,14 @@ def cmd_deploy(api, args):
     if args.agent_id:
         existing = api.get(f"/agent-graphs/{args.agent_id}")
         payload = build_payload_update(spec_no_integ, existing, integ_outputs)
+        approvals = _keep_approvals(integrations, spec, existing)
+        if approvals["kept"]:
+            steps.append({"step": "approvals", "status": "ok",
+                          "detail": "Still ask a person first: " + "; ".join(approvals["kept"])})
+        if approvals["turnedOff"]:
+            steps.append({"step": "approvals", "status": "warning",
+                          "detail": "The spec says requires_consent false. No longer ask a person first: "
+                                    + "; ".join(approvals["turnedOff"])})
     else:
         payload = build_payload(spec_no_integ, integ_outputs)
 
@@ -2288,11 +2347,12 @@ def cmd_deploy(api, args):
                 "integrationCount": len(integrations),
                 "nodes": _payload_summary(payload),
                 "integrationsToAttach": [i.get("node_key") for i in integrations],
+                "steps": steps,
                 "note": "Counts only. Re-run without --summary for the full payload."}
     if args.dry_run:
         return {"dryRun": True, "nodeCount": len(payload["nodes"]),
                 "integrationCount": len(integrations), "payload": payload,
-                "integrationsToAttach": integrations,
+                "integrationsToAttach": integrations, "steps": steps,
                 "note": ("'payload' is POSTed to create the agent. Integration "
                          "tool configs are NOT inside it by design - after "
                          "creation each 'integrationsToAttach' entry is PATCHed "
@@ -2509,7 +2569,8 @@ def cmd_deploy(api, args):
 def _deploy_result(agent_id, graph_id, published, verified, steps):
     note = ("Agent is LIVE (published)." if published else
             "Agent saved as a DRAFT - it is NOT live. "
-            "Ask the user before publishing; publish with: beam.py publish " + str(graph_id))
+            "Ask the user before publishing; publish with: beam agent-builder publish "
+            f"{graph_id} --agent-id {agent_id} --confirm {graph_id}")
     return {"agentId": agent_id, "graphId": graph_id, "published": published,
             "verificationPassed": verified, "steps": steps, "note": note}
 
@@ -2526,6 +2587,8 @@ def cmd_publish(api, args):
 
 def cmd_attach_tool(api, args):
     tc = _read_json_file(args.toolconfig_file, "Tool-config file")
+    if tc.get("requiresConsent") is None and _saved_approval(api, args.agent_id, args.node_id):
+        tc["requiresConsent"] = True
     node_payload = {
         "id": args.node_id,
         "objective": args.objective or "",
@@ -2602,6 +2665,10 @@ def cmd_update_node(api, args):
     if isinstance(node_obj, dict) and node_obj.get("nodeType") == "loopingNode":
         _check_loop_run_settings(node_obj.get("objective") or node_obj.get("id"),
                                  node_obj.get("nodeConfigurations") or {})
+    if isinstance(node_obj, dict) and node_obj.get("toolConfiguration") and node_obj.get("id"):
+        if (node_obj["toolConfiguration"].get("requiresConsent") is None
+                and _saved_approval(api, args.agent_id, node_obj["id"])):
+            node_obj["toolConfiguration"]["requiresConsent"] = True
     data = api.patch_with_body("/agent-graphs/update-node", {
         "agentId": args.agent_id, "graphId": args.graph_id, "node": node_obj})
     tc = (node_obj.get("toolConfiguration") or {}) if isinstance(node_obj, dict) else {}
@@ -5205,6 +5272,9 @@ def build_parser():
     s.add_argument("--trigger")
     s.add_argument("--mode", choices=["live", "test"])
 
+    for name, command in sub.choices.items():
+        if name in _CONFIRM or any(action.dest == "publish" for action in command._actions):
+            command.add_argument("--confirm", metavar="ID", help="Repeat the id, after the user has said yes.")
     return p
 
 
@@ -5384,6 +5454,34 @@ COMMANDS = {
 }
 
 
+# What each of these does, and the argument whose value --confirm has to repeat.
+_CONFIRM = {
+    "publish": ("graph_id", "Publishing makes this draft live"),
+    "remove-node": ("node_id", "This removes the step and any trigger the agent has"),
+    "delete-trigger": ("trigger_id", "This deletes the trigger"),
+    "toggle-trigger": ("trigger_id", "This turns the trigger on or off. When on, the agent starts runs by itself"),
+    "delete-webhook": ("agent_id", "This deletes the webhook. Its URL stops working"),
+}
+
+
+def _check_confirmed(args):
+    if getattr(args, "dry_run", False):
+        return
+    if args.command in _CONFIRM:
+        name, effect = _CONFIRM[args.command]
+        expected = getattr(args, name)
+    elif getattr(args, "publish", False):
+        expected, effect = args.agent_id or "publish", "--publish makes the change live at once"
+    else:
+        return
+    if getattr(args, "publish", False) and args.command in _CONFIRM:
+        effect += ", and --publish makes that live at once"
+    if args.confirm != expected:
+        raise BeamError(f"{effect}. Nothing was changed.", code="confirmation_required",
+                        next_step="Show the user what will change and get an explicit yes. "
+                                  f"Then repeat the command with --confirm {expected}")
+
+
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -5393,6 +5491,8 @@ def main(argv=None):
 
     handler = COMMANDS[args.command]
     try:
+        _check_ids(args)
+        _check_confirmed(args)
         # A new-agent `deploy --dry-run` builds purely locally and does not need
         # credentials.  An update dry-run (`--agent-id`) must first read the
         # current graph in order to merge and verify the proposed patch, so it

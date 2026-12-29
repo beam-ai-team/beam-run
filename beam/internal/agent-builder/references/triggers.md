@@ -160,7 +160,7 @@ To let an external system start the agent over HTTP:
 ```bash
 beam agent-builder create-webhook <agentId> --entry-node-id <entryNodeId>
 beam agent-builder get-webhook <agentId>
-beam agent-builder delete-webhook <agentId>
+beam agent-builder delete-webhook <agentId> --confirm <agentId>
 ```
 
 `create-webhook` and `get-webhook` return a `webhookUrl` field — the URL
@@ -198,8 +198,8 @@ Condition operators: `is`, `is_not`, `contain`, `does_not_contain`, `any`,
 |--------|---------|
 | List an agent's triggers | `get-triggers <agentId> <entryNodeId>` |
 | Update config / frequency | `update-trigger <triggerId> trigger.json` |
-| Turn a trigger off / on (flips `isDeactivated`) | `toggle-trigger <triggerId>` |
-| Delete | `delete-trigger <triggerId>` |
+| Turn a trigger off / on (flips `isDeactivated`) | `toggle-trigger <triggerId> --confirm <triggerId>` |
+| Delete | `delete-trigger <triggerId> --confirm <triggerId>` |
 
 For `update-trigger`, the JSON file **must include `title`** (the API rejects an
 update without it) plus any of `agentId`, `prompt`, `configuration`, `timezone`,
