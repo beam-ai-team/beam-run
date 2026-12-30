@@ -1718,12 +1718,15 @@ revoke_connected() {
 }
 
 revoke_key() {
-  # $1 = API origin, $2 = key. A key that is already gone counts as done.
+  # $1 = API origin, $2 = key. A key that is already gone counts as done. REVOKED is empty if nobody knows.
   REVOKED=0
   if _http_send POST "$1/auth/cli/revoke" "" -H "x-api-key: $2" >/dev/null; then rc=0; else rc=$?; fi
   # 401 = Beam doesn't know the key any more. Any other refusal leaves it working.
   if [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ]; then REVOKED=1
-  else printf "Beam did not confirm that it deleted the key, so it is gone only from this computer and may still work. Delete the key named 'Beam Run · …' under API keys in Beam.\n" >&2; fi
+  else
+    [ "$rc" -ne 5 ] || REVOKED=""
+    printf "Beam did not confirm that it deleted the key, so it is gone only from this computer and may still work. Delete the key named 'Beam Run · …' under API keys in Beam.\n" >&2
+  fi
 }
 
 cmd_logout() {
@@ -1739,7 +1742,8 @@ cmd_logout() {
     revoke_connected "$(profile_file "$out")"
     rm -f "$(profile_file "$out")" "${PENDING_DIR:?}/${out:?}"
     [ "$out" != "$(file_value "$SESSION_FILE" BEAM_INSTANCE_ID 2>/dev/null || true)" ] || rm -f "$SESSION_FILE"
-    printf '{"ok":true,"loggedOut":true,"instanceId":"%s","revoked":%s}\n' "$out" "$(if [ "$REVOKED" = 1 ]; then printf true; else printf false; fi)"
+    case "$REVOKED" in 1) said=true ;; 0) said=false ;; *) said=null ;; esac
+    printf '{"ok":true,"loggedOut":true,"instanceId":"%s","revoked":%s}\n' "$out" "$said"
   elif [ -f "$LEGACY_CREDS_FILE" ]; then
     rm -f "$LEGACY_CREDS_FILE"
     printf '{"ok":true,"loggedOut":true}\n'
@@ -3087,7 +3091,7 @@ mcp_handshake() {
   [ "$rc" -eq 0 ] || return 5
   # A rejected key is always reported as auth text in the body. Anything else
   # that comes back as JSON-RPC means the key was accepted — including a tool's
-  # own error (some Beam tools are broken server-side; that is not an auth fault).
+  # own error, which is not an auth fault.
   case "$out" in
     *"Invalid API key"*|*"Authentication required"*|*Unauthorized*) return 3 ;;
     *'"jsonrpc"'*|*'"result"'*) return 0 ;;

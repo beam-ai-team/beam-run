@@ -280,14 +280,19 @@ def _check_ids(args):
 
 
 # What this command has changed in Beam so far. An error that comes later has to say so: to run the command again would do it twice.
-_DONE = {"saved": False, "published": False, "sending": False, "ids": {}}
+# sending: the address of a change on its way. lost: of one whose answer never came.
+_DONE = {"saved": False, "published": False, "sending": None, "lost": None, "ids": {}}
 _NEVER_SENT = (ConnectionRefusedError, socket.gaierror, ssl.SSLCertVerificationError)
 
 
 def _unknown(method, path, why):
     """A change whose answer is lost. Beam may have made it, so this never says that it didn't."""
-    _DONE["sending"] = False
+    _DONE.update(sending=None, lost=path)
     return BeamError(f"{method} {path}: {why}. It is unknown if Beam made this change.", code="network_error", extra={"outcome": "unknown"})
+
+
+def _publishes(path):
+    return bool(re.fullmatch(r"/agent-graphs/[^/]+/publish", path or ""))
 
 
 def _note_change(path, answer):
@@ -296,7 +301,7 @@ def _note_change(path, answer):
     found = {"agentId": answer.get("agentId"), "graphId": answer.get("draftGraphId")}
     if path == "/agent-trigger":
         found["triggerId"] = answer.get("id")
-    if re.fullmatch(r"/agent-graphs/[^/]+/publish", path):
+    if _publishes(path):
         _DONE["published"] = True
         found["graphId"] = path.split("/")[2]
     _DONE["ids"].update({k: v for k, v in found.items() if v})
@@ -322,7 +327,7 @@ def _http(method, url, headers, body=None, params=None, timeout=HTTP_TIMEOUT):
         req.add_unredirected_header(name, value)
     path = path.path
     try:
-        _DONE["sending"] = changes
+        _DONE["sending"] = path if changes else None
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             _record_managed_http_status(resp.status)
             text = resp.read().decode("utf-8", errors="replace")
@@ -333,7 +338,7 @@ def _http(method, url, headers, body=None, params=None, timeout=HTTP_TIMEOUT):
         raise BeamError(f"{method} {path}: the answer is not from Beam's API.", code="network_error",
                         next_step="A proxy or a sign-in page of your network may have answered. Run `beam doctor`.") from None
     except urllib.error.HTTPError as exc:
-        _DONE["sending"] = False
+        _DONE["sending"] = None
         _record_managed_http_status(exc.code)
         detail = ""
         try:
@@ -362,13 +367,13 @@ def _http(method, url, headers, body=None, params=None, timeout=HTTP_TIMEOUT):
         reason = getattr(exc, "reason", None) or str(exc) or type(exc).__name__
         if changes and not isinstance(reason, _NEVER_SENT):
             raise _unknown(method, path, f"no answer came back ({reason})") from exc
-        _DONE["sending"] = False
+        _DONE["sending"] = None
         raise BeamError(
             f"{method} {url} failed: cannot reach the Beam API ({reason})." + (" This change was not sent." if changes else ""),
             code="network_error",
             next_step="Check your connection and BEAM_API_URL, then run `beam doctor`.",
         ) from exc
-    _DONE["sending"] = False
+    _DONE["sending"] = None
     if changes:
         _note_change(path, answer)
     return answer
@@ -5020,6 +5025,9 @@ def _mirror_live_to_draft(api, agent_id, live_node, live_tool, tool_id, connecti
         _write_connection(api, agent_id, draft, draft_node["id"], draft_tool_id, "integrationProviderId",
                           connection_id)
     except BeamError as exc:
+        if (exc.extra or {}).get("outcome") == "unknown":
+            reverts.update(draftUpdated=None, nextPublishReverts=None, warning="It is unknown if the draft has the new connection. If not, the next publish reverts this change. "
+                           f"Look with beam connections summary {agent_id} before you publish.")
         return {**reverts, "draftError": str(exc)}
     return result
 
@@ -5946,13 +5954,15 @@ def _tell_what_was_done(payload, args):
     unknown = payload.get("outcome") == "unknown"
     if not unknown and not _DONE["saved"]:
         return
+    lost = (_DONE["lost"] or _DONE["sending"]) if unknown else None
+    # null: nobody knows. false is only for what surely did not happen.
+    payload["saved"] = _DONE["saved"] or None
+    payload["published"] = None if _publishes(lost) else _DONE["published"]
     known = {name: getattr(args, field, None) for name, field in (("agentId", "agent_id"), ("graphId", "graph_id"), ("nodeId", "node_id"), ("triggerId", "trigger_id"))}
     for name, value in {**known, **_DONE["ids"]}.items():
         if isinstance(value, str) and value:
             payload.setdefault(name, value)
     if _DONE["saved"]:
-        payload["saved"] = True
-        payload["published"] = _DONE["published"]
         payload["error"] += f" What this command did before that is saved{' and live' if _DONE['published'] else ''}."
     if not payload.get("next") or payload.get("code") in ("network_error", "auth_error", "api_error") and args.command not in ("agent-first-test", "connections-set"):
         agent = payload.get("agentId")

@@ -234,10 +234,10 @@ class Commands(StandIn):
                 self.assertTrue(self.said(self.nothing_happens(line.split(), 2))["message"])
 
     def test_logout_signs_out_the_instance_it_names(self):
-        url, seen = self.serve(lambda path: (403, {}, "{}") if self.refuses_to_delete else (200, {}, "{}"))
+        url, seen = self.serve(lambda path: (self.refusal, {}, "{}") if self.refuses_to_delete else (200, {}, "{}"))
         folder = self.home / "config/instances"
-        def run(*args, session="s", refuses=False):
-            self.refuses_to_delete = refuses
+        def run(*args, session="s", refuses=False, code=403):
+            self.refuses_to_delete, self.refusal = refuses, code
             seen.clear()
             for name in ("app", "staging"):
                 (folder / name).write_text("BEAM_INSTANCE_ID=%s\nBEAM_INSTANCE_NAME=Beam %s\nBEAM_API_KEY=key-%s\nBEAM_API_URL=%s\nBEAM_CONNECT=1\n" % (name, name.title(), name, url))
@@ -258,6 +258,9 @@ class Commands(StandIn):
         done = run("staging", refuses=True)[3]
         self.assertIs(json.loads(done.stdout)["revoked"], False)
         self.assertIn("may still work", done.stderr)
+        done = run("staging", refuses=True, code=503)[3]
+        self.assertIsNone(json.loads(done.stdout)["revoked"])
+        self.assertIn("may still work", done.stderr)
 
     def test_an_id_with_a_slash_calls_nothing(self):
         for line in ("agents get a/b", "agents tools a/tools", "tasks get a/b", "tasks delete a/b --confirm a/b", "tasks approve t a/b --confirm a/b", "views export a/b",
@@ -277,9 +280,6 @@ class Commands(StandIn):
                 run = self.answering()("create", "a1", text, program="tasks")
                 self.assertEqual((run.returncode, [w[2]["taskQuery"]["query"] for w in self.writes]), (0, [text]), run.stderr)
 
-
-if __name__ == "__main__":
-    unittest.main()
     def test_a_computer_that_cannot_run_ps(self):
         """A sandbox can forbid it, and a small Linux has none or a simpler one."""
         tools = Path(self.path_without_python())
@@ -292,3 +292,6 @@ if __name__ == "__main__":
                 run = self.beam(program="--version", PATH=str(tools))
                 self.assertEqual((run.returncode, run.stdout[:5], run.stderr), (0, "beam ", ""))
 
+
+if __name__ == "__main__":
+    unittest.main()

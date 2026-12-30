@@ -1041,6 +1041,30 @@ class Safety(StandIn):
         url, _ = self.serve(answer)
         return lambda *args: self.beam(*args, BEAM_API_KEY=KEY, BEAM_WORKSPACE_ID="w", BEAM_API_URL=url, BEAM_LOCAL_DEV="1")
 
+    def test_a_lost_answer_is_null_and_never_false(self):
+        spec, prompt = self.file(self.spec(("k", "Send", "Send it", {})), "spec.json"), self.home / "prompt.md"
+        prompt.write_text("Do it.")
+        edge = {"sourceAgentGraphNodeId": "e", "targetAgentGraphNodeId": "n", "condition": ""}
+        entry = {"id": "e", "objective": "Start", "nodeType": "entryNode", "isEntryNode": True, "childEdges": [edge]}
+        step = {**self.STEP, "parentEdges": [edge], "toolConfiguration": {**self.STEP["toolConfiguration"], "toolFunctionName": "Mail_Send", "prompt": "Do it."}}
+        answers = self.graphs([], [entry, step])
+        answers["/agent-graphs/complete"] = {"agentId": "agent", "draftGraphId": "graph"}
+        publish = "/agent-graphs/graph/publish"
+        for command, first, saved in ((["deploy", spec, "--publish", "--confirm", "publish"], "/agent-graphs/complete", True), (["update-metadata", "agent", "--name", "x", "--publish", "--confirm", "agent"], "/agent-graphs/agent", True),
+                                      (["update-node-prompt", "agent", "n", str(prompt), "--publish", "--confirm", "agent"], "/agent-graphs/update-node", True), (["publish", "graph", "--agent-id", "agent", "--confirm", "graph"], None, None)):
+            for kind in ({"drop": [publish]}, {"status": [(publish, 503, "", 1)]}, {"status": [(publish, 200, "<html>", 1)]}):
+                with self.subTest(command=command[0], kind=kind):
+                    beam = self.answering(answers=answers, **kind)
+                    run = beam(*command)
+                    answer = json.loads(run.stdout)
+                    self.assertEqual([w[1] for w in self.writes][-1:], [publish], run.stdout)
+                    self.assertEqual((run.returncode, answer["outcome"], answer["saved"], answer["published"]), (5, "unknown", saved, None), run.stdout)
+            if first:
+                with self.subTest(command=command[0], lost="the first change"):
+                    run = self.answering(answers=answers, drop=[first])(*command)
+                    answer = json.loads(run.stdout)
+                    self.assertEqual((run.returncode, answer["outcome"], answer["saved"], answer["published"], len(self.writes)), (5, "unknown", None, False, 1), run.stdout)
+
     def test_a_renamed_step_keeps_its_account_and_inputs(self):
         def mail(one, objective, **more):
             return {"id": one, "objective": objective, "nodeType": "executionNode", "toolConfiguration": {
