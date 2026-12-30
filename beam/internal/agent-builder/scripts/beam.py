@@ -2932,8 +2932,14 @@ _BOOKKEEPING = {"createdAt", "updatedAt", "xCoordinate", "yCoordinate", "isEdite
 # What gets a new id in each version, and the field that says what it is. Any other id, such as an account's, is compared.
 _OWN_IDS = {"inputParams": "paramName", "outputParams": "paramName", "childEdges": "targetAgentGraphNodeId", "toolConfiguration": "toolFunctionName",
             "agentGraphNodeTools": "toolFunctionName", "agentGraphNodeMcpIntegrations": "integrationId", "tools": "toolId"}
+# The lists that Beam can give in any order. In every other one the order counts: of a step's routes, the first that fits is taken.
+_ANY_ORDER = {"inputParams", "outputParams", "agentGraphNodeTools", "agentGraphNodeMcpIntegrations", "tools"}
 _FIELD_NAMES = {"childEdges": "routes", "agentGraphNodeMcpIntegrations": "MCP tools", "agentGraphNodeTools": "tools", "toolFunctionName": "tool",
                 "integrationProviderId": "account", "inputParams": "inputs", "outputParams": "outputs"}
+
+
+def _as_text(value):
+    return json.dumps(value, sort_keys=True)
 
 
 def _comparable(nodes):
@@ -2960,7 +2966,7 @@ def _comparable(nodes):
             return {k: v for k, v in fields.items() if v not in (None, "", [], {})}
         if isinstance(value, list):
             values = [plain(v, key) for v in value]
-            return sorted(values, key=lambda v: json.dumps(v, sort_keys=True)) if all(isinstance(v, dict) for v in values) else values
+            return sorted(values, key=_as_text) if key in _ANY_ORDER else values
         return names.get(value, value) if isinstance(value, str) and (key.endswith(("Id", "Ids")) or _is_uuid(value)) else value
 
     return {name: plain({k: v for k, v in node.items() if k != "id"}) for name, node in steps.items()}
@@ -2979,6 +2985,8 @@ def _changes(live, nodes):
                 fields += different(old or {}, new or {})
             elif key == "requiresConsent":
                 fields += [] if bool(old) == bool(new) else ["asks a person first now" if new else "no longer asks a person first"]
+            elif key == "childEdges" and sorted(old or [], key=_as_text) == sorted(new or [], key=_as_text):
+                fields.append("routes, now in this order: " + ", ".join(str(route.get("targetAgentGraphNodeId")) for route in new))
             else:
                 fields.append(_FIELD_NAMES.get(key, key))
         return fields

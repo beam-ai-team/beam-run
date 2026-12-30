@@ -1073,6 +1073,32 @@ class Safety(StandIn):
                 if run.returncode == 0:
                     self.assertEqual(json.loads(run.stdout)["wentLive"], ["Send it (%s)" % says])
 
+    def test_the_order_of_the_branches_is_named(self):
+        """The first branch that fits is taken, so the order decides. The order of inputs, outputs and tools decides nothing."""
+        def graph(version, order=("review", "pay", "log"), turn=1, limit="1000"):
+            def step(name, title, **more):
+                return {"id": version + name, "objective": title, "nodeType": "executionNode", "childEdges": [], **more}
+            def route(name):
+                return {"id": version + "to" + name, "sourceAgentGraphNodeId": version + "r", "targetAgentGraphNodeId": version + name, "condition": "", "conditionGroups": [{"rules": [
+                    {"sourceNodeId": version + "read", "operator": "greater_than", "comparisonValue": {"review": limit, "pay": "0", "log": "-1"}[name]}]}]}
+            tool = {"toolFunctionName": "Invoice_Get", **{side: [{"id": version + side + name, "paramName": name} for name in ("amount", "date")][::turn] for side in ("inputParams", "outputParams")}}
+            return [step("start", "Start", isEntryNode=True), step("read", "Get invoice", toolConfiguration=tool,
+                         agentGraphNodeTools=[{"id": version + name, "toolFunctionName": name} for name in ("Search", "Find")][::turn],
+                         agentGraphNodeMcpIntegrations=[{"id": version + name, "integrationId": name, "tools": [{"toolId": one} for one in ("send", "read")][::turn]} for name in ("mail", "files")][::turn]),
+                    {**step("r", "Route payment"), "nodeType": "conditionNode", "childEdges": [route(name) for name in order]},
+                    step("review", "Review payment"), step("pay", "Pay automatically"), step("log", "Log it")]
+        for name, draft, says in (("same", {}, []), ("only lists without an order", {"turn": -1}, []),
+                                  ("order", {"order": ("pay", "review", "log")}, ["Route payment (routes, now in this order: Pay automatically, Review payment, Log it)"]),
+                                  ("order and rule", {"order": ("pay", "review", "log"), "limit": "5"}, ["Route payment (routes)"]), ("rule", {"limit": "5"}, ["Route payment (routes)"])):
+            for command in (["publish", "graph", "--agent-id", "agent"], ["update-metadata", "agent", "--name", "x", "--publish"]):
+                with self.subTest(name=name, command=command[0]):
+                    run, _ = self.local(*command, answers=self.graphs(graph("live"), graph("draft", **draft)))
+                    answer = json.loads(run.stdout)
+                    self.assertEqual((run.returncode, self.writes, answer["alsoLive"]), (2, [], says), run.stdout)
+                    self.assertEqual("same as in the live version" in answer["error"], not says)
+                    for one in says:
+                        self.assertIn(one, answer["error"])
+
     def test_two_steps_of_the_same_name_are_not_mixed_up(self):
         def steps(version, *prompts):
             return [{"id": version + str(i), "objective": "Send it", "nodeType": "executionNode", "toolConfiguration": {"toolFunctionName": "Mail", "prompt": p}} for i, p in enumerate(prompts)]
