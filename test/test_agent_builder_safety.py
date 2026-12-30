@@ -420,7 +420,7 @@ class Safety(unittest.TestCase):
         now = [("Send it", "Mail_Send", True), ("File it", "Mail_Send", False)]
         kept, steps = self.update(now, [("Send it", "Mail_Send", {}), ("File it", "Mail_Send", {})])
         self.assertEqual(kept, [True, None])
-        self.assertIn("Still ask a person first: Send it", steps)
+        self.assertIn('Still ask a person first: \\"Send it\\"', steps)
         self.assertEqual(self.update(now, [("Send it", "Other_Send", {})])[0], [True])
         self.assertEqual(self.update(now[:1], [("Send the reworded mail", "Mail_Send", {})])[0], [True])
 
@@ -433,13 +433,13 @@ class Safety(unittest.TestCase):
     def test_an_approval_whose_step_is_not_recognised_is_named(self):
         kept, steps = self.update([("Send invoice", "Mail_Send", True), ("Send receipt", "Mail_Send", True)], [("Email both", "Mail_Send", {})])
         self.assertEqual(kept, [True])
-        self.assertIn("not in the spec: Send invoice; Send receipt.", steps)
+        self.assertIn('not in the spec: \\"Send invoice\\", \\"Send receipt\\"', steps)
         now = [("Send it", "Mail_Send", True), ("File it", "Drive_Save", False)]
         for spec in ([("Mail it out", "Other_Send", {"requires_consent": False})], [("File it", "Drive_Save", {})]):
             with self.subTest(spec):
                 kept, steps = self.update(now, spec)
                 self.assertEqual(kept, [spec[0][2].get("requires_consent")])
-                self.assertIn("not in the spec: Send it.", steps)
+                self.assertIn('not in the spec: \\"Send it\\"', steps)
 
     def test_an_update_stops_when_it_cannot_tell_whose_approval_it_is(self):
         """Nothing is written until the spec says for each step in doubt if it asks a person first."""
@@ -461,12 +461,84 @@ class Safety(unittest.TestCase):
                     self.assertEqual(self.asks, [says] * len(spec))
         self.update([sends, ("File it", "Drive_Save", False)], [("File it", "Drive_Save", {}), ("Send it", "Mail_Send", {}), ("Something new", "Other_Send", {})])
 
+    def test_a_shared_tool_or_objective_alone_does_not_move_an_approval(self):
+        """The step that asks may be the other changed one, so the update stops and names both."""
+        now = [("Write it", "GPTAction_Custom_Step0", False), ("Send the offer", "Mail_Send", True)]
+        for name, spec in (("moved to another tool", [("Send it by Outlook", "Outlook_Send"), ("Tell the sales lead", "Mail_Send")]),
+                           ("its objective reused", [("Mail the customer", "Mail_Send"), ("Send the offer", "Chat_Post")]),
+                           ("became a custom step", [("Prepare the offer", None), ("Tell the sales lead", "Mail_Send")])):
+            for order in (spec, spec[::-1]):
+                with self.subTest(name, order=order):
+                    steps = [("Write it", None, {})] + [(*step, {}) for step in order]
+                    answer = self.update(now, steps, stops=True)
+                    self.assertEqual((answer["asksNow"], answer["setRequiresConsentOn"]), (["Send the offer"], ["k1", "k2"]))
+                    for objective, _ in spec:
+                        self.assertIn(json.dumps(objective), answer["next"])
+                    self.update(now, steps[:1] + [(*step, {"requires_consent": step == spec[0]}) for step in order])
+                    self.assertEqual(self.asks, [False] + [step == spec[0] for step in order])
+
+    def test_every_small_update_keeps_each_approval_on_its_step_or_stops(self):
+        """Up to two steps become up to three. A spec doesn't say which changes led to it, so this goes through all that could have,
+        up to one change more than the fewest. No approval may be lost, or be on another step, in any of them."""
+        path = ROOT / "beam/internal/agent-builder/scripts/beam.py"
+        module = importlib.util.spec_from_file_location("beam_small_updates", path)
+        beam = importlib.util.module_from_spec(module)
+        module.loader.exec_module(beam)
+        tools, went, stopped = ("Mail", "Chat", "File"), 0, 0
+        for size, count in itertools.product((1, 2), (1, 2, 3)):
+            for has, asks in itertools.product(itertools.product(tools, repeat=size), itertools.product((True, False), repeat=size)):
+                old = [("old%d" % i, tool) for i, tool in enumerate(has)]
+                existing = {"graph": {"nodes": [{"id": o, "objective": o, "nodeType": "executionNode", "toolConfiguration": {
+                    "id": o, "toolFunctionName": t, "requiresConsent": a}} for (o, t), a in zip(old, asks)]}}
+                texts = itertools.permutations([o for o, _ in old] + ["new%d" % i for i in range(count)], count)
+                for new in (list(zip(text, uses)) for text in texts for uses in itertools.product(tools, repeat=count)):
+                    spec = {"agentName": "A", "nodes": [{"key": o, "name": "Step " + o, "objective": o, "edges": []} for o, _ in new]}
+                    integrations = [{"node_key": o, "tool_function_name": t, "tool_name": t} for o, t in new]
+                    readings = {}
+                    for was in itertools.product((None, *range(size)), repeat=count):
+                        known = [i for i in was if i is not None]
+                        if len(set(known)) == len(known) and all(was[new.index(step)] == i for i, step in enumerate(old) if step in new):
+                            readings[was] = size - len(known) + sum(
+                                1 if i is None else (step[0] != old[i][0]) + (step[1] != old[i][1]) for step, i in zip(new, was))
+                    try:
+                        beam._keep_approvals(integrations, spec, existing, beam.build_payload_update({**spec, "integrations": []}, existing, {}))
+                    except beam.BeamError:
+                        stopped += 1
+                        self.assertGreater(min(readings.values()), 1, (old, asks, new))
+                        continue
+                    went += 1
+                    got = [i.get("requires_consent", False) for i in integrations]
+                    for was, changes in readings.items():
+                        if changes <= min(readings.values()) + 1:
+                            should = [i is not None and asks[i] for i in was]
+                            removed = sum(a for i, a in enumerate(asks) if i not in was)
+                            self.assertFalse([1 for g, s in zip(got, should) if s and not g], (old, asks, new, was))
+                            self.assertLessEqual(sum(g and not s for g, s in zip(got, should)), removed, (old, asks, new, was))
+        self.assertGreater(min(went, stopped), 1000)
+
+    def test_ordinary_updates_do_not_stop(self):
+        now = [("Read it", "Mail_Read", False), ("Write it", "GPTAction_Custom_Step1", False), ("Send it", "Mail_Send", True)]
+        same = [("Read it", "Mail_Read"), ("Write it", None), ("Send it", "Mail_Send")]
+        for name, spec in (("nothing", same), ("reworded", [*same[:2], ("Send the offer", "Mail_Send")]), ("another tool", [*same[:2], ("Send it", "Outlook_Send")]),
+                           ("others reworded", [("Read the mail", "Mail_Read"), ("Write the offer", None), same[2]]),
+                           ("all reworded", [("Read the mail", "Mail_Read"), ("Write the offer", None), ("Send the offer", "Mail_Send")]),
+                           ("another one removed", [("Send it", "Mail_Send")]), ("added", [*same, ("Log it", "Mail_Send"), ("Post it", "Chat_Post")]),
+                           ("added and removed", [("Log it", "Chat_Post"), same[1], same[2]])):
+            with self.subTest(name):
+                self.update(now, [(*step, {}) for step in spec])
+                self.assertEqual(self.asks, [step[1] in ("Mail_Send", "Outlook_Send") and step[0] != "Log it" for step in spec])
+
+    def test_an_objective_with_a_semicolon_is_still_one_step(self):
+        answer = self.update([("Send it; then wait", "Mail_Send", True)], [("Mail it; wait", "Other_Send", {})], stops=True)
+        self.assertIn('"Send it; then wait". In the spec', answer["error"])
+        self.assertEqual(answer["asksNow"], ["Send it; then wait"])
+
     def test_a_step_that_the_update_reuses_keeps_its_approval(self):
         """Its objective and tool are both new, but Beam still has it as the same step."""
         now = [("Review invoice", "GPTAction_Custom_Step0", True)]
         kept, steps = self.update(now, [("Inspect invoice", "Mail_Send", {})])
         self.assertEqual((kept, self.asks), ([True], [True]))
-        self.assertIn("Still ask a person first: Inspect invoice", steps)
+        self.assertIn('Still ask a person first: \\"Inspect invoice\\"', steps)
         self.assertNotIn("not in the spec", steps)
         self.update(now, [("Inspect invoice", None, {"requires_consent": False})])
         self.assertEqual(self.asks, [False])
@@ -501,6 +573,51 @@ class Safety(unittest.TestCase):
                 run, _ = self.local("deploy", self.file({**spec, "integrations": integrations}), "--dry-run")
                 self.assertEqual(run.returncode, expected, run.stdout + run.stderr)
 
+    def test_a_link_goes_to_the_step_it_names(self):
+        """Two objectives that differ in a space are two steps, also when deploy looks the saved ones up again."""
+        def step(key, objective, **more):
+            return {"key": key, "name": "Step " + key, "objective": objective, "edges": [], **more}
+        out = {"output_params": [{"name": "summary", "type": "string"}]}
+        spec = {"agentName": "A", "agentDescription": "d", "integrations": [{"node_key": "m", "tool_function_name": "Mail_Send", "tool_name": "T"}], "nodes": [
+            step("entry", "Start", is_entry=True), step("a", "Summarise", **out), step("b", "Summarise ", **out), step("m", "Mail it"),
+            step("z", "Finish", input_params=[{"name": "x", "fill_type": "linked", "linked_node": "b", "linked_param": "summary", "type": "string"}])]}
+        spec["nodes"][0]["edges"] = [{"target": key} for key in "abmz"]
+        def saved(index):
+            node = {**self.writes[0][2]["nodes"][index], "id": "n%d" % index}
+            for _, path, body in self.writes:
+                if path == "/agent-graphs/update-node" and body["node"]["id"] == node["id"]:
+                    node.update(body["node"])
+            for output in (node.get("toolConfiguration") or {}).get("outputParams") or []:
+                output["id"] = "output-of-n%d" % index
+            return node
+        for order in ("ab", "ba"):
+            with self.subTest(order):
+                spec["nodes"][1:3] = sorted(spec["nodes"][1:3], key=lambda n: order.index(n["key"]))
+                run, _ = self.local("deploy", self.file(spec), answers={
+                    "/agent-graphs/complete": {"agentId": "agent", "draftGraphId": "graph"},
+                    "/agent-graphs/agent/nodes/lite": lambda: {"graphId": "graph", "nodes": [saved(i) for i in range(5)]},
+                    **{"/agent-graphs/agent/nodes/n%d" % i: lambda i=i: saved(i) for i in range(5)}})
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertEqual(saved(4)["toolConfiguration"]["inputParams"][0]["linkParamOutputId"], "output-of-n%d" % (1 + order.index("b")))
+
+    def test_a_new_step_that_cannot_ask_or_says_two_things_is_not_added(self):
+        for node, integration in (({"requires_consent": True}, {"requires_consent": False}), ({"requires_consent": False}, {"requires_consent": True}),
+                                  ({"requires_consent": True, "node_type": "conditionNode"}, None), ({"requires_consent": False, "node_type": "conditionNode"}, None),
+                                  ({"requires_consent": "yes"}, None)):
+            with self.subTest(node=node, integration=integration):
+                more = ["--integration-file", self.file({"tool_function_name": "Mail_Send", "tool_name": "T", **integration}, "tool.json")] if integration else []
+                run, _ = self.local("add-node", "agent", self.file({"key": "k", "name": "Send", "objective": "Send it", **node}), *more, answers={
+                    "/agent-graphs/agent": {"agentId": "agent", "draftGraphId": "graph", "graph": {"id": "graph", "nodes": []}}})
+                self.assertEqual((run.returncode, self.writes), (2, []), run.stdout + run.stderr)
+                self.assertIn("Nothing was changed", run.stdout)
+
+    def test_a_confirm_without_its_id_says_what_is_missing(self):
+        for program, *command in (("tasks", "approve", "task", "one"), ("tasks", "reject", "task", "one"), ("agents", "delete", "one"), ("integrations", "remove", "one")):
+            with self.subTest(command=command, program=program):
+                run, _ = self.local(*command, "--confirm", program=program)
+                self.assertEqual((run.returncode, self.writes), (2, []), run.stdout + run.stderr)
+                self.assertIn("--confirm one", run.stdout + run.stderr)
+
     def test_a_step_without_its_integration(self):
         """The update reuses a step that still does something, with its approval. A step that ends the flow has none."""
         graph = {"graph": {"nodes": [{"id": "n", "objective": "Send it", "nodeType": "executionNode",
@@ -515,7 +632,7 @@ class Safety(unittest.TestCase):
                 run, _ = self.local("deploy", self.file(spec), "--agent-id", "agent", "--dry-run", answers={"/agent-graphs/agent": graph})
                 result = json.loads(run.stdout)
                 self.assertEqual((result["payload"]["nodes"][1].get("toolConfiguration") or {}).get("requiresConsent"), None if warned else True)
-                self.assertEqual("not in the spec: Send it" in json.dumps(result["steps"]), warned)
+                self.assertEqual("not in the spec" in json.dumps(result["steps"]), warned)
 
     def test_a_space_after_an_objective_does_not_stop_an_update_halfway(self):
         tool = {"id": "t", "toolFunctionName": "Mail_Send", "requiresConsent": True, "inputParams": []}
@@ -550,7 +667,7 @@ class Safety(unittest.TestCase):
         for order in (now, now[::-1]):
             kept, steps = self.update(order, [("Send it", "Mail_Send", {})])
             self.assertEqual(kept, [True])
-            self.assertIn("not in the spec: Send it (Sms_Send).", steps)
+            self.assertIn('not in the spec: \\"Send it\\"', steps)
             self.assertEqual(self.update(order, [("Send it", "Slack_Send", {}), ("Mail it", "Mail_Send", {})])[0], [True, True])
         spec = {"agentName": "A", "agentDescription": "d", "integrations": [{"node_key": "b", "tool_function_name": "Mail_Send", "tool_name": "T"}], "nodes": [
             {"key": "entry", "name": "Entry", "objective": "Start", "is_entry": True, "edges": [{"target": "a"}, {"target": "b"}]},
@@ -589,7 +706,8 @@ class Safety(unittest.TestCase):
         now = [("Send it", "Mail_Send", True)]
         kept, steps = self.update(now, [("Send it", "Mail_Send", {"requires_consent": False})])
         self.assertEqual(kept, [False])
-        self.assertIn("No longer ask a person first: Send it", steps)
+        self.assertIn('No longer ask a person first: \\"Send it\\"', steps)
+        self.assertNotIn("set requires_consent", steps)
 
     def test_a_step_change_keeps_an_approval_the_file_leaves_out(self):
         for more, expected in (({}, True), ({"requiresConsent": None}, True), ({"requiresConsent": False}, False)):

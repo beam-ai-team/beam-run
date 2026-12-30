@@ -1727,7 +1727,7 @@ cmd_agents_related_get() {
 cmd_agents_remove_tools() {
   agent_id="${1:-}"; file="${2:-}"; confirm=""
   if [ -z "$agent_id" ] || [ -z "$file" ]; then die "validation_error" "usage: beam agents remove-tools <agentId> <payloadFile> --confirm <agentId>" 2; fi
-  shift 2; while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift 2 ;; *) die "validation_error" "unknown flag for tool removal: $1" 2 ;; esac; done
+  shift 2; while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift; [ $# -eq 0 ] || shift ;; *) die "validation_error" "unknown flag for tool removal: $1" 2 ;; esac; done
   [ "$confirm" = "$agent_id" ] || die "confirmation_required" "inspect the enabled tools and obtain explicit approval, then repeat the agent id with --confirm $agent_id" 2
   body="$(read_payload_file "$file")"; require_workspace
   set +e; resp="$(api_write DELETE '/agent-chat-tools/bulk-delete' "$body")"; rc=$?; set -e
@@ -1749,7 +1749,7 @@ cmd_agents_external_files_add() {
 cmd_agents_context_file_delete() {
   agent_id="${1:-}"; file_key="${2:-}"; confirm=""
   if [ -z "$agent_id" ] || [ -z "$file_key" ]; then die "validation_error" "usage: beam agents context-file-delete <agentId> <fileKey> --confirm <fileKey>" 2; fi
-  shift 2; while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift 2 ;; *) die "validation_error" "unknown flag for context file deletion: $1" 2 ;; esac; done
+  shift 2; while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift; [ $# -eq 0 ] || shift ;; *) die "validation_error" "unknown flag for context file deletion: $1" 2 ;; esac; done
   [ "$confirm" = "$file_key" ] || die "confirmation_required" "obtain explicit approval, then repeat the file key with --confirm $file_key" 2
   require_workspace; set +e; resp="$(api_write DELETE "/context/agent/$agent_id/file/$file_key" '')"; rc=$?; set -e
   if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
@@ -1760,7 +1760,7 @@ cmd_agents_context_file_delete() {
 cmd_agents_external_files_delete() {
   agent_id="${1:-}"; file="${2:-}"; confirm=""
   if [ -z "$agent_id" ] || [ -z "$file" ]; then die "validation_error" "usage: beam agents external-files-delete <agentId> <payloadFile> --confirm <agentId>" 2; fi
-  shift 2; while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift 2 ;; *) die "validation_error" "unknown flag for external file deletion: $1" 2 ;; esac; done
+  shift 2; while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift; [ $# -eq 0 ] || shift ;; *) die "validation_error" "unknown flag for external file deletion: $1" 2 ;; esac; done
   [ "$confirm" = "$agent_id" ] || die "confirmation_required" "obtain explicit approval, then repeat the agent id with --confirm $agent_id" 2
   body="$(read_payload_file "$file")"; require_workspace
   set +e; resp="$(api_write DELETE "/agent/$agent_id/context/integrations/external-file-url" "$body")"; rc=$?; set -e
@@ -1854,7 +1854,7 @@ cmd_agents_publish() {
   [ -n "$gid" ] || die "validation_error" "usage: beam agents publish <graphId> --confirm <graphId>  (graphId comes from deploy output)" 2
   case "$gid" in *[!A-Za-z0-9_-]*) die "validation_error" "that is not a graph id" 2 ;; esac
   shift; confirm=""
-  while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; if [ $# -gt 1 ]; then shift; fi; shift ;; *) die "validation_error" "unknown flag for publishing: $1" 2 ;; esac; done
+  while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift; [ $# -eq 0 ] || shift ;; *) die "validation_error" "unknown flag for publishing: $1" 2 ;; esac; done
   [ "$confirm" = "$gid" ] || die "confirmation_required" "publishing makes this draft live. Obtain explicit user approval, then repeat the graph id with --confirm $gid" 2
   set +e; resp="$(api_write PATCH "/agent-graphs/$gid/publish" '')"; rc=$?; set -e
   if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
@@ -1876,7 +1876,7 @@ cmd_agents_delete() {
   confirm=""
   while [ $# -gt 0 ]; do
     case "$1" in
-      --confirm) confirm="${2:-}"; shift 2 ;;
+      --confirm) confirm="${2:-}"; shift; [ $# -eq 0 ] || shift ;;
       -h|--help)
         printf 'Usage: beam agents delete <agentId> --confirm <agentId>\n'
         printf 'Deletion is irreversible. Inspect the agent and obtain explicit user approval first.\n'
@@ -2065,7 +2065,7 @@ cmd_tasks_approve() {
   shift 2
   while [ $# -gt 0 ]; do
     case "$1" in
-      --confirm) confirm="${2:-}"; shift 2 ;;
+      --confirm) confirm="${2:-}"; shift; [ $# -eq 0 ] || shift ;;
       *) die "validation_error" "unknown flag for beam tasks approve: $1" 2 ;;
     esac
   done
@@ -2086,7 +2086,7 @@ cmd_tasks_reject() {
   shift 2
   while [ $# -gt 0 ]; do
     case "$1" in
-      --confirm) confirm="${2:-}"; shift 2 ;;
+      --confirm) confirm="${2:-}"; shift; [ $# -eq 0 ] || shift ;;
       --reason) reason="${2:-}"; shift 2 ;;
       *) die "validation_error" "unknown flag for beam tasks reject: $1" 2 ;;
     esac
@@ -2109,7 +2109,7 @@ cmd_tasks_abort() {
   shift
   while [ $# -gt 0 ]; do
     case "$1" in
-      --confirm) confirm="${2:-}"; shift 2 ;;
+      --confirm) confirm="${2:-}"; shift; [ $# -eq 0 ] || shift ;;
       --reason) reason="${2:-}"; shift 2 ;;
       *) die "validation_error" "unknown flag for beam tasks abort: $1" 2 ;;
     esac
@@ -2129,7 +2129,7 @@ cmd_tasks_delete() {
   shift
   while [ $# -gt 0 ]; do
     case "$1" in
-      --confirm) confirm="${2:-}"; shift 2 ;;
+      --confirm) confirm="${2:-}"; shift; [ $# -eq 0 ] || shift ;;
       *) die "validation_error" "unknown flag for beam tasks delete: $1" 2 ;;
     esac
   done
@@ -2157,7 +2157,7 @@ cmd_tasks_rate() {
 cmd_tasks_cancel_wait() {
   task_node_id="${1:-}"; agent_id="${2:-}"; confirm=""
   if [ -z "$task_node_id" ] || [ -z "$agent_id" ]; then die "validation_error" "usage: beam tasks cancel-wait <taskNodeId> <agentId> --confirm <taskNodeId>" 2; fi
-  shift 2; while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift 2 ;; *) die "validation_error" "unknown flag for cancel-wait: $1" 2 ;; esac; done
+  shift 2; while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift; [ $# -eq 0 ] || shift ;; *) die "validation_error" "unknown flag for cancel-wait: $1" 2 ;; esac; done
   [ "$confirm" = "$task_node_id" ] || die "confirmation_required" "obtain explicit approval, then repeat the waiting node id with --confirm $task_node_id" 2
   require_workspace; set +e; resp="$(api_write POST "/agent-tasks/$task_node_id/cancel-wait?agentId=$agent_id" '')"; rc=$?; set -e
   if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
@@ -2331,7 +2331,7 @@ cmd_inbox_mark_read() {
 cmd_inbox_delete() {
   id="${1:-}"; confirm=""; [ -n "$id" ] || die "validation_error" "usage: beam inbox delete <notificationId> --confirm <notificationId>" 2
   shift
-  while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift 2 ;; *) die "validation_error" "unknown flag for beam inbox delete: $1" 2 ;; esac; done
+  while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift; [ $# -eq 0 ] || shift ;; *) die "validation_error" "unknown flag for beam inbox delete: $1" 2 ;; esac; done
   [ "$confirm" = "$id" ] || die "confirmation_required" "obtain explicit approval, then repeat the notification id with --confirm $id" 2
   safe_query_value "$id" || die "validation_error" "invalid notification id" 2
   require_workspace
@@ -2391,7 +2391,7 @@ cmd_integrations_payload_write() {
 
 cmd_integrations_remove() {
   id="${1:-}"; confirm=""; [ -n "$id" ] || die "validation_error" "usage: beam integrations remove <providerId> --confirm <providerId>" 2
-  shift; while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift 2 ;; *) die "validation_error" "unknown flag for integration removal: $1" 2 ;; esac; done
+  shift; while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift; [ $# -eq 0 ] || shift ;; *) die "validation_error" "unknown flag for integration removal: $1" 2 ;; esac; done
   [ "$confirm" = "$id" ] || die "confirmation_required" "obtain explicit approval, then repeat the provider id with --confirm $id" 2
   need_ids "$id"
   id_json="$(json_quote "$id")"; body="{\"providerId\":$id_json}"; require_workspace
@@ -2414,7 +2414,7 @@ cmd_integrations_set_default() {
 
 cmd_integrations_custom_remove() {
   id="${1:-}"; confirm=""; [ -n "$id" ] || die "validation_error" "usage: beam integrations custom-remove <id> --confirm <id>" 2
-  shift; while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift 2 ;; *) die "validation_error" "unknown flag for custom integration removal: $1" 2 ;; esac; done
+  shift; while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift; [ $# -eq 0 ] || shift ;; *) die "validation_error" "unknown flag for custom integration removal: $1" 2 ;; esac; done
   [ "$confirm" = "$id" ] || die "confirmation_required" "obtain explicit approval, then repeat the custom integration id with --confirm $id" 2
   require_workspace; set +e; resp="$(api_write DELETE "/custom-integrations/$id" '')"; rc=$?; set -e
   if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
@@ -2554,7 +2554,7 @@ cmd_views_payload_write() {
 
 cmd_views_delete() {
   id="${1:-}"; confirm=""; [ -n "$id" ] || die "validation_error" "usage: beam views delete <viewId> --confirm <viewId>" 2; shift
-  while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift 2 ;; *) die "validation_error" "unknown flag for view deletion: $1" 2 ;; esac; done
+  while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift; [ $# -eq 0 ] || shift ;; *) die "validation_error" "unknown flag for view deletion: $1" 2 ;; esac; done
   [ "$confirm" = "$id" ] || die "confirmation_required" "obtain explicit approval, then repeat the view id with --confirm $id" 2
   require_workspace; set +e; resp="$(api_write DELETE "/agent-views/$id" '')"; rc=$?; set -e
   if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
@@ -2565,7 +2565,7 @@ cmd_views_delete_column() {
   view_id="${1:-}"; column_id="${2:-}"; confirm=""
   if [ -z "$view_id" ] || [ -z "$column_id" ]; then die "validation_error" "usage: beam views delete-column <viewId> <columnId> --confirm <columnId>" 2; fi
   shift 2
-  while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift 2 ;; *) die "validation_error" "unknown flag for column deletion: $1" 2 ;; esac; done
+  while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift; [ $# -eq 0 ] || shift ;; *) die "validation_error" "unknown flag for column deletion: $1" 2 ;; esac; done
   [ "$confirm" = "$column_id" ] || die "confirmation_required" "obtain explicit approval, then repeat the column id with --confirm $column_id" 2
   require_workspace; set +e; resp="$(api_write DELETE "/agent-views/$view_id/columns/$column_id" '')"; rc=$?; set -e
   if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
@@ -2679,7 +2679,7 @@ cmd_learning_update_feedback() {
 
 cmd_learning_confirmed_payload_write() {
   path="$1"; token="$2"; file="$3"; shift 3; confirm=""
-  while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift 2 ;; *) die "validation_error" "unknown confirmation flag: $1" 2 ;; esac; done
+  while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift; [ $# -eq 0 ] || shift ;; *) die "validation_error" "unknown confirmation flag: $1" 2 ;; esac; done
   [ "$confirm" = "$token" ] || die "confirmation_required" "obtain explicit approval, then repeat '$token' with --confirm $token" 2
   cmd_learning_payload_write POST "$path" "$file"
 }
@@ -2688,7 +2688,7 @@ cmd_learning_set_config() {
   agent_id="${1:-}"; file="${2:-}"; confirm=""
   if [ -z "$agent_id" ] || [ -z "$file" ]; then die "validation_error" "usage: beam learning set-config <agentId> <payloadFile> --confirm <agentId>" 2; fi
   shift 2
-  while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift 2 ;; *) die "validation_error" "unknown flag for tuner config: $1" 2 ;; esac; done
+  while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift; [ $# -eq 0 ] || shift ;; *) die "validation_error" "unknown flag for tuner config: $1" 2 ;; esac; done
   [ "$confirm" = "$agent_id" ] || die "confirmation_required" "show the proposed tuner configuration, obtain approval, then repeat the agent id with --confirm $agent_id" 2
   cmd_learning_payload_write POST "/tool/optimize/agents/$agent_id/config" "$file"
 }
@@ -2704,7 +2704,7 @@ cmd_learning_discard() {
   agent_id="${1:-}"; issue_id="${2:-}"; confirm=""
   if [ -z "$agent_id" ] || [ -z "$issue_id" ]; then die "validation_error" "usage: beam learning discard <agentId> <issueId> --confirm <issueId>" 2; fi
   shift 2
-  while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift 2 ;; *) die "validation_error" "unknown flag for issue discard: $1" 2 ;; esac; done
+  while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift; [ $# -eq 0 ] || shift ;; *) die "validation_error" "unknown flag for issue discard: $1" 2 ;; esac; done
   [ "$confirm" = "$issue_id" ] || die "confirmation_required" "discarding archives the issue. Obtain approval, then repeat the issue id with --confirm $issue_id" 2
   body="$(learning_identity_body)"; set +e; resp="$(api_write POST "/tool/optimize/issues/$issue_id/discard?agentId=$agent_id" "$body")"; rc=$?; set -e
   if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
@@ -2716,7 +2716,7 @@ cmd_learning_job_action() {
   [ -n "$thread_id" ] || die "validation_error" "a Learning Hub thread id is required" 2
   while [ $# -gt 0 ]; do
     case "$1" in
-      --confirm) confirm="${2:-}"; shift 2 ;;
+      --confirm) confirm="${2:-}"; shift; [ $# -eq 0 ] || shift ;;
       --keep-feedbacks) keep="${2:-}"; case "$keep" in true|false) ;; *) die "validation_error" "--keep-feedbacks must be true or false" 2 ;; esac; shift 2; body="{\"keepFeedbacks\":$keep}" ;;
       --feedback) fb="$(json_quote "${2:-}")"; shift 2; body="{\"optimizationFeedback\":$fb}" ;;
       *) die "validation_error" "unknown flag for Learning Hub job action: $1" 2 ;;
@@ -2732,7 +2732,7 @@ cmd_learning_job_action() {
 
 cmd_learning_resume() {
   agent_id="${1:-}"; confirm=""; [ -n "$agent_id" ] || die "validation_error" "usage: beam learning resume <agentId> --confirm <agentId>" 2; shift
-  while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift 2 ;; *) die "validation_error" "unknown flag for resume: $1" 2 ;; esac; done
+  while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift; [ $# -eq 0 ] || shift ;; *) die "validation_error" "unknown flag for resume: $1" 2 ;; esac; done
   [ "$confirm" = "$agent_id" ] || die "confirmation_required" "resuming can consume credits. Obtain approval, then repeat the agent id with --confirm $agent_id" 2
   require_workspace; set +e; resp="$(api_write POST "/tool/optimize/agents/$agent_id/resume-on-hold-jobs" '')"; rc=$?; set -e
   if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
@@ -2749,7 +2749,7 @@ cmd_learning_optimize() {
   agent_id="${1:-}"; issue_id="${2:-}"; confirm=""
   if [ -z "$agent_id" ] || [ -z "$issue_id" ]; then die "validation_error" "usage: beam learning optimize <agentId> <issueId> --confirm <issueId>" 2; fi
   shift 2
-  while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift 2 ;; *) die "validation_error" "unknown flag for Learning Hub optimization: $1" 2 ;; esac; done
+  while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift; [ $# -eq 0 ] || shift ;; *) die "validation_error" "unknown flag for Learning Hub optimization: $1" 2 ;; esac; done
   [ "$confirm" = "$issue_id" ] || die "confirmation_required" "this consumes tuner credits. Obtain explicit approval, then repeat the issue id with --confirm $issue_id" 2
   body="$(learning_identity_body)"
   set +e; resp="$(api_write POST "/tool/optimize/issues/$issue_id/optimize?agentId=$agent_id" "$body")"; rc=$?; set -e

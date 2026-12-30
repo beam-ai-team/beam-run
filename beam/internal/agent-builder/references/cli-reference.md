@@ -144,6 +144,8 @@ An update keeps the approval a step has when the spec leaves out
 When it can't tell which step an approval belongs to now, it stops before it
 changes anything. Ask the user, then set `requires_consent` to `true` or `false`
 on the steps the error names. A step that is gone from the spec is named in `steps`.
+The spec doesn't say what a step was before. When both the objective and the tool of
+several steps change, set `requires_consent` on each of them, and check `steps`.
 ```bash
 beam agent-builder deploy spec.json                  # create, draft
 beam agent-builder deploy spec.json --agent-id ID    # update existing

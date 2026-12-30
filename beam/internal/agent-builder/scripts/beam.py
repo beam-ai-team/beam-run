@@ -1062,6 +1062,17 @@ def _check_loop_run_settings(name, config):
             "'stop' or 'continue'.", code="validation_error")
 
 
+def _check_step_consent(node, integration):
+    if "requires_consent" not in node:
+        return
+    name = node.get("key") or node.get("name")
+    if not isinstance(node["requires_consent"], bool) or (node.get("node_type") or "executionNode") != "executionNode" or node.get("is_entry"):
+        raise BeamError(f"Step {name!r}: requires_consent must be true or false, on a step that runs a tool or a prompt. Nothing was changed.",
+                        code="validation_error")
+    if (integration or {}).get("requires_consent", node["requires_consent"]) != node["requires_consent"]:
+        raise BeamError(f"Step {name!r} and its integration say different things in requires_consent. Nothing was changed.", code="validation_error")
+
+
 def _validate_spec(spec):
     """Catch the most common spec mistakes before any UUIDs are generated."""
     if not isinstance(spec, dict):
@@ -1081,15 +1092,9 @@ def _validate_spec(spec):
     for integ in spec.get("integrations") or []:
         if "requires_consent" in integ and not isinstance(integ["requires_consent"], bool):
             raise BeamError("requires_consent must be a boolean.", code="validation_error")
-    said = {i.get("node_key"): i["requires_consent"] for i in spec.get("integrations") or [] if "requires_consent" in i}
+    attached = {i.get("node_key"): i for i in spec.get("integrations") or []}
     for node in nodes:
-        if "requires_consent" not in node:
-            continue
-        if not isinstance(node["requires_consent"], bool) or (node.get("node_type") or "executionNode") != "executionNode" or node.get("is_entry"):
-            raise BeamError(f"Step {node['key']!r}: requires_consent must be true or false, on a step that runs a tool or a prompt.",
-                            code="validation_error")
-        if said.get(node["key"], node["requires_consent"]) != node["requires_consent"]:
-            raise BeamError(f"Step {node['key']!r} and its integration say different things in requires_consent.", code="validation_error")
+        _check_step_consent(node, attached.get(node["key"]))
     entries = [n for n in nodes if n.get("is_entry")]
     if len(entries) != 1:
         raise BeamError(f"Spec must have exactly one entry node (is_entry: true); found {len(entries)}.", code="validation_error")
@@ -1824,81 +1829,92 @@ def _integrations(spec):
     return integrations
 
 
+def _one_each(fits):
+    """Whether everyone can have one to themselves. fits: for each, the ones that fit."""
+    owner = {}
+
+    def place(index, tried):
+        for other in fits[index]:
+            if other not in tried:
+                tried.add(other)
+                if other not in owner or place(owner[other], tried):
+                    owner[other] = index
+                    return True
+        return False
+
+    return all(place(index, set()) for index in range(len(fits)))
+
+
 def _keep_approvals(integrations, spec, existing, payload):
-    """An update that leaves requires_consent out keeps the approval its step has now.
+    """An update that leaves requires_consent out keeps the approval its step has now, or stops.
 
-    A step is recognised by its objective and tool together, by the existing step the update reuses for it, or
-    by its objective or tool alone. Each existing step counts for one step of the spec. When a step that asks is
-    left over and a step of the spec is not recognised, only the user knows if they are the same one, so this
-    stops before anything is written. Returns what was kept, what the spec turns off and what has no step in the
-    spec any more, by objective.
+    The same objective and tool together make it the same step. Only one of the two, or an existing step that the
+    update reuses, is a hint: another step can have taken it over. Hints decide only when they leave no step that
+    asks without an owner and no changed step unexplained. Otherwise only the user knows, so this stops before
+    anything is written. Returns what was kept, what the spec turns off and what the spec no longer has.
     """
-    left = [n for n in (existing.get("graph") or {}).get("nodes") or [] if n.get("toolConfiguration")]
-    names = [_objective(n) for n in left]
+    old = [n for n in (existing.get("graph") or {}).get("nodes") or [] if n.get("toolConfiguration")]
     attached = {i.get("node_key"): i for i in integrations}
-    kept, turned_off, new, unsure = [], [], [], []
-
-    def settle(step, found, taken=()):
-        """Every step in found may be this one. When they agree on asking, it doesn't matter which it is."""
-        if len({_asks(n) for n in found}) != 1:
-            return False
-        left[:] = [n for n in left if not any(n is t for t in taken)]
-        says, objective = step["says"], step["objective"]
-        if _asks(found[0]):
-            if "requires_consent" not in says:
-                says["requires_consent"] = True
-                kept.append(objective)
-            elif not says["requires_consent"]:
-                turned_off.append(objective)
-        new[:] = [other for other in new if other is not step]
-        return True
-
-    others = []
+    kept, turned_off, new = [], [], []
     for node, built in zip(spec["nodes"], payload["nodes"]):
-        step = {"built": built, "objective": _objective(node), "says": attached.get(node["key"], node)}
-        if node["key"] in attached:
-            step["tool"] = attached[node["key"]].get("tool_function_name")
-            new.append(step)
-        elif built.get("toolConfiguration"):
-            same = [n for n in left if n.get("id") == built.get("id")]
-            if not same:
-                others += [step] if built.get("nodeType") == "executionNode" else []
-            elif _asks(same[0]) and node.get("requires_consent") is False:
-                turned_off.append(_objective(same[0]))
-            left = [n for n in left if n not in same]
+        says = attached.get(node["key"], node)
+        if node["key"] not in attached and (node.get("is_entry") or built.get("nodeType") != "executionNode"):
+            if built.get("toolConfiguration"):
+                old = [n for n in old if n.get("id") != built.get("id")]
+            continue
+        tool = says.get("tool_function_name") if says is not node else _tool_function_name(node.get("tool_name") or node.get("name") or "")
+        new.append({"node": node, "built": built, "says": says, "tool": tool})
 
-    for step in list(new):
-        same = [n for n in left if _objective(n) == step["objective"] and _tool(n) == step["tool"]]
-        settle(step, same, same[:1])
-    for step in list(new):
-        reused = [n for n in left if n.get("id") == step["built"].get("id") and _objective(n) != step["objective"]]
-        alike = [n for n in left if _objective(n) == step["objective"] or _tool(n) == step["tool"]]
-        if reused and not settle(step, reused + alike, reused):
-            unsure.append(step)
-    for step in [step for step in new if step not in unsure]:
-        same = [n for n in left if _objective(n) == step["objective"]]
-        if len(same) == 1:
-            settle(step, same, same)
-    several = [step for step in new if step not in unsure and any(_objective(n) == step["objective"] for n in left)]
-    for tool in sorted({step["tool"] or "" for step in new}):
-        steps = [step for step in new if step["tool"] == tool and step not in unsure and step not in several]
-        same = [n for n in left if _tool(n) == tool]
-        if len(steps) <= len(same):
-            for step in steps:
-                settle(step, same, same if len(steps) == len(same) and step is steps[-1] else ())
-    for step in several:
-        same = [n for n in left if _objective(n) == step["objective"]]
-        settle(step, same, same if len(same) == 1 else ())
+    def settle(step, asks):
+        says = step["says"]
+        if asks and says.get("requires_consent") is False:
+            turned_off.append(step["node"])
+        elif asks and "requires_consent" not in says:
+            says["requires_consent"] = True
+            kept.append(step["node"])
+        elif not asks and says is step["node"] and "requires_consent" not in says:
+            step["built"]["toolConfiguration"]["requiresConsent"] = False
 
-    gone = [_objective(n) + (f" ({_tool(n)})" if names.count(_objective(n)) > 1 else "") for n in left if _asks(n)]
-    unclear = [step["objective"] for step in new + others if "requires_consent" not in step["says"]]
-    if gone and unclear:
-        raise BeamError(
-            "These steps ask a person first, and the spec has no step that is clearly the same: " + "; ".join(gone)
-            + ". Nothing was changed.", code="validation_error",
-            next_step="Ask the user which steps have to ask a person first. Then set requires_consent to true or false on: "
-                      + "; ".join(unclear))
+    for text in (lambda n: n.get("objective") or "", _objective):
+        for step in list(new):
+            same = [n for n in old if text(n) == text(step["node"]) and _tool(n) == step["tool"]]
+            if same and len({_asks(n) for n in same}) == 1:
+                settle(step, _asks(same[0]))
+                new.remove(step)
+                old = [n for n in old if n is not same[0]]
+
+    asking, silent = [n for n in old if _asks(n)], [n for n in old if not _asks(n)]
+    if asking:
+        def hints(step, nodes):
+            return [i for i, n in enumerate(nodes) if _tool(n) == step["tool"] or n.get("id") == step["built"].get("id")
+                    or (_objective(n) and _objective(n) == _objective(step["node"]))]
+        for step in new:
+            step["asking"], step["silent"] = hints(step, asking), hints(step, silent)
+        unsaid = [step for step in new if "requires_consent" not in step["says"]]
+        quiet = [step for step in unsaid if not step["asking"]]
+        owners = [[i for i, step in enumerate(new) if place in step["asking"]] for place in range(len(asking))]
+        clear = not any(step["asking"] and step["silent"] for step in unsaid) and _one_each([step["asking"] for step in unsaid if step["asking"]])
+        if quiet:  # one of these could be a step that asks, unless each step that asks and each of these has its own
+            clear = clear and _one_each(owners) and _one_each([step["silent"] for step in quiet])
+        if unsaid and not clear:
+            raise BeamError(
+                f"These steps ask a person first now: {_quoted(asking)}. In the spec, these steps are new or changed: {_quoted(s['node'] for s in new)}. "
+                "It isn't clear which of them is the same step, so nothing was changed.", code="validation_error",
+                next_step=f"Ask the user which steps have to ask a person first. Then set requires_consent to true or false on: {_quoted(s['node'] for s in unsaid)}",
+                extra={"asksNow": [_objective(n) for n in asking], "setRequiresConsentOn": [s["node"]["key"] for s in unsaid]})
+        for step in new:
+            settle(step, bool(step["asking"]) and not step["silent"])
+        gone = [n for n, fits in zip(asking, owners) if not fits] if _one_each([f for f in owners if f]) else asking
+    else:
+        for step in new:
+            settle(step, False)
+        gone = []
     return {"kept": kept, "turnedOff": turned_off, "gone": gone}
+
+
+def _quoted(nodes):
+    """Objectives in a list. An objective can have any punctuation in it."""
+    return ", ".join(json.dumps(_objective(n), ensure_ascii=False) for n in nodes)
 
 
 def _write_approvals(spec, integrations, payload):
@@ -1911,19 +1927,10 @@ def _write_approvals(spec, integrations, payload):
 
 
 def _approval_steps(approvals):
-    steps = []
-    if approvals["kept"]:
-        steps.append({"step": "approvals", "status": "ok",
-                      "detail": "Still ask a person first: " + "; ".join(approvals["kept"])})
-    if approvals["turnedOff"]:
-        steps.append({"step": "approvals", "status": "warning",
-                      "detail": "The spec says requires_consent false. No longer ask a person first: "
-                                + "; ".join(approvals["turnedOff"])})
-    if approvals["gone"]:
-        steps.append({"step": "approvals", "status": "warning",
-                      "detail": "These steps ask a person first and are not in the spec: " + "; ".join(approvals["gone"])
-                                + ". If one of them is now another step, set requires_consent true on it."})
-    return steps
+    return [{"step": "approvals", "status": status, "detail": f"{text}: {_quoted(approvals[name])}"} for name, status, text in (
+        ("kept", "ok", "Still ask a person first"),
+        ("turnedOff", "warning", "The spec says requires_consent false. No longer ask a person first"),
+        ("gone", "warning", "These steps asked a person first and are not in the spec")) if approvals[name]]
 
 
 def _saved_approval(api, agent_id, node_id):
@@ -2502,13 +2509,14 @@ def cmd_deploy(api, args):
                   "detail": f"{verb} agent with {len(payload['nodes'])} nodes."})
 
     def map_nodes(node_list):
-        # By the objective that was sent. A reused step can keep another one than the spec has.
+        # By the objective that was sent. A reused step can keep another one than the spec has. Two can differ
+        # in a space only, so the exact text goes first.
         ids = {}
-        for sn, built in zip(spec["nodes"], payload["nodes"]):
-            for nn in node_list:
-                if _objective(nn) == _objective(built):
-                    ids[sn["key"]] = nn["id"]
-                    break
+        for text in (lambda n: n.get("objective") or "", _objective):
+            for sn, built in zip(spec["nodes"], payload["nodes"]):
+                found = next((nn["id"] for nn in node_list if nn["id"] not in ids.values() and text(nn) == text(built)), None)
+                if sn["key"] not in ids and found:
+                    ids[sn["key"]] = found
         return ids
 
     def approvals_to_verify(ids):
@@ -2963,8 +2971,7 @@ def cmd_add_node(api, args):
     _prepare_models(api, {"nodes": [ns]})
     integration = (_read_json_file(args.integration_file, "Integration file")
                    if args.integration_file else None)
-    if not isinstance(ns.get("requires_consent", False), bool):
-        raise BeamError("requires_consent must be a boolean.", code="validation_error")
+    _check_step_consent(ns, integration)
     if integration and "requires_consent" in ns:
         integration.setdefault("requires_consent", ns["requires_consent"])
     existing = api.get(f"/agent-graphs/{args.agent_id}")
