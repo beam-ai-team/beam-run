@@ -1,0 +1,24 @@
+# The tools Beam's MCP server serves. A name goes in once its release is live.
+approveTaskExecution
+createAgentTask
+downloadContextFile
+getAgentAnalytics
+getAgentGraph
+getCurrentUser
+getLatestExecutions
+getNextTask
+getTaskDetails
+getTaskNodeDetails
+getTaskNodesByTool
+getTaskSummary
+getToolOutputSchema
+listAgentTasks
+listAgents
+listenTask
+rateTaskOutput
+rejectTaskExecution
+retryTaskExecution
+startTask
+submitUserInput
+testGraphNode
+updateGraphNode

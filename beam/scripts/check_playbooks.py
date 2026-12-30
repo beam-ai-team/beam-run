@@ -7,6 +7,8 @@
 - every action in operations.yaml is used by at least one playbook;
 - every action that needs confirmation, used in a playbook's Steps, is named
   under that playbook's "Stop and ask";
+- every MCP tool operations.yaml names is one the server serves, as listed in
+  contracts/mcp-tools.txt;
 - every file a playbook points to exists;
 - every playbook ends with an up-to-date table of the actions it names, so the
   agent never has to read the full action list. Regenerate the tables with
@@ -23,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PLAYBOOKS = ROOT / "playbooks"
 BRIEF = ROOT / "skills" / "beam" / "SKILL.md"
 OPERATIONS = ROOT / "contracts" / "operations.yaml"
+MCP_TOOLS = ROOT / "contracts" / "mcp-tools.txt"
 
 SECTIONS = ["When to use", "What you need first", "Steps", "Stop and ask", "Done when", "If it goes wrong"]
 MAX_LINES = 100
@@ -101,7 +104,11 @@ def main() -> int:
     ops = load_operations()
     write = "--write" in sys.argv
 
+    served = {line for line in MCP_TOOLS.read_text().splitlines() if line and not line.startswith("#")}
     for op, fields in ops.items():
+        tool = fields.get("mcp", "null").strip('"')
+        if tool != "null" and tool not in served:
+            errors.append(f"operations.yaml: {op} names MCP tool {tool}, which the server does not serve")
         for key in ("safety", "cli", "status"):
             if key not in fields:
                 errors.append(f"operations.yaml: {op} has no {key}")

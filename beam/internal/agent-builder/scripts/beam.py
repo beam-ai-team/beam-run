@@ -139,6 +139,7 @@ EXIT_CODES = {
     "internal_error": 1,
     "validation_error": 2,
     "bad_request": 2,
+    "not_supported": 2,
     "confirmation_required": 2,
     "auth_error": 3,
     "not_found": 4,
@@ -5447,7 +5448,7 @@ def cmd_draft_test_check(api, args):
 
 
 def cmd_test_node(api, args):
-    """POST /agent-graphs/test-node using the documented graph-bound payload."""
+    """POST /agent-graphs/test-node. A Beam without that route answers with what to do instead."""
     try:
         params = json.loads(args.params)
     except json.JSONDecodeError as exc:
@@ -5463,7 +5464,14 @@ def cmd_test_node(api, args):
         "params": params,
     }
     _check_draft_test(api, args, payload)
-    result = api.post("/agent-graphs/test-node", payload)
+    try:
+        result = api.post("/agent-graphs/test-node", payload)
+    except BeamError as exc:
+        if exc.status != 404 or "Cannot POST" not in str(exc.api_message or exc):
+            raise
+        raise BeamError("This Beam cannot test one step on its own. Nothing ran.", code="not_supported",
+                        next_step=f"Test the whole draft instead: beam tasks test {args.agent_id} '<input>'",
+                        status=404) from exc
     return {"result": result}
 
 
