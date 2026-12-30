@@ -42,6 +42,7 @@ jobs:
           python3 test/test_bridge.py
           python3 test/test_uninstall.py
           python3 test/test_setup.py
+          python3 test/test_journey.py
           sh test/npm-package.sh
       - name: pack
         run: |
