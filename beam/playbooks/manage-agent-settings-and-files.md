@@ -5,7 +5,7 @@
 - "Rename it", "update its description", "change its starter prompts", "which tools
   does it have?", "remove these tools", "what files does it know?", "add this PDF /
   this URL to its memory", "transcribe this recording", "move that file to the other
-  agent", "update the tool's config", "delete this agent".
+  agent", "update the tool's config", "delete this agent", "which skills does it have?".
 - Changing the flow itself (steps, prompts, model, trigger) uses
   `change-an-agents-flow.md`.
 
@@ -29,6 +29,8 @@
    - move a file to another agent: `agent.change-file-agent`
    - delete files: `agent.context-file-delete`, `agent.external-files-delete`
    - delete the agent: `agent.delete`
+   - skills of a chat agent: read `skill.list` with the agent, find more with
+     `--assignable`, then `skill.assign`
 3. Re-read with the matching read (`agent.get`, `agent.tools` or `agent.files`).
 
 ## Stop and ask
@@ -38,6 +40,7 @@
   naming each file.
 - `agent.delete`: always confirm with the agent's exact name and id. It cannot be
   undone, and its runs stop.
+- `skill.assign`: always confirm the agent and the skill; the live agent changes at once.
 - Updates to name, description and prompts need no confirmation.
 
 ## Done when
@@ -73,5 +76,7 @@ the CLI in Codex). Re-read with the re-check action after a change.
 | `agent.transcribe` | — | `beam agents transcribe <localAudioFile>` | no | — | — |
 | `agent.update-metadata` | — | `beam agent-builder update-metadata <agentId> ...` | no | `agent.get` | Changes name, description, suggested prompts, personality and restrictions. The model of a step changes with graph.update-node; the agent's icon and category cannot be changed from here, so say so and link beam://agent.config?agentId=<id>. |
 | `agent.upload-file` | — | `beam agents upload-file <agentId> <localFile>` | no | `agent.files` | — |
+| `skill.assign` | — | `beam skills assign <agentId> <skillName> <on\|off> --confirm <agentId>` | always | `skill.list` | Chat agents only. Changes the live agent at once; there is no draft of its skills. |
+| `skill.list` | — | `beam skills list <system\|user> [--agent <agentId> [--assignable]]` | no | — | system is Beam's own skills, user is the workspace's. With --agent, only what that chat agent has; add --assignable for what it could still get. |
 | `task.update-tool` | — | `beam tasks update-tool <toolFunctionName> <payloadFile>` | no | `agent.tools` | — |
 | `user.current` | `getCurrentUser` | `beam whoami` | no | — | Gives the user id that Learning Hub writes need. Never invent a user id. |

@@ -28,6 +28,7 @@ sh test/cross-host-contract.sh          # same public skill surface on every hos
 sh test/activity-ux-contract.sh         # grouped, user-facing operation narration
 sh test/supervisor-contract.sh          # CLI fallback and safety contracts
 sh test/connect.sh                      # browser Connect against a fake Beam (offline)
+sh test/versions-skills-alerts-chat.sh  # compare, restore, skills, alert rules and chat (offline)
 sh test/launcher.sh                     # `beam` after an update, per host (offline)
 sh test/host-entries.sh                 # what `beam register` keeps in the hosts' settings (offline)
 sh test/documented-install.sh           # the install lines of GETTING_STARTED.md, run as written (offline)

@@ -28,7 +28,7 @@
    - sub-agents: `agent.sub-agents`
    - link health: `graph.verify-links`; whether it is ready to publish:
      `graph.readiness`
-   - recent changes: `agent.history`
+   - recent changes: `agent.history`; what differs between two versions: `agent.compare`
 
 ## Stop and ask
 
@@ -53,6 +53,7 @@ the CLI in Codex). Re-read with the re-check action after a change.
 
 | Action | MCP tool | CLI | Needs OK | Re-check | Notes |
 | --- | --- | --- | --- | --- | --- |
+| `agent.compare` | — | `beam agents compare <agentId> <fromGraphId> <toGraphId>` | no | — | Version ids come from agent.history (the newest 15). Lists steps added, removed and changed, with each changed setting before and after. |
 | `agent.get` | `getAgentGraph` | `beam agents get <agentId>` | no | — | Shows activeGraphId (live) and draftGraphId (unpublished). Report the model token exactly as returned. createdAt is the default start date for analytics. |
 | `agent.history` | — | `beam agents history <agentId>` | no | — | — |
 | `agent.list` | `listAgents` | `beam agents list` | no | — | When more than one agent matches a name, ask which one; never pick by display name alone. |

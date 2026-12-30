@@ -3,7 +3,8 @@
 ## When to use
 
 - "How is Invoice Matcher doing?", "success rate this month?", "average score and
-  run time?", "why did failures jump last week?", "export last month's analytics".
+  run time?", "why did failures jump last week?", "export last month's analytics",
+  "tell me when it fails", "who gets its alerts?".
 - One agent's performance over time. Individual runs use
   `find-out-what-happened.md`.
 
@@ -23,9 +24,16 @@
    filters) and line them up with `agent.history`.
 4. To export, run `analytics.export` for the range and share the link.
 
+5. For alerts, read `alert.list` first (`alert.get` for one rule). Change an existing
+   rule with `alert.update` before adding one with `alert.create`; remove with
+   `alert.delete`.
+
 ## Stop and ask
 
-- Nothing here changes the agent. `analytics.export` creates a file and needs no
+- `alert.create`, `alert.update`: confirm who hears, where, about which runs and how
+  often. People get messages from it.
+- `alert.delete`: always confirm, naming the rule.
+- Nothing else here changes anything. `analytics.export` creates a file and needs no
   confirmation.
 
 ## Done when
@@ -52,6 +60,11 @@ the CLI in Codex). Re-read with the re-check action after a change.
 | `agent.get` | `getAgentGraph` | `beam agents get <agentId>` | no | — | Shows activeGraphId (live) and draftGraphId (unpublished). Report the model token exactly as returned. createdAt is the default start date for analytics. |
 | `agent.history` | — | `beam agents history <agentId>` | no | — | — |
 | `agent.list` | `listAgents` | `beam agents list` | no | — | When more than one agent matches a name, ask which one; never pick by display name alone. |
+| `alert.create` | — | `beam alerts create <agentId> <payloadFile> --confirm <agentId>` | explicit | `alert.list` | Payload: agentId, frequency (REALTIME, DAILY, WEEKLY, MONTHLY) and at least one of recipientUserIds, slackConnectionId, teamsConnectionId. Optional: statuses, evalConditions, failureThreshold with failureResetFrequency, includeTestTasks, enabled. |
+| `alert.delete` | — | `beam alerts delete <alertId> --confirm <alertId>` | always | `alert.list` | — |
+| `alert.get` | — | `beam alerts get <alertId>` | no | — | — |
+| `alert.list` | — | `beam alerts list <agentId>` | no | — | — |
+| `alert.update` | — | `beam alerts update <alertId> <payloadFile> --confirm <alertId>` | explicit | `alert.get` | Send only the fields that change. enabled false pauses the rule. |
 | `analytics.export` | — | `beam analytics export <agentId> <startDate> <endDate>` | no | — | Returns a shareable file link. |
 | `analytics.get` | `getAgentAnalytics` | `beam analytics get <agentId> [startDate] [endDate]` | no | — | Dates as Y-m-d. With no range given, use the agent's createdAt to today, not the current month. Read figures from currentPeriod and changes from metricsDelta. There is no per-tool failure figure; it has to be worked out from failed runs. |
 | `task.list` | `listAgentTasks` | `beam tasks list` | no | — | For a count read totalCount, never the number of rows returned. isDraftTask true means test runs and false means real runs; without it the list mixes both. The agent id is at agentGraph.agent.id. Use a small page size. |

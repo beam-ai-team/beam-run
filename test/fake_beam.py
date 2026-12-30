@@ -201,6 +201,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 for node in graph["nodes"]:
                     node.pop("agentGraphNodeMcpIntegrations", None)
             return self.send(200, {"graph": graph})
+        if self.headers.get("x-api-key") and path.split("/")[1] in ("agent-monitor", "agent", "workspace"):
+            return self.send(401, {"message": "Unauthorized"})  # these take the signed-in token only
+        if path in ("/agent-graphs", "/agent-graphs/restore-node-from-version") or (
+                path.startswith(("/agent-monitor", "/workspace/skills", "/agent/%s/" % TM_AGENT))):
+            body = self.tm_body() if method in ("POST", "PATCH") else None
+            append("calls", json.dumps([method, path, query, body], sort_keys=True))
+            if path.endswith("/history"):
+                return self.send(200, {"messages": [{"role": "assistant", "content": "Hello"}]})
+            if "/chat/queue/" in path:
+                busy = os.path.exists(os.path.join(DIR, "replying"))
+                return self.send(200, {"active": {"messageId": "m"} if busy else None, "queued": []})
+            return self.send(200, None if method == "DELETE" else {"ok": path})
         if path.startswith("/agent-graphs/%s/nodes/" % TM_AGENT) and path.endswith("/connection") and method == "PATCH":
             body = self.tm_body()
             append("connections", json.dumps(body, sort_keys=True))

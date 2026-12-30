@@ -5,8 +5,8 @@
 - "Chat with the Invoice Matcher", "ask Customer Support what it thinks of this
   ticket", "talk to my research agent", then a back-and-forth: follow-up
   questions, "make it shorter", "now do the same for March".
-- Beam has no chat feature: every message is a run. This playbook keeps the
-  thread together so the user never has to think about runs.
+- A chat agent keeps its own conversations: use step 0. For every other agent each
+  message is a run, and the rest of this playbook keeps the thread together.
 - Not for a single one-off run with no conversation: use `run-an-agent.md`.
 
 ## What you need first
@@ -22,6 +22,9 @@
 
 ## Steps
 
+0. If `agent.get` shows the type CONVERSATIONAL: send with `chat.send`, keep the
+   `threadId`, and read the reply with `chat.read` and a wait. Send later messages to
+   the same thread; it remembers them. Find older ones with `chat.threads`. Skip steps 1-6.
 1. Open the chat: name the agent, live or draft, and anything it can do outside Beam.
 2. For each user message, build the run input:
    - first message: the user's words as they are;
@@ -48,6 +51,7 @@
 
 ## Stop and ask
 
+- `chat.send`: the same rule as `task.create-live`, next.
 - `task.create-live`: when the agent can act outside Beam, ask before every
   message's run, naming the likely effect. One message can trigger one action.
   A read-and-reply agent needs no extra question.
@@ -87,6 +91,9 @@ the CLI in Codex). Re-read with the re-check action after a change.
 | --- | --- | --- | --- | --- | --- |
 | `agent.get` | `getAgentGraph` | `beam agents get <agentId>` | no | — | Shows activeGraphId (live) and draftGraphId (unpublished). Report the model token exactly as returned. createdAt is the default start date for analytics. |
 | `agent.list` | `listAgents` | `beam agents list` | no | — | When more than one agent matches a name, ask which one; never pick by display name alone. |
+| `chat.read` | — | `beam chat read <agentId> <threadId> [--wait <seconds>]` | no | — | The newest 20 messages. stillReplying true means the agent has not finished; read again. |
+| `chat.send` | — | `beam chat send <agentId> <message> [--thread <threadId>]` | required-if-production-side-effect | `chat.read` | Chat agents only. Without --thread it starts a conversation. The agent acts for real. After an unclear answer, look the thread up with chat.read; never send twice. |
+| `chat.threads` | — | `beam chat threads <agentId>` | no | — | Chat agents only. The newest 20 conversations. |
 | `task.abort` | — | `beam tasks abort <taskId> --confirm <taskId> [--reason <text>]` | always | `task.get` | Stops a running task; different from task.cancel-wait. |
 | `task.approve` | `approveTaskExecution` | `beam tasks approve <taskId> <taskNodeId> --confirm <taskNodeId>` | always | `task.get` | Before asking, show what the agent is about to do: the tool and its parameters from the paused step. |
 | `task.create-draft` | — | `beam tasks test <agentId> <input> [--confirm-live <token>]` | required-if-production-side-effect | `task.get` | Test the unpublished draft once. If confirmation_required, show the real accounts and effects, then wait for explicit permission for this run before passing confirmationToken. Never reuse it. |

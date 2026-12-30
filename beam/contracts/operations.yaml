@@ -812,6 +812,108 @@ operations:
     status: ready
     notes: "Returns a shareable file link."
 
+  agent.compare:
+    execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"fromGraphId":{"type":"string","maxLength":200000},"toGraphId":{"type":"string","maxLength":200000}},"required":["agentId","fromGraphId","toGraphId"],"additionalProperties":false},"commands":[[{"literal":"agents"},{"literal":"compare"},{"field":"agentId","kind":"value"},{"field":"fromGraphId","kind":"value"},{"field":"toGraphId","kind":"value"}]]}
+    safety: read
+    mcp: null
+    cli: beam agents compare <agentId> <fromGraphId> <toGraphId>
+    status: ready
+    notes: "Version ids come from agent.history (the newest 15). Lists steps added, removed and changed, with each changed setting before and after."
+  agent.restore:
+    execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"graphId":{"type":"string","maxLength":200000}},"required":["agentId","graphId"],"additionalProperties":false},"commands":[[{"literal":"agents"},{"literal":"restore"},{"field":"agentId","kind":"value"},{"field":"graphId","kind":"value"},{"literal":"--confirm"},{"field":"graphId","kind":"value"}]]}
+    safety: destructive-write
+    confirmation: always
+    mcp: null
+    cli: beam agents restore <agentId> <graphId> --confirm <graphId>
+    postRead: agent.history
+    status: ready
+    notes: "Copies an old published version into the draft and throws the current draft away. The live agent does not change until graph.publish. Step ids change; read them again."
+  agent.restore-step:
+    execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"draftGraphId":{"type":"string","maxLength":200000},"nodeId":{"type":"string","maxLength":200000},"versionGraphId":{"type":"string","maxLength":200000},"versionNodeId":{"type":"string","maxLength":200000}},"required":["agentId","draftGraphId","nodeId","versionGraphId","versionNodeId"],"additionalProperties":false},"commands":[[{"literal":"agents"},{"literal":"restore-step"},{"field":"agentId","kind":"value"},{"field":"draftGraphId","kind":"value"},{"field":"nodeId","kind":"value"},{"field":"versionGraphId","kind":"value"},{"field":"versionNodeId","kind":"value"},{"literal":"--confirm"},{"field":"nodeId","kind":"value"}]]}
+    safety: destructive-write
+    confirmation: always
+    mcp: null
+    cli: beam agents restore-step <agentId> <draftGraphId> <nodeId> <versionGraphId> <versionNodeId> --confirm <nodeId>
+    postRead: graph.node
+    status: ready
+    notes: "Overwrites one draft step with an older version of it. Take both step ids from agent.compare. Refuses a graph that is not the draft."
+  skill.list:
+    execution: {"inputSchema":{"type":"object","properties":{"type":{"type":"string","maxLength":200000,"enum":["system","user"]},"agentId":{"type":"string","maxLength":200000},"assignable":{"type":"boolean"}},"required":["type"],"additionalProperties":false},"commands":[[{"literal":"skills"},{"literal":"list"},{"field":"type","kind":"value"},{"field":"agentId","kind":"value","optional":true,"flag":"--agent"},{"field":"assignable","kind":"boolean","optional":true,"flag":"--assignable"}]]}
+    safety: read
+    mcp: null
+    cli: beam skills list <system|user> [--agent <agentId> [--assignable]]
+    status: ready
+    notes: "system is Beam's own skills, user is the workspace's. With --agent, only what that chat agent has; add --assignable for what it could still get."
+  skill.assign:
+    execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"skillName":{"type":"string","maxLength":200000},"state":{"type":"string","maxLength":200000,"enum":["on","off"]}},"required":["agentId","skillName","state"],"additionalProperties":false},"commands":[[{"literal":"skills"},{"literal":"assign"},{"field":"agentId","kind":"value"},{"field":"skillName","kind":"value"},{"field":"state","kind":"value"},{"literal":"--confirm"},{"field":"agentId","kind":"value"}]]}
+    safety: external-effect
+    confirmation: always
+    mcp: null
+    cli: beam skills assign <agentId> <skillName> <on|off> --confirm <agentId>
+    postRead: skill.list
+    status: ready
+    notes: "Chat agents only. Changes the live agent at once; there is no draft of its skills."
+  alert.list:
+    execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000}},"required":["agentId"],"additionalProperties":false},"commands":[[{"literal":"alerts"},{"literal":"list"},{"field":"agentId","kind":"value"}]]}
+    safety: read
+    mcp: null
+    cli: beam alerts list <agentId>
+    status: ready
+  alert.get:
+    execution: {"inputSchema":{"type":"object","properties":{"alertId":{"type":"string","maxLength":200000}},"required":["alertId"],"additionalProperties":false},"commands":[[{"literal":"alerts"},{"literal":"get"},{"field":"alertId","kind":"value"}]]}
+    safety: read
+    mcp: null
+    cli: beam alerts get <alertId>
+    status: ready
+  alert.create:
+    execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"payloadFile":{"type":["object","array"],"description":"JSON payload staged by the host into a private file"}},"required":["agentId","payloadFile"],"additionalProperties":false},"commands":[[{"literal":"alerts"},{"literal":"create"},{"field":"agentId","kind":"value"},{"field":"payloadFile","kind":"json-file"},{"literal":"--confirm"},{"field":"agentId","kind":"value"}]]}
+    safety: external-effect
+    confirmation: explicit
+    mcp: null
+    cli: beam alerts create <agentId> <payloadFile> --confirm <agentId>
+    postRead: alert.list
+    status: ready
+    notes: "Payload: agentId, frequency (REALTIME, DAILY, WEEKLY, MONTHLY) and at least one of recipientUserIds, slackConnectionId, teamsConnectionId. Optional: statuses, evalConditions, failureThreshold with failureResetFrequency, includeTestTasks, enabled."
+  alert.update:
+    execution: {"inputSchema":{"type":"object","properties":{"alertId":{"type":"string","maxLength":200000},"payloadFile":{"type":["object","array"],"description":"JSON payload staged by the host into a private file"}},"required":["alertId","payloadFile"],"additionalProperties":false},"commands":[[{"literal":"alerts"},{"literal":"update"},{"field":"alertId","kind":"value"},{"field":"payloadFile","kind":"json-file"},{"literal":"--confirm"},{"field":"alertId","kind":"value"}]]}
+    safety: external-effect
+    confirmation: explicit
+    mcp: null
+    cli: beam alerts update <alertId> <payloadFile> --confirm <alertId>
+    postRead: alert.get
+    status: ready
+    notes: "Send only the fields that change. enabled false pauses the rule."
+  alert.delete:
+    execution: {"inputSchema":{"type":"object","properties":{"alertId":{"type":"string","maxLength":200000}},"required":["alertId"],"additionalProperties":false},"commands":[[{"literal":"alerts"},{"literal":"delete"},{"field":"alertId","kind":"value"},{"literal":"--confirm"},{"field":"alertId","kind":"value"}]]}
+    safety: destructive-write
+    confirmation: always
+    mcp: null
+    cli: beam alerts delete <alertId> --confirm <alertId>
+    postRead: alert.list
+    status: ready
+  chat.threads:
+    execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000}},"required":["agentId"],"additionalProperties":false},"commands":[[{"literal":"chat"},{"literal":"threads"},{"field":"agentId","kind":"value"}]]}
+    safety: read
+    mcp: null
+    cli: beam chat threads <agentId>
+    status: ready
+    notes: "Chat agents only. The newest 20 conversations."
+  chat.send:
+    execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"message":{"type":"string","maxLength":200000},"threadId":{"type":"string","maxLength":200000}},"required":["agentId","message"],"additionalProperties":false},"commands":[[{"literal":"chat"},{"literal":"send"},{"field":"agentId","kind":"value"},{"field":"message","kind":"value"},{"field":"threadId","kind":"value","optional":true,"flag":"--thread"}]]}
+    safety: external-effect
+    confirmation: required-if-production-side-effect
+    mcp: null
+    cli: beam chat send <agentId> <message> [--thread <threadId>]
+    postRead: chat.read
+    status: ready
+    notes: "Chat agents only. Without --thread it starts a conversation. The agent acts for real. After an unclear answer, look the thread up with chat.read; never send twice."
+  chat.read:
+    execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"threadId":{"type":"string","maxLength":200000},"waitSeconds":{"type":"string","maxLength":200000,"pattern":"^[0-9]+$"}},"required":["agentId","threadId"],"additionalProperties":false},"commands":[[{"literal":"chat"},{"literal":"read"},{"field":"agentId","kind":"value"},{"field":"threadId","kind":"value"},{"field":"waitSeconds","kind":"value","optional":true,"flag":"--wait"}]]}
+    safety: read
+    mcp: null
+    cli: beam chat read <agentId> <threadId> [--wait <seconds>]
+    status: ready
+    notes: "The newest 20 messages. stillReplying true means the agent has not finished; read again."
   view.list:
     execution: {"inputSchema":{"type":"object","properties":{},"required":[],"additionalProperties":false},"commands":[[{"literal":"views"},{"literal":"list"}]]}
     safety: read
