@@ -61,15 +61,15 @@ class StandIn(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return "http://127.0.0.1:%s" % server.server_address[1], seen
 
-    def beam(self, *args, cwd=None, program="agent-builder", **env):
+    def beam(self, *args, cwd=None, program="agent-builder", input=None, **env):
         clean = {k: v for k, v in os.environ.items() if not k.startswith(("BEAM_", "CLAUDE", "CODEX", "PYTHON")) and not k.lower().endswith("_proxy")}
-        return subprocess.run(["sh", str(ROOT / "beam/bin/beam"), program, *args], cwd=cwd or self.home, text=True, capture_output=True, timeout=30,
+        return subprocess.run(["sh", str(ROOT / "beam/bin/beam"), program, *args], cwd=cwd or self.home, text=True, capture_output=True, timeout=30, input=input,
                               env={**clean, "HOME": str(self.home), "BEAM_CONFIG_DIR": str(self.home / "config"), "no_proxy": "*", **env})
 
     def sign_in(self, *lines):
         self.saved.write_text("\n".join(("BEAM_INSTANCE_ID=app", "BEAM_INSTANCE_NAME=App") + lines) + "\n")
         (self.home / "config/sessions").mkdir(exist_ok=True)
-        (self.home / "config/sessions/s").write_text("BEAM_INSTANCE_ID=app\nBEAM_WORKSPACE_ID=w\n")
+        (self.home / "config/sessions/s").write_text("BEAM_INSTANCE_ID=app\nBEAM_WORKSPACE_ID=w\nBEAM_SESSION_LOCKED=1\n")
 
     def path_without_python(self, **programs):
         """A folder with this computer's own tools, no Python, and the given scripts in place of the real programs."""

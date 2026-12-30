@@ -81,6 +81,7 @@ import argparse
 import concurrent.futures
 import copy
 import datetime as dt
+import functools
 import hashlib
 import hmac
 import http.client
@@ -5367,7 +5368,8 @@ def build_parser():
                "carry a 'code' and usually a 'next'. Do not merge stderr into stdout "
                "with 2>&1 before parsing.",
     )
-    sub = p.add_subparsers(dest="command", metavar="<command>")
+    # A shortened or misspelt flag stops the command, instead of standing for a longer one.
+    sub = p.add_subparsers(dest="command", metavar="<command>", parser_class=functools.partial(argparse.ArgumentParser, allow_abbrev=False))
 
     s = sub.add_parser("validate", help="Check that credentials reach the Beam API.")
 

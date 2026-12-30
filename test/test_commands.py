@@ -131,6 +131,106 @@ class Commands(StandIn):
         self.assertEqual((run.returncode, self.writes), (5, []), run.stderr)
         self.assertIn("temporary file", run.stderr)
 
+    # What the action list doesn't have.
+    OTHERS = ["setup", "doctor", "login", "login app", "logout", "logout app", "register", "uninstall", "manifest", "mcp", "mcp check", "instance", "instance list", "checkout",
+              "checkout app", "workspace", "workspace w", "workspace list", "tasks test a1 q", "agents deploy", "agents publish g --agent-id a --confirm g",
+              "agents", "tasks", "agent-builder", "learning"]
+
+    def every_command(self, half):
+        """All commands, each once. In two halves, because it takes a while."""
+        lines = [self.words(action["cli"]) for action in ACTIONS] + [line.split() for line in self.OTHERS]
+        return list({tuple(words[:2]): words for words in lines}.values())[half::2]
+
+    def nothing_happens(self, words, code):
+        """Run it signed in, with programs that only note that they were started. Gives the run."""
+        log = self.home.parent / (self.home.name + ".log")
+        log.unlink(missing_ok=True)
+        self.addCleanup(lambda: log.unlink(missing_ok=True))
+        tools = self.home / "tools"
+        tools.mkdir(exist_ok=True)
+        for name in ("curl", "claude", "open", "xdg-open", "npm", "npx", "uvx"):
+            (tools / name).write_text('#!/bin/sh\necho "$0 $*" >> "%s"\nexit 7\n' % log)
+            (tools / name).chmod(0o755)
+        url, seen = self.serve(lambda path: (200, {}, "{}"))
+        self.sign_in("BEAM_API_KEY=" + KEY, "BEAM_API_URL=" + url, "BEAM_WORKSPACE_ID=w")
+        def files():
+            return {str(p): p.read_bytes() if p.is_file() else None for p in self.home.rglob("*")}
+        before = files()
+        run = self.beam(*words[1:], program=words[0], BEAM_LOCAL_DEV="1", BEAM_SESSION_ID="s", PATH="%s:%s" % (tools, os.environ["PATH"]))
+        self.assertEqual((seen, log.read_text() if log.exists() else "", files() == before), ([], "", True), run.stdout + run.stderr)
+        self.assertEqual(run.returncode, code, run.stdout + run.stderr)
+        return run
+
+    def help_only(self, half):
+        for at, words in enumerate(self.every_command(half)):
+            for one in [words + ["--help"]] + ([words[:2] + ["-h"]] if at % 8 == 0 else []):
+                with self.subTest(one):
+                    self.assertRegex(self.nothing_happens(one, 0).stdout, r"usage: beam\.py|  beam " + words[0])
+
+    def test_help_is_only_help(self):
+        self.help_only(0)
+
+    def test_help_is_only_help_too(self):
+        self.help_only(1)
+
+    def refuses(self, half):
+        for words in self.every_command(half):
+            with self.subTest(words):
+                self.nothing_happens(words + ["--dry-rum"], 2)
+                if words[0] not in ("agent-builder", "agent", "test-mode", "connections", "docs"):  # Python's own parser counts for those
+                    self.nothing_happens(words + ["one", "two", "three", "four", "five", "six"], 2)
+
+    def test_a_word_that_a_command_does_not_know_stops_it(self):
+        self.refuses(0)
+
+    def test_a_word_that_a_command_does_not_know_stops_it_too(self):
+        self.refuses(1)
+
+    def test_a_flag_without_its_value_stops_a_command(self):
+        for line in ("tasks approve t1 --confirm --confirm", "tasks reject t1 n1 --confirm n1 --reason", "tasks abort t1 --reason --confirm t1", "tasks list --agent-id", "tasks wait t1 --timeout",
+                     "tasks retry t1 --task-node-id n --feedback", "templates create-agent t1 --name", "views records v1 --page", "inbox list --type", "tasks delete --confirm t1",
+                     "tasks wait --timeout 5 t1", "tasks wait t1 --timeout=5", "login app --app-url", "mcp check --tool", "setup --dry-run", "uninstall --dry-run", "logout --dry-run"):
+            with self.subTest(line):
+                run = self.nothing_happens(line.split(), 2)
+                self.assertTrue(self.said(run)["message"])
+        self.nothing_happens("agent-builder delete-webhook a1 --conf a1".split(), 2)
+        run = self.nothing_happens(["login", "app", "--api-key=secret-key"], 2)
+        self.assertNotIn("secret-key", run.stdout + run.stderr)
+        run = self.nothing_happens(["login", "app", "secret-key"], 2)
+        self.assertNotIn("secret-key", run.stdout + run.stderr)
+
+    def test_logout_signs_out_the_instance_it_names(self):
+        url, seen = self.serve(lambda path: (403, {}, "{}") if self.refuses_to_delete else (200, {}, "{}"))
+        folder = self.home / "config/instances"
+        def run(*args, session="s", refuses=False):
+            self.refuses_to_delete = refuses
+            seen.clear()
+            for name in ("app", "staging"):
+                (folder / name).write_text("BEAM_INSTANCE_ID=%s\nBEAM_INSTANCE_NAME=Beam %s\nBEAM_API_KEY=key-%s\nBEAM_API_URL=%s\nBEAM_CONNECT=1\n" % (name, name.title(), name, url))
+            (self.home / "config/sessions").mkdir(exist_ok=True)
+            (self.home / "config/sessions/s").write_text("BEAM_INSTANCE_ID=app\nBEAM_WORKSPACE_ID=w\n")
+            done = self.beam(*args, program="logout", BEAM_LOCAL_DEV="1", BEAM_SESSION_ID=session)
+            keys = [{k.lower(): v for k, v in headers.items()}.get("x-api-key") for _, headers in seen]
+            return done.returncode, sorted(p.name for p in folder.iterdir()), keys, done
+        for name in ("staging", "Beam Staging", "beam staging"):
+            self.assertEqual(run(name)[:3], (0, ["app"], ["key-staging"]))
+            self.assertTrue((self.home / "config/sessions/s").exists())
+        self.assertEqual(run()[:3], (0, ["staging"], ["key-app"]))
+        self.assertFalse((self.home / "config/sessions/s").exists())
+        self.assertEqual(run("nowhere")[:3], (2, ["app", "staging"], []))
+        code, left, keys, done = run(session="new")
+        self.assertEqual((code, left, keys), (2, ["app", "staging"], []))
+        self.assertRegex(self.said(done)["message"], "app staging")
+        done = run("staging", refuses=True)[3]
+        self.assertIs(json.loads(done.stdout)["revoked"], False)
+        self.assertIn("may still work", done.stderr)
+
+    def test_a_text_can_start_with_dashes(self):
+        for text in ("--- Forwarded message ---", "- one\n- two", "-5", "--urgent please", "-"):
+            with self.subTest(text):
+                run = self.answering()("create", "a1", text, program="tasks")
+                self.assertEqual((run.returncode, [w[2]["taskQuery"]["query"] for w in self.writes]), (0, [text]), run.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -343,7 +343,7 @@ activate_profile_file() {
   APP_URL="$(file_value "$profile" BEAM_APP_URL 2>/dev/null || app_url_from_api "$API_BASE")"
 }
 
-sign_in_gone=0; asks_help=0
+sign_in_gone=0
 load_session_context() {
   # Hosted callers own their credentials and immutable conversation target.
   if [ "${BEAM_MANAGED_CONTEXT:-}" = "1" ]; then
@@ -351,7 +351,7 @@ load_session_context() {
       die "managed_context_missing" "the host must supply credentials, API origin and session identity" 3
     fi
     # Elsewhere a localhost address left over in a shell means production. A host's key is not for production.
-    if is_loopback_url "$BEAM_API_URL" && [ "${BEAM_LOCAL_DEV:-}" != 1 ] && [ "$asks_help" = 0 ]; then
+    if is_loopback_url "$BEAM_API_URL" && [ "${BEAM_LOCAL_DEV:-}" != 1 ]; then
       die "validation_error" "BEAM_API_URL is a localhost address, which needs BEAM_LOCAL_DEV=1" 2
     fi
     ACTIVE_INSTANCE_ID=""
@@ -1187,7 +1187,7 @@ Usage:
   beam login --wait [inst]   finish a pending connect (returns within ~2s; repeat until it says connected)
   beam login --callback URL  finish a connect from the address the browser ended on (remote machines)
   beam login --replace       reconnect an instance; a Connect key is deleted in Beam first
-  beam logout                disconnect this instance (a Connect key is also deleted in Beam)
+  beam logout [instance]     disconnect this instance, or the one you name (a Connect key is also deleted in Beam)
   beam instance list         show saved Beam instances and the add-new option
   beam checkout <instance> [workspace]
                              choose one instance + workspace for this session
@@ -1255,7 +1255,8 @@ Usage:
                              arguments (beam discovery --help); it has its own sign-in
   beam mcp check [--tool n]  verify MCP auth and optionally a tool's availability
   beam mcp                   local session-aware MCP bridge
-  beam uninstall
+  beam manifest              every action beam can take, as JSON
+  beam uninstall             remove what beam put on this computer (not your sign-ins)
   beam --version | --help
 
 Auth:
@@ -1267,6 +1268,94 @@ Auth:
 
 Docs: https://github.com/$REPO
 EOF
+}
+
+# --- words of a command ---------------------------------------------------------
+
+known_words() {
+  # $1 = a command. Sets most (ids and texts it takes), valued (flags with a value), plain (flags alone).
+  # 1 = the builder or Discovery reads its own words, or there is no such command.
+  most=0; valued=""; plain=""
+  case "$1" in
+    manifest|setup|doctor|register|uninstall|mcp|"agents list"|"tasks agents"|"inbox unread-count"|"integrations list"|"integrations categories"|"integrations connected"|"templates categories"|"views list") ;;
+    whoami) plain="--raw" ;;
+    login) most=1; valued="--workspace-id --workspace-url --url --api-url --app-url --callback --api-key"; plain="--replace --paste --wait" ;;
+    "mcp check") valued="--tool" ;;
+    logout|instance|workspace|"workspace list"|"agents get"|"agents tools"|"agents sub-agents"|"agents files"|"agents history"|"agents transcribe"|"tasks statuses"|"tasks get"|"inbox mark-read"|"integrations connections"|"integrations is-connected"|"integrations connect"|"integrations update"|"integrations custom-create"|"templates get"|"templates recommend"|"views get"|"views create"|"views export"|"learning job"|"learning config"|"learning submit-feedback"|"learning submit-task-feedback") most=1 ;;
+    "workspace create") most=1; valued="--domain --icon-src" ;;
+    "agents delete"|"tasks delete"|"inbox delete"|"integrations remove"|"integrations custom-remove"|"views delete"|"learning merge"|"learning approve-job"|"learning cancel-job"|"learning run-job"|"learning resume") most=1; valued="--confirm" ;;
+    "tasks wait") most=1; valued="--timeout" ;;
+    "tasks retry") most=1; valued="--task-node-id --feedback" ;;
+    "tasks abort") most=1; valued="--confirm --reason" ;;
+    "templates create-agent") most=1; valued="--name" ;;
+    "views records") most=1; valued="--page --page-size" ;;
+    "learning reject-job") most=1; valued="--confirm --keep-feedbacks" ;;
+    "learning reoptimize-job") most=1; valued="--confirm --feedback" ;;
+    "tasks list") valued="--agent-id --statuses --status --ordering --start-date --end-date --grouping --page --page-size"; plain="--draft --live" ;;
+    "inbox list") valued="--agent-id --type --page --page-size" ;;
+    "templates list") valued="--category-id --page --page-size" ;;
+    checkout|"agents external-files-add"|"agents change-file-agent"|"agents upload-file"|"tasks latest"|"tasks update-tool"|"integrations set-default"|"integrations custom-update"|"views add-column"|"learning issues"|"learning issue"|"learning feedbacks"|"learning feedback-summary"|"learning update-feedback"|"learning issue-jobs"|"learning job-activity") most=2 ;;
+    "agents remove-tools"|"agents context-file-delete"|"agents external-files-delete"|"tasks approve"|"tasks cancel-wait"|"views delete-column"|"learning set-config"|"learning optimize"|"learning discard") most=2; valued="--confirm" ;;
+    "tasks reject") most=2; valued="--confirm --reason" ;;
+    "tasks create"|"tasks test") most=2; valued="--confirm-live"; plain="--draft" ;;
+    "tasks rate"|"analytics get"|"analytics export"|"views linked-records"|"views update-column"|"learning list-issues"|"learning trend") most=3 ;;
+    "tasks submit-input"|"learning tools") most=4 ;;
+    "learning tool") most=5 ;;
+    *) return 1 ;;
+  esac
+}
+
+is_flag() {
+  # A text can start with dashes too, so a flag is one word with a letter behind them.
+  case "$1" in *[[:space:]]*) return 1 ;; --[A-Za-z]*|-[A-Za-z]) return 0 ;; *) return 1 ;; esac
+}
+
+one_of() { case " $2 " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+
+check_words() {
+  # $1 = a command, rest = its words. Stops at one that it doesn't know, before anything starts. A
+  # word can be a key pasted in the wrong place, so no message repeats one.
+  name="$1"; shift
+  known_words "$name" || return 0
+  see="Nothing was done. See: beam $name --help"; words=0; flags=0
+  while [ $# -gt 0 ]; do
+    if ! is_flag "$1"; then
+      words=$((words + 1)); shift
+      [ "$words" -le "$most" ] || die "validation_error" "too many words for beam $name. Put a text with spaces in quotes. $see" 2
+      [ "$flags" = 0 ] || [ "$name" = login ] || die "validation_error" "ids and texts of beam $name go before its flags. $see" 2
+    elif one_of "$1" "$plain"; then flags=1; shift
+    elif ! one_of "$1" "$valued"; then die "validation_error" "beam $name has no ${1%%=*}. A value goes behind a space, not =. $see" 2
+    elif [ $# -gt 1 ] && ! { is_flag "$2" && one_of "$2" "$valued $plain"; }; then flags=1; shift 2
+    # Without a value the first asks for the key, and the second is answered by the command, with what to confirm.
+    elif [ "$1" = --api-key ] || { [ "$1" = --confirm ] && [ $# -eq 1 ]; }; then flags=1; shift
+    else die "validation_error" "$1 needs a value. $see" 2; fi
+  done
+}
+
+help_for() {
+  # $1 = a command, $2 = its second word or nothing. Only prints. 1 = there is no such command.
+  if is_flag "${2:-}"; then set -- "$1"; fi
+  about="$1${2:+ $2}"
+  case "$1 ${2:-}" in
+    "agent-builder "*) cmd_agent_builder_help "${2:-}"; return ;;
+    "docs "*|"models "*) cmd_agent_builder_help "$1"; return ;;
+    "agents deploy"|"agents publish") cmd_agent_builder_help "$2"; return ;;
+    "test-mode "?*|"agent "?*|"connections "?*) cmd_agent_builder_help "$1-$2"; return ;;
+  esac
+  known_words "$about" || { about="$1"; known_words "$about" || :; }
+  lines="$( { cmd_help | awk -v c="  beam $about " '/^  beam /{ on = index($0 " ", c) == 1 } /^ *$/{ on = 0 } on'
+    sed -n 's/^    cli: \(beam .*\)$/  \1/p' "$(script_dir)/../contracts/operations.yaml" 2>/dev/null | awk -v c="  beam $about " 'index($0 " ", c) == 1'; } | awk '!seen[$0]++')"
+  [ -n "$lines" ] || return 1
+  printf 'Usage:\n%s\n' "$lines"
+  if [ -n "$valued$plain" ]; then
+    printf '\nFlags:'; for one in $valued; do printf ' %s <value>' "$one"; done; for one in $plain; do printf ' %s' "$one"; done; printf '\n'
+  fi
+}
+
+cmd_agent_builder_help() {
+  # Without Python the builder can't print its own.
+  command -v python3 >/dev/null 2>&1 || { cmd_help; return; }
+  python3 -I "$(script_dir)/../internal/agent-builder/scripts/beam.py" ${1:+"$1"} --help
 }
 
 cmd_login() {
@@ -1288,7 +1377,6 @@ cmd_login() {
       --paste) paste=1; shift ;;
       --wait) wait_mode=1; shift ;;
       --callback) callback_url="${2:-}"; [ -n "$callback_url" ] || die "validation_error" "--callback needs the address the browser ended on" 2; shift 2 ;;
-      -h|--help) cmd_help; exit 0 ;;
       -*) die "validation_error" "unknown flag: ${1%%=*} (try beam login --help)" 2 ;;
       *) positional="$1"; shift ;;
     esac
@@ -1602,11 +1690,19 @@ revoke_key() {
 }
 
 cmd_logout() {
-  REVOKED=0
-  if [ "$ACTIVE_INSTANCE_ID" != "" ] && [ -f "$(profile_file "$ACTIVE_INSTANCE_ID")" ]; then
-    revoke_connected "$(profile_file "$ACTIVE_INSTANCE_ID")"
-    rm -f "$(profile_file "$ACTIVE_INSTANCE_ID")" "$SESSION_FILE" "${PENDING_DIR:?}/${ACTIVE_INSTANCE_ID:?}"
-    printf '{"ok":true,"loggedOut":true,"instanceId":"%s","revoked":%s}\n' "$ACTIVE_INSTANCE_ID" "$(if [ "$REVOKED" = 1 ]; then printf true; else printf false; fi)"
+  # $1 = an instance. Without one: the one this session uses.
+  REVOKED=0; out="$ACTIVE_INSTANCE_ID"
+  if [ -n "${1:-}" ]; then
+    out_file="$(instance_profile_for "$1")" || die "instance_not_found" "no saved Beam instance is called that, or more than one. Nothing was signed out. See: beam instance list" 2
+    out="$(file_value "$out_file" BEAM_INSTANCE_ID 2>/dev/null || basename "$out_file")"
+  elif [ -z "$out" ] && [ "$(profile_count)" -gt 1 ]; then
+    die "instance_required" "more than one Beam instance is saved, and nothing was signed out. Name one: beam logout <instance>. They are: $(for one in "$INSTANCES_DIR"/*; do printf '%s ' "$(basename "$one")"; done)" 2
+  fi
+  if [ -n "$out" ] && [ -f "$(profile_file "$out")" ]; then
+    revoke_connected "$(profile_file "$out")"
+    rm -f "$(profile_file "$out")" "${PENDING_DIR:?}/${out:?}"
+    [ "$out" != "$(file_value "$SESSION_FILE" BEAM_INSTANCE_ID 2>/dev/null || true)" ] || rm -f "$SESSION_FILE"
+    printf '{"ok":true,"loggedOut":true,"instanceId":"%s","revoked":%s}\n' "$out" "$(if [ "$REVOKED" = 1 ]; then printf true; else printf false; fi)"
   elif [ -f "$LEGACY_CREDS_FILE" ]; then
     rm -f "$LEGACY_CREDS_FILE"
     printf '{"ok":true,"loggedOut":true}\n'
@@ -1621,10 +1717,6 @@ cmd_whoami() {
   case "${1:-}" in
     "") ;;
     --raw) raw=true ;;
-    -h|--help)
-      printf 'Usage: beam whoami [--raw]\n'
-      printf 'Prints a compact identity and workspace summary by default. Use --raw only when the full profile is required.\n'
-      return 0 ;;
     *) die "validation_error" "usage: beam whoami [--raw]" 2 ;;
   esac
   set +e; resp="$(api_read /v2/user/me)"; rc=$?; set -e
@@ -1700,12 +1792,6 @@ cmd_workspace() {
 
 cmd_workspace_create() {
   prepare_scoped_session
-  case "${1:-}" in
-    -h|--help)
-      printf 'Usage: beam workspace create <name> [--domain domain] [--icon-src url]\n'
-      printf 'Creates a new workspace without changing the current workspace.\n'
-      return 0 ;;
-  esac
   name="${1:-}"
   [ -n "$name" ] || die "validation_error" "usage: beam workspace create <name> [--domain domain] [--icon-src url]" 2
   shift
@@ -1718,11 +1804,7 @@ cmd_workspace_create() {
       --icon-src)
         [ -n "${2:-}" ] || die "validation_error" "--icon-src requires a value" 2
         icon_src="$2"; shift 2 ;;
-      -h|--help)
-        printf 'Usage: beam workspace create <name> [--domain domain] [--icon-src url]\n'
-        printf 'Creates a new workspace without changing the current workspace.\n'
-        return 0 ;;
-      *) die "validation_error" "unknown flag for beam workspace create: $1" 2 ;;
+        *) die "validation_error" "unknown flag for beam workspace create: $1" 2 ;;
     esac
   done
   if [ "${#name}" -gt 30 ]; then
@@ -1886,12 +1968,6 @@ cmd_agent_builder() {
 
 cmd_agents_delete() {
   id="${1:-}"
-  case "$id" in
-    -h|--help)
-      printf 'Usage: beam agents delete <agentId> --confirm <agentId>\n'
-      printf 'Deletion is irreversible. Inspect the agent and obtain explicit user approval first.\n'
-      return 0 ;;
-  esac
   [ -n "$id" ] || die "validation_error" "usage: beam agents delete <agentId> --confirm <agentId>" 2
   case "$id" in *[!A-Za-z0-9_-]*) die "validation_error" "that is not an agent id" 2 ;; esac
   shift || true
@@ -1899,11 +1975,7 @@ cmd_agents_delete() {
   while [ $# -gt 0 ]; do
     case "$1" in
       --confirm) confirm="${2:-}"; shift; [ $# -eq 0 ] || shift ;;
-      -h|--help)
-        printf 'Usage: beam agents delete <agentId> --confirm <agentId>\n'
-        printf 'Deletion is irreversible. Inspect the agent and obtain explicit user approval first.\n'
-        return 0 ;;
-      *) die "validation_error" "unknown flag for beam agents delete: $1" 2 ;;
+        *) die "validation_error" "unknown flag for beam agents delete: $1" 2 ;;
     esac
   done
   [ "$confirm" = "$id" ] || die "confirmation_required" "refusing to delete $id — first inspect the agent, obtain explicit user approval, then run: beam agents delete $id --confirm $id" 2
@@ -1964,10 +2036,7 @@ cmd_tasks_list() {
       --grouping) grouping="${2:-}"; shift 2 ;;
       --page) page="${2:-}"; shift 2 ;;
       --page-size) page_size="${2:-}"; shift 2 ;;
-      -h|--help)
-        printf 'Usage: beam tasks list [--agent-id ID] [--statuses A,B] [--draft|--live] [--ordering VALUE] [--start-date ISO] [--end-date ISO] [--grouping status|agent] [--page N] [--page-size N]\n'
-        return 0 ;;
-      *) die "validation_error" "unknown flag for beam tasks list: $1" 2 ;;
+        *) die "validation_error" "unknown flag for beam tasks list: $1" 2 ;;
     esac
   done
   for value in "$agent_id" "$statuses" "$ordering" "$start_date" "$end_date" "$grouping" "$page" "$page_size"; do
@@ -3009,7 +3078,6 @@ cmd_mcp_check() {
   while [ $# -gt 0 ]; do
     case "$1" in
       --tool) requested_tool="${2:-}"; shift 2 ;;
-      -h|--help) printf 'Usage: beam mcp check [--tool toolName]\n'; return 0 ;;
       *) die "validation_error" "unknown flag for beam mcp check: $1" 2 ;;
     esac
   done
@@ -3637,7 +3705,7 @@ cmd_uninstall() {
   if [ -d "$HOME/.config/beam-plugin/beam" ]; then rm -rf "$HOME/.config/beam-plugin/beam"; removed="$removed ~/.config/beam-plugin/beam"; fi
   printf '{"ok":true,"removed":"%s"}\n' "${removed# }"
   if [ -n "$npm_left" ]; then printf 'The copy from npm is still there. Remove it with: npm uninstall -g @beam-ai/cli\n' >&2; fi
-  printf 'Credentials kept in %s (run: beam logout to remove the current instance).\n' "$CONFIG_DIR" >&2
+  printf 'Credentials kept in %s (to remove one: beam logout <instance>).\n' "$CONFIG_DIR" >&2
   if [ -d "$CONFIG_DIR/settings-backup" ]; then
     printf 'Copies of your agents'"'"' settings files kept in %s. They can hold credentials of other servers. You can delete that folder.\n' "$CONFIG_DIR/settings-backup" >&2
   fi
@@ -3652,6 +3720,18 @@ main() {
   unset BEAM_LAUNCHED BEAM_NPM_COPY
   if [ $# -eq 0 ]; then cmd_help; exit 0; fi
   cmd="$1"; shift
+  case "$cmd" in
+    -h|--help|help|--version|version|discovery) ;;
+    *)
+      for word in "$@"; do
+        case "$word" in -h|--help)
+          help_for "$cmd" "${1:-}" || die "validation_error" "unknown command: $cmd (try beam --help)" 2
+          exit 0 ;;
+        esac
+      done
+      if [ $# -gt 0 ] && known_words "$cmd $1"; then two="$cmd $1"; (shift; check_words "$two" "$@") || exit $?
+      else check_words "$cmd" "$@"; fi ;;
+  esac
   if [ "${BEAM_MANAGED_CONTEXT:-}" = "1" ]; then
     case "$cmd" in login|logout|setup|register|uninstall|workspace|instance|mcp)
       # Workspace creation remains available through the operation contract.
@@ -3660,15 +3740,12 @@ main() {
       fi ;;
     esac
   fi
-  # The commands that have help of their own. It sends nothing, so no address stops it. Only with
-  # nothing after it: elsewhere the same text can be a name, and the command would go on.
-  case "$#:$cmd:${1:-}:${2:-}" in 1:whoami:-h:|1:whoami:--help:|2:workspace:create:-h|2:workspace:create:--help|2:agents:delete:-h|2:agents:delete:--help|2:agents:publish:-h|2:agents:publish:--help|2:tasks:list:-h|2:tasks:list:--help) asks_help=1 ;; esac
   # Discovery signs in on its own, so it needs no Beam session.
   case "$cmd" in -h|--help|help|--version|version|discovery) ;; *) load_session_context ;; esac
   # What repairs or removes a sign-in has to run. The bridge and the builder check for themselves.
   case "$cmd" in
     -h|--help|help|--version|version|discovery|manifest|setup|login|logout|instance|checkout|register|uninstall|mcp|docs|agent-builder) ;;
-    *) [ "$asks_help" = 1 ] || require_https "$API_BASE" BEAM_API_URL ;;
+    *) require_https "$API_BASE" BEAM_API_URL ;;
   esac
   case "$cmd" in
     -h|--help|help) cmd_help ;;
@@ -3677,7 +3754,7 @@ main() {
     setup) cmd_setup "$@" ;;
     doctor) cmd_doctor "$@" ;;
     login) cmd_login "$@" ;;
-    logout) cmd_logout ;;
+    logout) cmd_logout "$@" ;;
     instance) cmd_instance "$@" ;;
     checkout) cmd_checkout "$@" ;;
     whoami) cmd_whoami "$@" ;;

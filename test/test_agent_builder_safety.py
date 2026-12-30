@@ -135,7 +135,7 @@ class Safety(StandIn):
                 self.sign_in("BEAM_API_KEY=" + KEY, "BEAM_API_URL=" + address, "BEAM_CONNECT=1")
                 beam(*args, BEAM_CONFIG_DIR=str(self.home / "config"), BEAM_SESSION_ID="other")
                 self.assertNotIn("beam.invalid", sent.read_text() if sent.exists() else "")
-        for args, code in ((["whoami", "--help"], 0), (["agents", "delete", "--help"], 0), (["tasks", "list", "--help"], 0), (["mcp", "check", "--help"], 0), (["agents", "list", "--help"], 2)):
+        for args, code in ((["whoami", "--help"], 0), (["agents", "delete", "--help"], 0), (["tasks", "list", "--help"], 0), (["mcp", "check", "--help"], 0), (["agents", "list", "--help"], 0)):
             with self.subTest(args=args):
                 self.assertEqual(beam(*args, BEAM_API_URL="http://beam.invalid", BEAM_MCP_URL="http://beam.invalid").returncode, code)
         run = beam("login", "local", BEAM_LOCAL_DEV="1", BEAM_LOCAL_API_URL="http://beam.invalid")
