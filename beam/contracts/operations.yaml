@@ -88,7 +88,7 @@ operations:
     cli: beam agents history <agentId>
     status: ready
   agent.update-metadata:
-    execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"name":{"type":"string","maxLength":200000},"description":{"type":"string","maxLength":200000},"personality":{"type":"string","maxLength":200000},"restrictions":{"type":"string","maxLength":200000},"promptsFile":{"type":["object","array"],"description":"JSON payload staged by the host into a private file"}},"required":["agentId"],"additionalProperties":false},"commands":[[{"literal":"agent-builder"},{"literal":"update-metadata"},{"field":"agentId","kind":"value"},{"field":"name","kind":"value","optional":true,"flag":"--name"},{"field":"description","kind":"value","optional":true,"flag":"--description"},{"field":"personality","kind":"value","optional":true,"flag":"--personality"},{"field":"restrictions","kind":"value","optional":true,"flag":"--restrictions"},{"field":"promptsFile","kind":"json-file","optional":true,"flag":"--prompts-file"}]]}
+    execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"name":{"type":"string","maxLength":200000},"description":{"type":"string","maxLength":200000},"personality":{"type":"string","maxLength":200000},"restrictions":{"type":"string","maxLength":200000},"promptsFile":{"type":["object","array"],"description":"JSON payload staged by the host into a private file"},"confirm":{"type":"string","maxLength":200000,"description":"The agent id. Only after the user agreed to lose the trigger that the command names"}},"required":["agentId"],"additionalProperties":false},"commands":[[{"literal":"agent-builder"},{"literal":"update-metadata"},{"field":"agentId","kind":"value"},{"field":"name","kind":"value","optional":true,"flag":"--name"},{"field":"description","kind":"value","optional":true,"flag":"--description"},{"field":"personality","kind":"value","optional":true,"flag":"--personality"},{"field":"restrictions","kind":"value","optional":true,"flag":"--restrictions"},{"field":"promptsFile","kind":"json-file","optional":true,"flag":"--prompts-file"},{"field":"confirm","kind":"value","optional":true,"flag":"--confirm"}]]}
     safety: reversible-write
     mcp: agent_update_metadata
     cli: beam agent-builder update-metadata <agentId> ...
@@ -195,7 +195,7 @@ operations:
     cli: beam agent-builder deploy <specFile>
     postRead: graph.readiness
     status: ready
-    notes: "Lint and run with --dry-run --summary first. With --agent-id it rewrites the whole graph: include every node to keep; node ids change and an existing trigger is deleted. Stays a draft unless --publish is passed, which needs graph.publish's confirmation. Returns a readiness report; resolve every failure before testing or publishing."
+    notes: "Lint and run with --dry-run --summary first. With --agent-id it rewrites the whole graph: include every node to keep; node ids change and an existing trigger is deleted, so the command names it and asks for --confirm <agentId> first. Stays a draft unless --publish is passed, which needs graph.publish's confirmation. Returns a readiness report; resolve every failure before testing or publishing."
   graph.publish:
     execution: {"inputSchema":{"type":"object","properties":{"graphId":{"type":"string","maxLength":200000},"agentId":{"type":"string","maxLength":200000}},"required":["graphId","agentId"],"additionalProperties":false},"commands":[[{"literal":"agent-builder"},{"literal":"publish"},{"field":"graphId","kind":"value"},{"literal":"--agent-id"},{"field":"agentId","kind":"value"},{"literal":"--confirm"},{"field":"graphId","kind":"value"}]]}
     safety: external-effect
@@ -229,13 +229,13 @@ operations:
     status: ready
     notes: "A setting on an existing integration step, not a new step: the run asks for consent right before that tool runs."
   graph.add-node:
-    execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"nodeFile":{"type":["object","array"],"description":"JSON payload staged by the host into a private file"},"sourceNodeId":{"type":"string","maxLength":200000},"targetNodeId":{"type":"string","maxLength":200000},"integrationFile":{"type":["object","array"],"description":"JSON payload staged by the host into a private file"}},"required":["agentId","nodeFile"],"additionalProperties":false},"commands":[[{"literal":"agent-builder"},{"literal":"add-node"},{"field":"agentId","kind":"value"},{"field":"nodeFile","kind":"json-file"},{"field":"sourceNodeId","kind":"value","optional":true,"flag":"--source-node-id"},{"field":"targetNodeId","kind":"value","optional":true,"flag":"--target-node-id"},{"field":"integrationFile","kind":"json-file","optional":true,"flag":"--integration-file"}]]}
+    execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"nodeFile":{"type":["object","array"],"description":"JSON payload staged by the host into a private file"},"sourceNodeId":{"type":"string","maxLength":200000},"targetNodeId":{"type":"string","maxLength":200000},"integrationFile":{"type":["object","array"],"description":"JSON payload staged by the host into a private file"},"confirm":{"type":"string","maxLength":200000,"description":"The agent id. Only after the user agreed to lose the trigger that the command names"}},"required":["agentId","nodeFile"],"additionalProperties":false},"commands":[[{"literal":"agent-builder"},{"literal":"add-node"},{"field":"agentId","kind":"value"},{"field":"nodeFile","kind":"json-file"},{"field":"sourceNodeId","kind":"value","optional":true,"flag":"--source-node-id"},{"field":"targetNodeId","kind":"value","optional":true,"flag":"--target-node-id"},{"field":"integrationFile","kind":"json-file","optional":true,"flag":"--integration-file"},{"field":"confirm","kind":"value","optional":true,"flag":"--confirm"}]]}
     safety: reversible-write
     mcp: null
     cli: beam agent-builder add-node <agentId> <nodeFile> ...
     postRead: graph.readiness
     status: ready
-    notes: "Rewrites the graph: node ids change and an existing trigger is deleted. Re-read nodes afterwards and re-create the trigger."
+    notes: "Rewrites the graph: node ids change and an existing trigger is deleted, so the command names it and asks for --confirm <agentId> first. Re-read nodes afterwards and re-create the trigger."
   graph.remove-node:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"nodeId":{"type":"string","maxLength":200000}},"required":["agentId","nodeId"],"additionalProperties":false},"commands":[[{"literal":"agent-builder"},{"literal":"remove-node"},{"field":"agentId","kind":"value"},{"field":"nodeId","kind":"value"},{"literal":"--confirm"},{"field":"nodeId","kind":"value"}]]}
     safety: destructive-write
@@ -324,20 +324,20 @@ operations:
     status: ready
     notes: "Actions differ per workspace; always look them up. Gives the integrationProviderId for an integration trigger; a timer needs none."
   graph.create-trigger:
-    execution: {"inputSchema":{"type":"object","properties":{"triggerFile":{"type":["object","array"],"description":"JSON payload staged by the host into a private file"}},"required":["triggerFile"],"additionalProperties":false},"commands":[[{"literal":"agent-builder"},{"literal":"create-trigger"},{"field":"triggerFile","kind":"json-file"}]]}
+    execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"triggerFile":{"type":["object","array"],"description":"JSON payload staged by the host into a private file"}},"required":["agentId","triggerFile"],"additionalProperties":false},"commands":[[{"literal":"agent-builder"},{"literal":"create-trigger"},{"field":"triggerFile","kind":"json-file"},{"literal":"--confirm"},{"field":"agentId","kind":"value"}]]}
     safety: external-effect
     confirmation: explicit
     mcp: null
-    cli: beam agent-builder create-trigger <triggerFile>
+    cli: beam agent-builder create-trigger <triggerFile> --confirm <agentId>
     postRead: graph.trigger-readiness
     status: ready
     notes: "Once active, the agent starts runs on its own. One trigger per agent: delete the old one first. Add it last, after the graph is settled, because a graph rewrite deletes it."
   graph.update-trigger:
-    execution: {"inputSchema":{"type":"object","properties":{"triggerId":{"type":"string","maxLength":200000},"triggerFile":{"type":["object","array"],"description":"JSON payload staged by the host into a private file"}},"required":["triggerId","triggerFile"],"additionalProperties":false},"commands":[[{"literal":"agent-builder"},{"literal":"update-trigger"},{"field":"triggerId","kind":"value"},{"field":"triggerFile","kind":"json-file"}]]}
+    execution: {"inputSchema":{"type":"object","properties":{"triggerId":{"type":"string","maxLength":200000},"triggerFile":{"type":["object","array"],"description":"JSON payload staged by the host into a private file"}},"required":["triggerId","triggerFile"],"additionalProperties":false},"commands":[[{"literal":"agent-builder"},{"literal":"update-trigger"},{"field":"triggerId","kind":"value"},{"field":"triggerFile","kind":"json-file"},{"literal":"--confirm"},{"field":"triggerId","kind":"value"}]]}
     safety: external-effect
     confirmation: explicit
     mcp: null
-    cli: beam agent-builder update-trigger <triggerId> <triggerFile>
+    cli: beam agent-builder update-trigger <triggerId> <triggerFile> --confirm <triggerId>
     postRead: graph.trigger-readiness
     status: ready
   graph.toggle-trigger:
@@ -358,11 +358,11 @@ operations:
     postRead: graph.triggers
     status: ready
   graph.create-webhook:
-    execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000}},"required":["agentId"],"additionalProperties":false},"commands":[[{"literal":"agent-builder"},{"literal":"create-webhook"},{"field":"agentId","kind":"value"}]]}
+    execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000}},"required":["agentId"],"additionalProperties":false},"commands":[[{"literal":"agent-builder"},{"literal":"create-webhook"},{"field":"agentId","kind":"value"},{"literal":"--confirm"},{"field":"agentId","kind":"value"}]]}
     safety: external-effect
     confirmation: explicit
     mcp: null
-    cli: beam agent-builder create-webhook <agentId>
+    cli: beam agent-builder create-webhook <agentId> --confirm <agentId>
     postRead: graph.webhook-readiness
     status: ready
     notes: "Anyone with the URL can start runs; treat it as a secret."

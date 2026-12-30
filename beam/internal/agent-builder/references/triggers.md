@@ -53,9 +53,10 @@ The available actions are **dynamic per workspace** — always discover them wit
    ```
    The entry node is the one with objective `Entry Node`.
 
-3. **Create the trigger** from a JSON file:
+3. **Create the trigger** from a JSON file, after the user has said yes. Once
+   active, the agent starts runs by itself:
    ```bash
-   beam agent-builder create-trigger trigger.json
+   beam agent-builder create-trigger trigger.json --confirm <agentId>
    ```
 
 ---
@@ -65,7 +66,7 @@ The available actions are **dynamic per workspace** — always discover them wit
 > **Finalize the agent graph before adding triggers.** A trigger binds to a
 > node id, and any later full-graph rewrite (`deploy --agent-id`, `add-node`,
 > `remove-node`, `update-metadata`) regenerates node ids and cascade-deletes the
-> trigger. Build and settle the graph first; add the trigger last.
+> trigger. These commands name the trigger and ask for `--confirm` first. Build and settle the graph first; add the trigger last.
 
 `create-trigger` takes one JSON file. Required for every timer or integration
 trigger: `agentId`, `agentGraphNodeId` (the entry node ID), `title`, `prompt`,
@@ -158,7 +159,7 @@ want it running.
 To let an external system start the agent over HTTP:
 
 ```bash
-beam agent-builder create-webhook <agentId> --entry-node-id <entryNodeId>
+beam agent-builder create-webhook <agentId> --entry-node-id <entryNodeId> --confirm <agentId>
 beam agent-builder get-webhook <agentId>
 beam agent-builder delete-webhook <agentId> --confirm <agentId>
 ```
@@ -197,7 +198,7 @@ Condition operators: `is`, `is_not`, `contain`, `does_not_contain`, `any`,
 | Action | Command |
 |--------|---------|
 | List an agent's triggers | `get-triggers <agentId> <entryNodeId>` |
-| Update config / frequency | `update-trigger <triggerId> trigger.json` |
+| Update config / frequency | `update-trigger <triggerId> trigger.json --confirm <triggerId>` |
 | Turn a trigger off / on (flips `isDeactivated`) | `toggle-trigger <triggerId> --confirm <triggerId>` |
 | Delete | `delete-trigger <triggerId> --confirm <triggerId>` |
 

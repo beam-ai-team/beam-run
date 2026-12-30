@@ -138,6 +138,14 @@ nodes and integrations are saved, and blocks publication if any required field
 or graph contract is incomplete. Every `--publish` needs the user's yes and then
 `--confirm` with the agent's ID, or `--confirm publish` for a new agent.
 `remove-node --publish` takes the node's ID. A `--dry-run` needs no `--confirm`.
+Publishing makes the **whole draft** live, not only this change. Without the
+`--confirm`, the command names the other steps that differ from the live version
+(`alsoLive`). Show those to the user too.
+
+`deploy --agent-id`, `create --agent-id`, `add-node`, `remove-node` and
+`update-metadata` send the whole graph, and Beam then deletes the agent's trigger.
+When there is one, they name it and stop until you repeat them with
+`--confirm <agentId>` (`remove-node` takes the node's ID). Add it again afterwards.
 
 An update keeps the approval a step has when the spec leaves out
 `requires_consent`. Only an explicit `false` turns it off, and `steps` says so.
@@ -228,8 +236,8 @@ beam agent-builder update-edge EDGE_ID --agent-id AGENT_ID --condition "score is
 ```
 
 ### `update-metadata <agentId> [--name] [--description] [--personality] [--restrictions] [--prompts-file F] [--publish --confirm AGENT_ID]`
-Change agent-level metadata without touching nodes. Only the flags you pass are
-changed.
+Change agent-level metadata. Only the flags you pass are changed, but the steps
+are sent again with it: their IDs change and a trigger is deleted, so it asks first.
 ```bash
 beam agent-builder update-metadata AGENT_ID --name "New Name"
 ```
@@ -275,16 +283,16 @@ List available trigger actions for an integration (e.g. `google-mail`, `slack`,
 beam agent-builder trigger-actions google-mail
 ```
 
-### `create-trigger <triggerFile>`
+### `create-trigger <triggerFile> --confirm <agentId>`
 Create a trigger from a JSON file (see `references/triggers.md` for the shape).
 ```bash
-beam agent-builder create-trigger trigger.json
+beam agent-builder create-trigger trigger.json --confirm AGENT_ID
 ```
 
 ### `get-triggers <agentId> <entryNodeId>`
 List an agent's triggers.
 
-### `update-trigger <triggerId> <triggerFile>`
+### `update-trigger <triggerId> <triggerFile> --confirm <triggerId>`
 Update a trigger from a JSON file (only the fields present are changed). The
 saved payload is automatically re-read and returned as `triggerReadiness`.
 
@@ -302,7 +310,7 @@ Delete a trigger.
 ### `toggle-trigger <triggerId> --confirm <triggerId>`
 Activate or deactivate a trigger.
 
-### `create-webhook <agentId> [--entry-node-id ID]`
+### `create-webhook <agentId> --confirm <agentId> [--entry-node-id ID]`
 Create a webhook endpoint. Returns `webhookUrl` — the URL external systems POST
 JSON to (`<BEAM_API_URL>/<agentId>/webhook`).
 

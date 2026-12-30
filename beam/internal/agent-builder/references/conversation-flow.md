@@ -74,10 +74,12 @@ newsletter. I’ll report the Beam result and whether Slack would be called.
 
 ## Publishing
 
-Before publishing, name the live consequence in one sentence. A direct request
-to publish is sufficient authorization; do not ask for a redundant keyword.
+Before publishing, name the live consequence in one sentence and wait for a yes,
+also when the user asked to publish. Publishing makes the whole draft live, so
+name the other changed steps that the command lists. One clear yes to that is
+enough; do not ask for a keyword.
 
 ```markdown
 Publishing activates the Gmail trigger and allows qualifying alerts to post in
-#customer-escalations. Publishing now.
+#customer-escalations. It also makes your change to “Draft the reply” live. Shall I publish?
 ```

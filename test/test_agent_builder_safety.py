@@ -269,7 +269,7 @@ class Safety(unittest.TestCase):
         self.saved.unlink(missing_ok=True)
         def answer(path):
             body = {"/auth/access-token": {"idToken": "t"}, **(answers or {})}.get(path.split("?")[0], {})
-            return 200, {}, json.dumps(body() if callable(body) else body)
+            return 200, {}, json.dumps((body(path) if body.__code__.co_varnames[:1] == ("path",) else body()) if callable(body) else body)
         url, seen = self.serve(answer)
         run = self.beam(*args, BEAM_API_KEY=KEY, BEAM_WORKSPACE_ID="w", BEAM_API_URL=url, BEAM_LOCAL_DEV="1", program=program)
         return run, seen
@@ -376,7 +376,7 @@ class Safety(unittest.TestCase):
             for extra in ([], ["--confirm"], ["--confirm", "yes"]):
                 with self.subTest(command + extra):
                     run, seen = self.local(*command, *extra)
-                    self.assertEqual((run.returncode, seen), (2, []), run.stdout + run.stderr)
+                    self.assertEqual((run.returncode, self.writes), (2, []), run.stdout + run.stderr)
                     self.assertIn("confirmation_required", run.stdout)
                     self.assertIn("--confirm " + expected, run.stdout)
 
@@ -884,7 +884,7 @@ class Safety(unittest.TestCase):
             if one in drop and wrote:
                 raise ConnectionAbortedError
             body = {"/auth/access-token": {"idToken": "t"}, **(answers or {})}.get(one, {})
-            return 200, {}, json.dumps(body() if callable(body) else body)
+            return 200, {}, json.dumps((body(path) if body.__code__.co_varnames[:1] == ("path",) else body()) if callable(body) else body)
         url, _ = self.serve(answer)
         return lambda *args, program="agent-builder": self.beam(*args, BEAM_API_KEY=KEY, BEAM_WORKSPACE_ID="w", BEAM_API_URL=url, BEAM_LOCAL_DEV="1", program=program)
 
@@ -939,7 +939,7 @@ class Safety(unittest.TestCase):
                              "userDefinedFrequency": "week", "userDefinedFrequencyValue": 1, "userDefinedFrequencyDateTime": "2027-01-01T00:00:00Z", "timezone": "UTC",
                              "configuration": {"beamAction": "Timer", "integrationIdentifier": "timer", "hasAttachment": False, "shouldTriggerOnReply": False}}, "trigger.json")
         run = self.answering(status=[("/agent-trigger/11111111-1111-4111-8111-111111111111", 500, "{}", 1)], answers={"/agent-trigger": {"id": "tr"}})(
-            "create-trigger", trigger)
+            "create-trigger", trigger, "--confirm", "11111111-1111-4111-8111-111111111111")
         answer = json.loads(run.stdout)
         self.assertEqual((run.returncode, answer["saved"], answer["triggerId"]), (5, True, "tr"), run.stdout + run.stderr)
 
@@ -975,6 +975,86 @@ class Safety(unittest.TestCase):
         with self.assertRaises(beam.BeamError) as stopped:
             beam._start_test_tasks(type("A", (), {"post": staticmethod(post)}), "agent", ["one", "two", "three"], lambda i, t: t["id"], "started", ["one", "two", "three"])
         self.assertEqual({k: stopped.exception.extra[k] for k in ("started", "unknown", "notStarted")}, {"started": ["one"], "unknown": "two", "notStarted": ["three"]})
+
+    TIMER = {"agentId": "11111111-1111-4111-8111-111111111111", "agentGraphNodeId": "22222222-2222-4222-8222-222222222222", "title": "Daily", "prompt": "p",
+             "userDefinedFrequency": "week", "userDefinedFrequencyValue": 1, "userDefinedFrequencyDateTime": "2027-01-01T00:00:00Z", "timezone": "UTC",
+             "configuration": {"beamAction": "Timer", "integrationIdentifier": "timer", "hasAttachment": False, "shouldTriggerOnReply": False}}
+
+    def test_a_trigger_or_webhook_needs_a_yes(self):
+        """Each of them can make the agent start runs by itself."""
+        agent, trigger = self.TIMER["agentId"], self.file(self.TIMER)
+        for expected, write, command in ((agent, ("POST", "/agent-trigger"), ["create-trigger", trigger]), ("one", ("PATCH", "/agent-trigger/one"), ["update-trigger", "one", trigger]),
+                                         ("agent", ("POST", "/agent/webhook"), ["create-webhook", "agent"])):
+            for extra in ([], ["--confirm"], ["--confirm", "yes"]):
+                with self.subTest(command[0], extra=extra):
+                    run, _ = self.local(*command, *extra)
+                    self.assertEqual((run.returncode, self.writes), (2, []), run.stdout + run.stderr)
+                    self.assertEqual(json.loads(run.stdout)["code"], "confirmation_required")
+                    self.assertIn("--confirm " + expected, run.stdout)
+            run, _ = self.local(*command, "--confirm", expected)
+            self.assertEqual((run.returncode, [w[:2] for w in self.writes]), (0, [write]), run.stdout + run.stderr)
+
+    def graphs(self, live, draft, **more):
+        """Answers for an agent with a live graph and a draft. Each is a list of steps."""
+        return {"/agent-graphs/history/agent": {"graphs": [{"id": "live", "isActive": True}, {"id": "graph", "isDraft": True}]},
+                "/agent-graphs/agent": lambda path: {"agentId": "agent", "draftGraphId": "graph", "graph": {"id": "live", "nodes": live} if "graphId=live" in path else {"id": "graph", "nodes": draft}},
+                "/agent-graphs/agent/nodes/lite": {"graphId": "graph", "nodes": draft}, **{"/agent-graphs/agent/nodes/" + n["id"]: n for n in draft}, **more}
+
+    def test_publishing_names_every_step_that_goes_live(self):
+        def step(name, objective, prompt, asks=False):
+            return {"id": name, "objective": objective, "nodeType": "executionNode", "toolConfiguration": {"id": "t" + name, "toolFunctionName": "Mail_Send", "requiresConsent": asks, "prompt": prompt}}
+        live = [step("a", "Write it", "old"), step("b", "Send it", "p", True), step("c", "Log it", "p"), step("d", "Same", "p")]
+        draft = [step("a2", "Write it", "old"), step("b2", "Send it", "p"), step("d2", "Same", "p"), step("e2", "Post it", "p")]
+        text = self.home / "prompt.md"
+        text.write_text("Do it.")
+        answers = self.graphs(live, draft)
+        for command, target in ((["update-node-prompt", "agent", "a2", str(text), "--publish"], "agent"), (["update-node-params", "agent", "a2", "--publish"], "agent"),
+                                (["publish", "graph", "--agent-id", "agent"], "graph")):
+            with self.subTest(command[0]):
+                run, _ = self.local(*command, answers=answers)
+                answer = json.loads(run.stdout)
+                self.assertEqual((run.returncode, self.writes, answer["code"]), (2, [], "confirmation_required"))
+                self.assertEqual(answer["alsoLive"], ["Send it", "Post it (new)", "Log it (removed)"])
+                self.assertIn("whole draft", answer["error"])
+                for name in ("Send it", "Post it", "Log it"):
+                    self.assertIn(name, answer["error"])
+                self.assertNotIn("Same", answer["error"])
+        run, _ = self.local("update-node-prompt", "agent", "a2", str(text), "--publish", answers={**answers, "/agent-graphs/history/agent": {}})
+        self.assertIn("could not be read", json.loads(run.stdout)["error"])
+
+    def test_an_update_that_deletes_a_trigger_names_it_first(self):
+        """Every one of these sends the whole graph again, and Beam then deletes the trigger."""
+        nodes = [{"id": "e", "objective": "Start", "isEntryNode": True}, self.STEP]
+        new, spec = self.file({"name": "Post", "objective": "Post it"}), self.file(self.spec(("k", "Send", "Send it", {})), "spec.json")
+        for command, expected in ((["update-metadata", "agent", "--name", "x"], "agent"), (["add-node", "agent", new], "agent"), (["remove-node", "agent", "n"], "n"),
+                                  (["deploy", spec, "--agent-id", "agent"], "agent"), (["create", spec, "--agent-id", "agent"], "agent")):
+            for name, triggers in (("has one", {"triggers": [{"id": "t", "title": "Daily report"}]}), ("none", {"triggers": []}), ("unreadable", None)):
+                with self.subTest(command=command[0], name=name):
+                    beam = self.answering(status=[] if triggers else [("/agent-trigger/agent", 500, "no", 1)], answers={
+                        "/agent-graphs/agent": {"agentId": "agent", "draftGraphId": "graph", "graph": {"id": "graph", "nodes": nodes}}, "/agent-trigger/agent": triggers})
+                    run = beam(*command)
+                    if name == "none" and command[0] != "remove-node":
+                        self.assertEqual([w[0] for w in self.writes[:1]], ["PUT"], run.stdout)
+                        continue
+                    self.assertEqual((run.returncode, self.writes), (2, []), run.stdout)
+                    self.assertIn("--confirm " + expected, run.stdout)
+                    if name != "none":
+                        self.assertIn("Daily report" if triggers else "could not be read", run.stdout)
+                    run = beam(*command, "--confirm", expected)
+                    self.assertEqual([w[0] for w in self.writes[:1]], ["PUT"], run.stdout)
+
+    def test_a_live_graph_is_not_edited(self):
+        node, live = self.STEP, {**self.STEP, "id": "old"}
+        answers = self.graphs([{**live, "childEdges": [{"id": "live-edge"}]}], [{**node, "childEdges": [{"id": "edge"}]}])
+        tool, prompt = self.file({"toolFunctionName": "Mail_Send", "toolName": "T"}, "tool.json"), self.file("x", "prompt.md")
+        for command in (["attach-tool", "agent", "live", "old", tool], ["update-node", "agent", "live", self.file({"id": "old"})], ["update-node", "agent", "graph", self.file({"id": "old"}, "b.json")],
+                        ["update-node-params", "agent", "old", "--input-params-file", self.file([], "p.json")], ["update-node-prompt", "agent", "old", prompt],
+                        ["update-node-consent", "agent", "old", "true"], ["update-edge", "live-edge", "--agent-id", "agent"], ["attach-mcp-tools", "agent", "old", self.file([{"integrationId": "a", "tools": [{"toolId": "b"}]}], "m.json")]):
+            with self.subTest(command):
+                run, _ = self.local(*command, answers={**answers, "/agent-graphs/agent/nodes/old": live})
+                self.assertEqual((run.returncode, self.writes), (2, []), run.stdout)
+        run, _ = self.local("update-edge", "edge", "--agent-id", "agent", answers=answers)
+        self.assertEqual([w[1] for w in self.writes], ["/agent-graphs/update-edge/edge"], run.stdout)
 
 
 if __name__ == "__main__":

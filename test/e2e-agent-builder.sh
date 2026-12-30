@@ -213,7 +213,7 @@ for bad_cfg in ({"maxConcurrency": 0}, {"maxConcurrency": 11}, {"maxConcurrency"
 # A consent step in the body makes Beam run one item at a time.
 body_key = next(n["key"] for n in base["nodes"] if n.get("parent") == loop_key)
 serial = with_loop(maxConcurrency=3)
-serial.setdefault("integrations", []).append({"node_key": body_key, "requires_consent": True})
+serial.setdefault("integrations", []).append({"node_key": body_key, "tool_function_name": "Mail_Send", "tool_name": "Mail", "requires_consent": True})
 assert rejected(serial)
 serial["nodes"][[n["key"] for n in serial["nodes"]].index(loop_key)]["node_configurations"]["maxConcurrency"] = 1
 module._validate_spec(serial)

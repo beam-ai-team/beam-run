@@ -2491,6 +2491,7 @@ def cmd_create(api, args):
     if args.dry_run:
         return {"dryRun": True, "nodeCount": len(payload["nodes"]), "payload": payload, "steps": steps}
     if args.agent_id:
+        _ask_about_triggers(api, args, existing["graph"]["nodes"])
         result = api.put(f"/agent-graphs/{args.agent_id}", payload)
     else:
         result = api.post("/agent-graphs/complete", payload)
@@ -2555,6 +2556,7 @@ def cmd_deploy(api, args):
                          "onto its node_key and links are re-resolved.")}
 
     if args.agent_id:
+        _ask_about_triggers(api, args, existing["graph"]["nodes"])
         result = api.put(f"/agent-graphs/{args.agent_id}", payload)
     else:
         result = api.post("/agent-graphs/complete", payload)
@@ -2595,10 +2597,9 @@ def cmd_deploy(api, args):
                       "detail": "All links OK" if all_ok else "Some linked params are broken."})
         published = False
         if args.publish:
-            readiness = _require_publish_ready(api, agent_id, graph_id)
+            readiness, _ = _publish(api, agent_id, graph_id)
             steps.append({"step": "readiness", "status": "ok",
                           "detail": readiness["summary"]})
-            api.patch(f"/agent-graphs/{graph_id}/publish")
             published = True
             steps.append({"step": "publish", "status": "ok", "detail": f"Published {graph_id}"})
             progress("Published.")
@@ -2761,10 +2762,9 @@ def cmd_deploy(api, args):
     # Step 6 - publish -----------------------------------------------------
     published = False
     if args.publish:
-        readiness = _require_publish_ready(api, agent_id, graph_id)
+        readiness, _ = _publish(api, agent_id, graph_id)
         steps.append({"step": "readiness", "status": "ok",
                       "detail": readiness["summary"]})
-        api.patch(f"/agent-graphs/{graph_id}/publish")
         published = True
         steps.append({"step": "publish", "status": "ok", "detail": f"Published {graph_id}"})
         progress("Published.")
@@ -2785,10 +2785,94 @@ def _deploy_result(agent_id, graph_id, published, verified, steps):
 # Commands - graph mutation
 # ===========================================================================
 
+def _check_is_draft(api, agent_id, graph_id=None, node_id=None, edge_id=None):
+    """Refuse an id that belongs to the live version. If that can't be read, Beam itself has to decide."""
+    try:
+        live, draft = _agent_graph_ids(api, agent_id)
+        if not live or live == draft:
+            return
+        wrong = graph_id == live
+        if not wrong and (node_id or edge_id):
+            def ids(graph):
+                nodes = (_load_graph(api, agent_id, graph) or {}).get("nodes") or []
+                return {n["id"] for n in nodes} if node_id else {e.get("id") for n in nodes for e in (n.get("childEdges") or []) + (n.get("parentEdges") or [])}
+            wrong = (node_id or edge_id) in ids(live) - ids(draft)
+    except BeamError:
+        return
+    if wrong:
+        raise BeamError(f"{graph_id if graph_id == live else node_id or edge_id} belongs to the live version of the agent. Edits go to the draft. Nothing was changed.",
+                        code="validation_error", extra={"liveGraphId": live, "draftGraphId": draft},
+                        next_step=f"Take the ids of the draft from beam agent-builder get-nodes {agent_id}")
+
+
+def _draft_changes(api, agent_id, but=None):
+    """What differs between the draft and the live version, by step. but: a step that needs no mention. None if that can't be read."""
+    def what(node, names):
+        tool = {k: v for k, v in (node.get("toolConfiguration") or {}).items() if k in (
+            "toolFunctionName", "prompt", "preferredModel", "fallbackModels", "requiresConsent", "integrationProviderId", "code")}
+        for side in ("inputParams", "outputParams"):
+            tool[side] = [[p.get(k) for k in ("paramName", "paramDescription", "fillType", "staticValue", "linkedOutputParamName", "dataType", "required")]
+                          for p in (node.get("toolConfiguration") or {}).get(side) or []]
+        edges = sorted([names.get(e.get("targetAgentGraphNodeId")) or "", str(e.get("condition") or ""), json.dumps(e.get("conditionGroups"), sort_keys=True)]
+                       for e in node.get("childEdges") or [])
+        return json.dumps([node.get("nodeType"), node.get("nodeConfigurations"), node.get("onError"), node.get("evaluationCriteria") or [], tool, edges], sort_keys=True)
+
+    try:
+        live, draft = _agent_graph_ids(api, agent_id)
+        versions = [(_load_graph(api, agent_id, one) or {}).get("nodes") or [] for one in (live, draft)]
+    except BeamError:
+        return None
+    live, draft = ([(n, _objective(n), what(n, {m["id"]: _objective(m) for m in nodes})) for n in nodes] for nodes in versions)
+    seen = {(name, is_) for _, name, is_ in live}
+    names = {name for _, name, _ in live}
+    return [name if name in names else f"{name} (new)" for n, name, is_ in draft if (name, is_) not in seen and n["id"] != but] + [
+        f"{name} (removed)" for _, name, _ in live if name not in {one for _, one, _ in draft}]
+
+
+def _publish(api, agent_id, graph_id):
+    """The one way to make a draft live. Returns the readiness report and what went live."""
+    readiness = _require_publish_ready(api, agent_id, graph_id)
+    changes = _draft_changes(api, agent_id)
+    api.patch(f"/agent-graphs/{graph_id}/publish")
+    return readiness, changes
+
+
+def _need_yes(given, expected, effect, extra=None):
+    if given != expected:
+        raise BeamError(f"{effect}. Nothing was changed.", code="confirmation_required", extra=extra,
+                        next_step="Show the user what will change and get an explicit yes. "
+                                  f"Then repeat the command with --confirm {expected}")
+
+
+def _triggers_at_stake(api, agent_id, nodes):
+    """The titles of the agent's triggers, which Beam deletes when the whole graph is sent. None if they can't be read."""
+    entry = next((n for n in nodes if n.get("isEntryNode")), None)
+    if not entry:
+        return []
+    try:
+        data = api.t_get(f"/agent-trigger/{agent_id}", params={"agentGraphNodeId": entry["id"]})
+    except BeamError as exc:
+        return [] if exc.status == 404 else None
+    found = data if isinstance(data, list) else (data or {}).get("triggers", [data])
+    return [str(t.get("title") or t["id"]) for t in found if isinstance(t, dict) and t.get("id")]
+
+
+def _trigger_loss(titles):
+    if titles is None:
+        return "The agent's triggers could not be read, and Beam deletes a trigger when the whole graph is sent again, as this does"
+    return "This sends the whole graph again, and Beam then deletes the agent's trigger, which has to be made again after it: " + ", ".join(json.dumps(t, ensure_ascii=False) for t in titles)
+
+
+def _ask_about_triggers(api, args, nodes, expected=None):
+    titles = _triggers_at_stake(api, args.agent_id, nodes)
+    if titles != []:
+        _need_yes(args.confirm, expected or args.agent_id, _trigger_loss(titles), {"triggers": titles})
+    return titles
+
+
 def cmd_publish(api, args):
-    readiness = _require_publish_ready(api, args.agent_id, args.graph_id)
-    api.patch(f"/agent-graphs/{args.graph_id}/publish")
-    return {"published": True, "graphId": args.graph_id, "readiness": readiness}
+    readiness, changes = _publish(api, args.agent_id, args.graph_id)
+    return {"published": True, "agentId": args.agent_id, "graphId": args.graph_id, "wentLive": changes, "readiness": readiness}
 
 
 def _validate_tool_file(tool, *fields):
@@ -2800,6 +2884,7 @@ def _validate_tool_file(tool, *fields):
 def cmd_attach_tool(api, args):
     tc = _read_json_file(args.toolconfig_file, "Tool-config file")
     _validate_tool_file(tc, "toolFunctionName", "toolName")
+    _check_is_draft(api, args.agent_id, args.graph_id, args.node_id)
     if tc.get("requiresConsent") is None and _saved_approval(api, args.agent_id, args.node_id):
         tc["requiresConsent"] = True
     node_payload = {
@@ -2857,6 +2942,7 @@ def cmd_attach_mcp_tools(api, args):
                 "Each MCP attachment requires at least one tools[].toolId, without spaces.",
                 code="validation_error",
             )
+    _check_is_draft(api, args.agent_id, node_id=args.node_id)
     node = api.get(f"/agent-graphs/{args.agent_id}/nodes/{args.node_id}")
     node.pop("agentGraph", None)
     if not node.get("toolConfiguration"):
@@ -2885,6 +2971,7 @@ def cmd_update_node(api, args):
                         next_step="Copy the id from beam agent-builder get-nodes.")
     if node_obj.get("nodeType") == "loopingNode":
         _check_loop_run_settings(node_obj.get("objective") or node_id, node_obj.get("nodeConfigurations") or {})
+    _check_is_draft(api, args.agent_id, args.graph_id, node_id)
     tc = node_obj.get("toolConfiguration") or {}
     if tc and tc.get("requiresConsent") is None and _saved_approval(api, args.agent_id, node_id):
         tc["requiresConsent"] = True
@@ -2908,6 +2995,7 @@ def cmd_update_node_prompt(api, args):
     via update-node, and re-reads to confirm the change persisted.
     """
     prompt = _read_text_file(args.prompt_file, "Prompt file")
+    _check_is_draft(api, args.agent_id, node_id=args.node_id)
     node = api.get(f"/agent-graphs/{args.agent_id}/nodes/{args.node_id}")
     node.pop("agentGraph", None)
     tc = node.get("toolConfiguration")
@@ -2936,8 +3024,7 @@ def cmd_update_node_prompt(api, args):
         )
     published = False
     if args.publish:
-        readiness = _require_publish_ready(api, args.agent_id, graph_id)
-        api.patch(f"/agent-graphs/{graph_id}/publish")
+        _publish(api, args.agent_id, graph_id)
         published = True
     return {"updated": True, "verified": True, "nodeId": args.node_id,
             "agentId": args.agent_id, "graphId": graph_id, "published": published}
@@ -2950,6 +3037,7 @@ def cmd_update_node_consent(api, args):
     does not add a graph node, edge, branch, or separate approval step.
     """
     requires_consent = args.requires_consent == "true"
+    _check_is_draft(api, args.agent_id, node_id=args.node_id)
     node = api.get(f"/agent-graphs/{args.agent_id}/nodes/{args.node_id}")
     node.pop("agentGraph", None)
     tc = node.get("toolConfiguration")
@@ -2982,6 +3070,7 @@ def cmd_update_node_params(api, args):
         body["outputParams"] = _read_json_file(args.output_params_file, "Output-params file")
     if not body:
         raise BeamError("Provide --input-params-file and/or --output-params-file.")
+    _check_is_draft(api, args.agent_id, node_id=args.node_id)
     api.patch(f"/agent-graphs/{args.agent_id}/nodes/{args.node_id}/input-output-params",
               body=body)
     graph_id = _maybe_publish(api, args)
@@ -2996,6 +3085,7 @@ def cmd_update_edge(api, args):
     if args.condition_groups_file:
         body["conditionGroups"] = _read_json_file(
             args.condition_groups_file, "Condition-groups file")
+    _check_is_draft(api, args.agent_id, edge_id=args.edge_id)
     api.put(f"/agent-graphs/update-edge/{args.edge_id}", body)
     return {"updated": True, "agentId": args.agent_id, "edgeId": args.edge_id}
 
@@ -3020,6 +3110,7 @@ def cmd_update_metadata(api, args):
         if args.restrictions is not None:
             settings["agentRestrictions"] = args.restrictions
         payload["settings"] = settings
+    _ask_about_triggers(api, args, payload["nodes"])
     result = api.put(f"/agent-graphs/{args.agent_id}", payload)
     graph_id = result.get("draftGraphId")
     # Beam may materialize a fresh draft-node set for a whole-graph update.
@@ -3030,8 +3121,7 @@ def cmd_update_metadata(api, args):
                      for n in nodes_data.get("nodes", []) or []]
     published = False
     if args.publish and graph_id:
-        _require_publish_ready(api, args.agent_id, graph_id)
-        api.patch(f"/agent-graphs/{graph_id}/publish")
+        _publish(api, args.agent_id, graph_id)
         published = True
     return {"updated": True, "agentId": args.agent_id, "agentName": payload["agentName"],
             "graphId": graph_id, "nodes": current_nodes, "published": published}
@@ -3169,6 +3259,7 @@ def cmd_add_node(api, args):
     # update DTO, so omitting them keeps the agent's existing metadata (the GET
     # response nests agentName under graph.agent.name, so sending the top-level
     # value would send null and blank the agent).
+    _ask_about_triggers(api, args, existing_nodes)
     result = api.put(f"/agent-graphs/{args.agent_id}", {"nodes": existing_nodes})
     graph_id = result.get("draftGraphId")
     # Do not report the client-generated ID as authoritative: Beam can replace
@@ -3208,8 +3299,7 @@ def cmd_add_node(api, args):
     steps.append({"step": "verify", "status": "ok" if all_ok else "warning"})
     published = False
     if args.publish and graph_id:
-        _require_publish_ready(api, args.agent_id, graph_id)
-        api.patch(f"/agent-graphs/{graph_id}/publish")
+        _publish(api, args.agent_id, graph_id)
         published = True
     return {"added": True, "agentId": args.agent_id, "graphId": graph_id,
             "newNodeId": actual_new_node_id, "verificationPassed": all_ok,
@@ -3266,8 +3356,7 @@ def cmd_remove_node(api, args):
     graph_id = result.get("draftGraphId")
     published = False
     if args.publish and graph_id:
-        _require_publish_ready(api, args.agent_id, graph_id)
-        api.patch(f"/agent-graphs/{graph_id}/publish")
+        _publish(api, args.agent_id, graph_id)
         published = True
     return {"removed": True, "agentId": args.agent_id, "graphId": graph_id,
             "removedNodeId": args.node_id, "published": published}
@@ -3583,6 +3672,7 @@ def cmd_create_trigger(api, args):
         if field not in spec:
             raise BeamError(f"Trigger file is missing required field '{field}'.")
     _require_trigger_preflight(spec)
+    _need_yes(args.confirm, spec["agentId"], "This adds a trigger. Once active, the agent starts runs by itself")
     body = {
         "title": spec["title"],
         "prompt": spec["prompt"],
@@ -5213,9 +5303,9 @@ def _maybe_publish(api, args):
         return None
     nodes_data = api.get(f"/agent-graphs/{args.agent_id}/nodes/lite")
     graph_id = nodes_data.get("graphId")
-    if graph_id:
-        _require_publish_ready(api, args.agent_id, graph_id)
-        api.patch(f"/agent-graphs/{graph_id}/publish")
+    if not graph_id:
+        raise BeamError("Beam's answer has no draft to publish.", code="api_error")
+    _publish(api, args.agent_id, graph_id)
     return graph_id
 
 
@@ -5508,7 +5598,7 @@ def build_parser():
     s.add_argument("--mode", choices=["live", "test"])
 
     for name, command in sub.choices.items():
-        if name in _CONFIRM or any(action.dest == "publish" for action in command._actions):
+        if name in _CONFIRM or name in _MAY_CONFIRM or any(action.dest == "publish" for action in command._actions):
             command.add_argument("--confirm", nargs="?", metavar="ID", help="Repeat the id, after the user has said yes.")
     return p
 
@@ -5694,12 +5784,18 @@ _CONFIRM = {
     "publish": ("graph_id", "Publishing makes this draft live"),
     "remove-node": ("node_id", "This removes the step and any trigger the agent has"),
     "delete-trigger": ("trigger_id", "This deletes the trigger"),
+    "update-trigger": ("trigger_id", "This changes when the agent starts runs by itself"),
+    "create-webhook": ("agent_id", "This makes a URL. Anyone who has it can start runs of the agent"),
     "toggle-trigger": ("trigger_id", "This turns the trigger on or off. When on, the agent starts runs by itself"),
     "delete-webhook": ("agent_id", "This deletes the webhook. Its URL stops working"),
 }
 
 
-def _check_confirmed(args):
+# These ask only if there is a trigger to lose, or for the agent named in the file.
+_MAY_CONFIRM = ("deploy", "create", "add-node", "update-metadata", "create-trigger")
+
+
+def _check_confirmed(args, api=None):
     if getattr(args, "dry_run", False):
         return
     if args.command in _CONFIRM:
@@ -5711,10 +5807,23 @@ def _check_confirmed(args):
         return
     if getattr(args, "publish", False) and args.command in _CONFIRM:
         effect += ", and --publish makes that live at once"
-    if args.confirm != expected:
-        raise BeamError(f"{effect}. Nothing was changed.", code="confirmation_required",
-                        next_step="Show the user what will change and get an explicit yes. "
-                                  f"Then repeat the command with --confirm {expected}")
+    if args.confirm == expected:
+        return
+    extra = {}
+    if api and args.command == "remove-node":
+        try:
+            titles = _triggers_at_stake(api, args.agent_id, _whole_graph(api, args.agent_id)["graph"]["nodes"])
+        except BeamError:
+            titles = None
+        if titles != []:
+            effect, extra["triggers"] = f"{effect}. {_trigger_loss(titles)}", titles
+    if api and getattr(args, "agent_id", None) and (args.command == "publish" or getattr(args, "publish", False)):
+        also = _draft_changes(api, args.agent_id, but=getattr(args, "node_id", None))
+        extra["alsoLive"] = also
+        effect += ", and with it the whole draft. " + (
+            "What else is in it could not be read" if also is None else "Different from the live version now: " + ", ".join(json.dumps(n, ensure_ascii=False) for n in also)
+            if also else "It has no other changes now")
+    _need_yes(args.confirm, expected, effect, extra)
 
 
 def _how_to_check(command, agent_id, publishes):
@@ -5763,7 +5872,6 @@ def main(argv=None):
     handler = COMMANDS[args.command]
     try:
         _check_ids(args)
-        _check_confirmed(args)
         # A new-agent `deploy --dry-run` builds purely locally and does not need
         # credentials.  An update dry-run (`--agent-id`) must first read the
         # current graph in order to merge and verify the proposed patch, so it
@@ -5783,6 +5891,7 @@ def main(argv=None):
                     pass
         else:
             api = Api(*resolve_creds())
+        _check_confirmed(args, api)
         result = handler(api, args)
         if args.command in ("deploy", "create", "add-node"):
             result.update(_model_report())
