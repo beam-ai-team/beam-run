@@ -1962,16 +1962,23 @@ def _check_consent(agent_id, graph_id, node_id, expected, saved_node):
 _PROMPT_ONLY = ("custom_gpt_tool", "gpt_tool")
 
 
-def _is_copy_of(api, asked, saved_node):
-    """Beam saves a prompt-only tool as a copy with a name of its own. An integration keeps its name."""
-    kind = ((saved_node.get("toolConfiguration") or {}).get("originalTool") or {}).get("type")
-    if not _tool(saved_node) or kind and kind not in _PROMPT_ONLY:
-        return False
+def _is_prompt_only(api, name):
     try:
-        found = (api.get("/tool/active-tools", params={"type": "custom_integration_tool", "searchKeyword": asked}) or {}).get("tools") or []
+        found = (api.get("/tool/active-tools", params={"type": "custom_integration_tool", "searchKeyword": name}) or {}).get("tools") or []
     except BeamError:
         return False
-    return any(t.get("toolFunctionName") == asked and t.get("type") in _PROMPT_ONLY for t in found)
+    return any(t.get("toolFunctionName") == name and t.get("type") in _PROMPT_ONLY for t in found)
+
+
+def _is_copy_of(api, asked, saved_node):
+    """Beam saves a prompt-only tool as a copy with a name of its own. An integration keeps its name.
+
+    The saved tool has to be known as prompt-only too, and has no account. If not, it can be the one from before the change."""
+    tool = saved_node.get("toolConfiguration") or {}
+    name, kind = _tool(saved_node), (tool.get("originalTool") or {}).get("type")
+    if not name or tool.get("integrationProviderId") or tool.get("testIntegrationProviderId"):
+        return False
+    return (kind in _PROMPT_ONLY if kind else _is_prompt_only(api, name)) and _is_prompt_only(api, asked)
 
 
 def _check_tool(api, agent_id, graph_id, node_id, expected, saved_node):
