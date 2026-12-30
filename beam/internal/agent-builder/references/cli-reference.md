@@ -99,7 +99,8 @@ beam agent-builder get-node AGENT_ID NODE_ID_1 NODE_ID_2
 → `{"node": {...}}` for one ID, `{"nodes": [...]}` for several.
 
 ### `get-graph <agentId> [--full]`
-Get the whole agent graph (compact summary, or raw JSON with `--full`).
+Get the whole agent graph (compact summary with the rules of each route, or raw
+JSON with `--full`).
 ```bash
 beam agent-builder get-graph AGENT_ID
 ```
@@ -139,8 +140,12 @@ or graph contract is incomplete. Every `--publish` needs the user's yes and then
 `--confirm` with the agent's ID, or `--confirm publish` for a new agent.
 `remove-node --publish` takes the node's ID. A `--dry-run` needs no `--confirm`.
 Publishing makes the **whole draft** live, not only this change. Without the
-`--confirm`, the command names the other steps that differ from the live version
-(`alsoLive`). Show those to the user too.
+`--confirm`, the command names every step that differs from the live version and
+the fields that do (`alsoLive`), and any trigger that goes. One `--confirm` is the
+yes to all of it, so show the user the whole message.
+
+After a lost answer, `saved` and `published` are `null` when nobody knows. `false`
+means that it surely didn't happen.
 
 `deploy --agent-id`, `create --agent-id`, `add-node`, `remove-node` and
 `update-metadata` send the whole graph, and Beam then deletes the agent's trigger.

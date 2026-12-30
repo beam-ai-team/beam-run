@@ -298,10 +298,10 @@ class Safety(StandIn):
                 ("agent", ["update-node-prompt", "agent", "node", str(text), "--publish"]),
                 ("agent", ["update-node-params", "agent", "node", "--publish"]),
                 ("agent", ["update-metadata", "agent", "--name", "x", "--publish"]),
-                ("agent", ["add-node", "agent", self.file({}), "--publish"])):
+                ("agent", ["add-node", "agent", self.file({"name": "Post", "objective": "Post it"}), "--publish"])):
             for extra in ([], ["--confirm"], ["--confirm", "yes"]):
                 with self.subTest(command + extra):
-                    run, seen = self.local(*command, *extra)
+                    run, seen = self.local(*command, *extra, answers={"/agent-graphs/agent": {"graph": {"id": "graph", "nodes": [{**self.STEP, "id": "node"}]}}})
                     self.assertEqual((run.returncode, self.writes), (2, []), run.stdout + run.stderr)
                     self.assertIn("confirmation_required", run.stdout)
                     self.assertIn("--confirm " + expected, run.stdout)
@@ -926,7 +926,7 @@ class Safety(StandIn):
                 run, _ = self.local(*command, answers=answers)
                 answer = json.loads(run.stdout)
                 self.assertEqual((run.returncode, self.writes, answer["code"]), (2, [], "confirmation_required"))
-                self.assertEqual(answer["alsoLive"], ["Send it", "Post it (new)", "Log it (removed)"])
+                self.assertEqual(answer["alsoLive"], ["Send it (no longer asks a person first)", "Post it (new)", "Log it (removed)"])
                 self.assertIn("whole draft", answer["error"])
                 for name in ("Send it", "Post it", "Log it"):
                     self.assertIn(name, answer["error"])
@@ -1023,7 +1023,6 @@ class Safety(StandIn):
                 self.assertEqual([(e["targetAgentGraphNodeId"], e["condition"], e.get("conditionGroups")) for e in sent["c"]["childEdges"]], [("b", "not paid", ["not paid"]), ("z", "paid", ["paid"])])
                 self.assertEqual([e["condition"] for e in sent["z"]["parentEdges"]], ["paid"])
 
-
     def playing(self, saved, live=()):
         """A server that keeps what it is sent, so that what a command reads back is what it wrote."""
         draft, applied = [list(saved)], []
@@ -1040,6 +1039,74 @@ class Safety(StandIn):
         self.saved.unlink(missing_ok=True)
         url, _ = self.serve(answer)
         return lambda *args: self.beam(*args, BEAM_API_KEY=KEY, BEAM_WORKSPACE_ID="w", BEAM_API_URL=url, BEAM_LOCAL_DEV="1")
+
+    def test_a_yes_covers_every_field_that_differs(self):
+        """Also on the step the command is about. A field that nobody here knows is named by its own name."""
+        def step(version, tool=None, **more):
+            return {"id": version + "n", "objective": "Send it", "nodeType": "executionNode", "createdAt": version, "yCoordinate": len(version), "agentGraphId": version, "childEdges": [
+                        {"id": version + "e", "sourceAgentGraphNodeId": version + "n", "targetAgentGraphNodeId": version + "m", "condition": ""}],
+                    "toolConfiguration": {"id": version + "t", "toolFunctionName": "Mail_Send", "requiresConsent": True, "prompt": "p", "agentGraphNodeId": version + "n",
+                                          "inputParams": [{"id": version + "i", "paramName": "to", "fillType": "linked", "linkParamOutputId": version + "o"}], **(tool or {})}, **more}
+        def last(version, outputs=("done", "text")):
+            return {"id": version + "m", "objective": "Log it", "nodeType": "executionNode", "toolConfiguration": {"id": version + "u", "toolFunctionName": "Log", "outputParams": [
+                {"id": version + ("o" if name == "done" else "p"), "paramName": name} for name in outputs]}}
+        prompt = self.home / "prompt.md"
+        prompt.write_text("Do it.")
+        edge = step("draft")["childEdges"][0]
+        for name, changed, says in (
+                ("nothing", {}, None), ("approval", {"tool": {"requiresConsent": False}}, "no longer asks a person first"), ("account", {"tool": {"integrationProviderId": "other"}}, "account"),
+                ("test account", {"tool": {"testIntegrationProviderId": "other"}}, "testIntegrationProviderId"), ("unknown", {"tool": {"newInBeam": {"deep": [1]}}}, "newInBeam"),
+                ("mcp", {"agentGraphNodeMcpIntegrations": [{"id": "x", "integrationId": "mail", "tools": [{"toolId": "send", "isActive": True}]}]}, "MCP tools"),
+                ("tools", {"agentGraphNodeTools": [{"id": "x", "toolFunctionName": "Search"}]}, "tools"), ("unknown on the step", {"newInBeam": 0}, "newInBeam"),
+                ("where a value comes from", {"tool": {"inputParams": [{"id": "x", "paramName": "to", "fillType": "linked", "linkParamOutputId": "draftp"}]}}, "inputs"),
+                ("route", {"childEdges": [{**edge, "conditionGroups": [{"rules": []}]}]}, "routes"), ("route end", {"childEdges": [{**edge, "targetAgentGraphNodeId": "draftn"}]}, "routes")):
+            answers = self.graphs([step("live"), last("live")], [step("draft", **changed), last("draft")])
+            for command in (["update-node-prompt", "agent", "draftn", str(prompt), "--publish"], ["publish", "graph", "--agent-id", "agent"]):
+                with self.subTest(name=name, command=command[0]):
+                    run, _ = self.local(*command, answers=answers)
+                    answer = json.loads(run.stdout)
+                    self.assertEqual((run.returncode, self.writes), (2, []), run.stdout)
+                    self.assertEqual(answer["alsoLive"], ["Send it (%s)" % says] if says else [])
+                    self.assertEqual("same as in the live version" in answer["error"], not says)
+            if says:
+                run, _ = self.local("publish", "graph", "--agent-id", "agent", "--confirm", "graph", answers={**answers, "/agent-graphs/agent/nodes/lite": {"graphId": "graph", "nodes": []}})
+                if run.returncode == 0:
+                    self.assertEqual(json.loads(run.stdout)["wentLive"], ["Send it (%s)" % says])
+
+    def test_two_steps_of_the_same_name_are_not_mixed_up(self):
+        def steps(version, *prompts):
+            return [{"id": version + str(i), "objective": "Send it", "nodeType": "executionNode", "toolConfiguration": {"toolFunctionName": "Mail", "prompt": p}} for i, p in enumerate(prompts)]
+        run, _ = self.local("publish", "graph", "--agent-id", "agent", answers=self.graphs(steps("l", "a", "b"), steps("d", "a", "c", "d")))
+        self.assertEqual(json.loads(run.stdout)["alsoLive"], ["Send it #2 (prompt)", "Send it #3 (new)"])
+
+    def test_one_yes_names_everything_it_covers(self):
+        """The change, the trigger that goes with it, and what goes live. One --confirm is the answer to all of it."""
+        entry = {"objective": "Start", "nodeType": "entryNode", "isEntryNode": True}
+        live = [{**entry, "id": "le"}, {**self.STEP, "id": "ln", "toolConfiguration": {**self.STEP["toolConfiguration"], "requiresConsent": True}}]
+        draft = [{**entry, "id": "e"}, self.STEP]
+        new = self.file({"name": "Post", "objective": "Post it"})
+        spec = self.file(self.spec(("k", "Send", "Send it", {}), ("p", "Post", "Post it", {})), "spec.json")
+        for command, expected, change in ((["update-metadata", "agent", "--name", "x"], "agent", None), (["add-node", "agent", new], "agent", "Post it (new)"),
+                                          (["remove-node", "agent", "n"], "n", "Send it (removed)"), (["deploy", spec, "--agent-id", "agent"], "agent", "Post it (new)")):
+            for triggers, says in (([{"id": "t", "title": "Daily report"}], "Daily report"), (None, "triggers could not be read"), ([], None)):
+                with self.subTest(command=command[0], triggers=triggers):
+                    beam = self.answering(status=[("/agent-trigger/agent", 500, "no", 1)] if triggers is None else [],
+                                          answers={**self.graphs(live, draft), "/agent-trigger/agent": {"triggers": triggers}})
+                    run = beam(*command, "--publish")
+                    answer = json.loads(run.stdout)
+                    self.assertEqual((run.returncode, self.writes, answer["code"]), (2, [], "confirmation_required"), run.stdout)
+                    self.assertIn("--confirm " + expected, answer["next"])
+                    self.assertIn("live", answer["error"])
+                    if says:
+                        self.assertIn(says, answer["error"])
+                    else:
+                        self.assertNotIn("trigger", answer["error"].lower())
+                    if command[0] != "remove-node":
+                        self.assertRegex(" | ".join(answer["alsoLive"]), r"Send it \([^|]*no longer asks a person first\)")
+                    if change:
+                        self.assertIn(change, answer["alsoLive"])
+                    for one in answer["alsoLive"]:
+                        self.assertIn(one, answer["error"])
 
     def test_a_lost_answer_is_null_and_never_false(self):
         spec, prompt = self.file(self.spec(("k", "Send", "Send it", {})), "spec.json"), self.home / "prompt.md"
@@ -1064,6 +1131,31 @@ class Safety(StandIn):
                     run = self.answering(answers=answers, drop=[first])(*command)
                     answer = json.loads(run.stdout)
                     self.assertEqual((run.returncode, answer["outcome"], answer["saved"], answer["published"], len(self.writes)), (5, "unknown", None, False, 1), run.stdout)
+
+    def test_only_the_tool_that_was_asked_for_goes_live(self):
+        """Beam answers that it saved the tool, and the step still has another one."""
+        for left in ("Mail_Send", "GPTAction_Custom_Send", None):
+            tool = {"id": "t", **({"toolFunctionName": left} if left else {}), "toolName": "T", "requiresConsent": False, "inputParams": [], "outputParams": []}
+            entry = {"id": "e", "objective": "Start", "nodeType": "entryNode", "isEntryNode": True}
+            step = {"id": "n", "objective": "Send it", "nodeType": "executionNode", "toolConfiguration": tool}
+            spec = self.file(self.spec(("k", "Send", "Send it", {}), integrations=[{"node_key": "k", "tool_function_name": "Chat_Post", "tool_name": "Chat"}]), "spec.json")
+            answers = {**self.graphs([entry, step], [entry, step]), "/agent-graphs/complete": {"agentId": "agent", "draftGraphId": "graph"}}
+            for command in (["deploy", spec, "--publish", "--confirm", "publish"], ["deploy", spec, "--agent-id", "agent", "--publish", "--confirm", "agent"],
+                            ["attach-tool", "agent", "graph", "n", self.file({"toolFunctionName": "Chat_Post", "toolName": "Chat"}, "tool.json")]):
+                with self.subTest(left=left, command=command):
+                    run, _ = self.local(*command, answers=answers)
+                    answer = json.loads(run.stdout)
+                    self.assertEqual((run.returncode, answer["saved"], answer["published"]), (2, True, False), run.stdout)
+                    self.assertFalse([w for w in self.writes if w[1].endswith("/publish")])
+                    self.assertIn("Chat_Post", answer["error"])
+                    self.assertIn(str(left or "no tool"), answer["error"])
+        node = self.file({"name": "Post", "objective": "Post it"}, "node.json")
+        graph = {"agentId": "agent", "draftGraphId": "graph", "graph": {"id": "graph", "nodes": [entry]}}
+        added = {**step, "id": "new", "objective": "Post it"}
+        run, _ = self.local("add-node", "agent", node, "--integration-file", self.file({"tool_function_name": "Chat_Post", "tool_name": "Chat"}, "tool.json"), "--publish", "--confirm", "agent",
+                            answers={"/agent-graphs/agent": graph, "/agent-graphs/agent/nodes/lite": {"graphId": "graph", "nodes": [added]}, "/agent-graphs/agent/nodes/new": added})
+        self.assertEqual((run.returncode, [w[1] for w in self.writes if w[1].endswith("/publish")]), (2, []), run.stdout)
+        self.assertIn("Chat_Post", json.loads(run.stdout)["error"])
 
     def test_a_renamed_step_keeps_its_account_and_inputs(self):
         def mail(one, objective, **more):

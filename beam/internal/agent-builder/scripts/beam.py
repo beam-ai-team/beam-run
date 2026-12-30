@@ -1959,6 +1959,15 @@ def _check_consent(agent_id, graph_id, node_id, expected, saved_node):
                       f"update-node-consent {agent_id} {node_id} {str(expected).lower()}. Verify before continuing.")
 
 
+def _check_tool(agent_id, graph_id, node_id, expected, saved_node):
+    """Beam can answer that it saved a tool while the step still has another one, which would then run."""
+    if _tool(saved_node) != expected:
+        raise BeamError(
+            f"Step {_objective(saved_node) or node_id!r} should have the tool {expected}, but Beam has {_tool(saved_node) or 'no tool'} on it. Stop before testing or publishing.",
+            code="validation_error", extra={"agentId": agent_id, "graphId": graph_id, "nodeId": node_id, "expectedTool": expected, "savedTool": _tool(saved_node)},
+            next_step=f"Look at the step with beam agent-builder get-node {agent_id} {node_id}. Attach the tool with beam agent-builder attach-tool.")
+
+
 def _objective(node):
     return (node.get("objective") or "").strip()
 
@@ -2118,7 +2127,7 @@ def _saved_approval(api, agent_id, node_id):
     return (node.get("toolConfiguration") or {}).get("requiresConsent") is True
 
 
-def do_verify(api, agent_id, node_list=None, *, consent=None, graph_id=None):
+def do_verify(api, agent_id, node_list=None, *, consent=None, tools=None, graph_id=None):
     """Verify every input param across the graph is wired: linked params have a
     source, and static params have a non-empty value.
 
@@ -2129,11 +2138,12 @@ def do_verify(api, agent_id, node_list=None, *, consent=None, graph_id=None):
         node_list = api.get(f"/agent-graphs/{agent_id}/nodes/lite").get("nodes", []) or []
     details = _parallel(
         lambda n: api.get(f'/agent-graphs/{agent_id}/nodes/{n["id"]}'), node_list)
-    if consent:
-        # Reuse the post-relink reads so a later patch cannot silently undo approval.
-        saved = {node["id"]: node for node in details}
-        for node_id, expected in consent.items():
-            _check_consent(agent_id, graph_id, node_id, expected, saved.get(node_id, {}))
+    # Reuse the post-relink reads so a later patch cannot silently undo a tool or an approval.
+    saved = {node["id"]: node for node in details if node.get("id")}
+    for node_id, expected in (tools or {}).items():
+        _check_tool(agent_id, graph_id, node_id, expected, saved.get(node_id, {}))
+    for node_id, expected in (consent or {}).items():
+        _check_consent(agent_id, graph_id, node_id, expected, saved.get(node_id, {}))
     all_ok = True
     links = []
     outputs = {op.get("id") for detail in details for op in (detail.get("toolConfiguration") or {}).get("outputParams") or []}
@@ -2626,8 +2636,7 @@ def cmd_create(api, args):
     if args.dry_run:
         return {"dryRun": True, "nodeCount": len(payload["nodes"]), "payload": payload, "steps": steps}
     if args.agent_id:
-        _ask_about_triggers(api, args, existing["graph"]["nodes"])
-        result = api.put(f"/agent-graphs/{args.agent_id}", payload)
+        result = _send_graph(api, args, payload, existing["graph"]["nodes"], steps=steps)
     else:
         result = api.post("/agent-graphs/complete", payload)
     return {
@@ -2659,6 +2668,18 @@ def cmd_deploy(api, args):
 
     def progress(msg):
         print(f"[beam.deploy] {msg}", file=sys.stderr)
+
+    def tool_step(integ, sources):
+        """The step with its tool. sources: by key, the steps whose outputs it can use."""
+        step, built = next((sn, built) for sn, built in zip(spec["nodes"], payload["nodes"]) if sn["key"] == integ["node_key"])
+        tool = _integration_tool(integ, step)
+        for ip, p in zip(integ.get("input_params") or [], tool.get("inputParams") or []):
+            if (ip.get("fillType") or ip.get("fill_type")) == "linked" and ip.get("linked_from_key"):
+                for op in ((sources.get(ip["linked_from_key"]) or {}).get("toolConfiguration") or {}).get("outputParams", []) or []:
+                    if op.get("paramName") == ip.get("linked_from_param"):
+                        p["linkParamOutputId"] = op["id"]
+                        break
+        return {"objective": step["objective"], **_with_tool(built, tool, step.get("evaluation_criteria"))}
 
     # Step 1 - create or update --------------------------------------------
     if args.agent_id:
@@ -2692,8 +2713,9 @@ def cmd_deploy(api, args):
                          "onto its node_key and links are re-resolved.")}
 
     if args.agent_id:
-        _ask_about_triggers(api, args, existing["graph"]["nodes"])
-        result = api.put(f"/agent-graphs/{args.agent_id}", payload)
+        by_key = {sn["key"]: built for sn, built in zip(spec["nodes"], payload["nodes"])}
+        after = {i["node_key"]: tool_step(i, by_key) for i in integrations}
+        result = _send_graph(api, args, payload, existing["graph"]["nodes"], [{**built, **after.get(key, {})} for key, built in by_key.items()], steps)
     else:
         result = api.post("/agent-graphs/complete", payload)
     agent_id = result.get("agentId")
@@ -2771,20 +2793,7 @@ def cmd_deploy(api, args):
 
     def attach(integ):
         node_key = integ["node_key"]
-        node_id = key_to_id[node_key]
-        step, built = next((sn, built) for sn, built in zip(spec["nodes"], payload["nodes"]) if sn["key"] == node_key)
-        tool = _integration_tool(integ, step)
-        for ip, p in zip(integ.get("input_params") or [], tool.get("inputParams") or []):
-            ft = ip.get("fillType") or ip.get("fill_type")
-            if ft == "linked" and ip.get("linked_from_key"):
-                sid = key_to_id.get(ip["linked_from_key"])
-                src = source_details.get(sid) if sid else None
-                if src:
-                    for op in (src.get("toolConfiguration") or {}).get("outputParams", []) or []:
-                        if op.get("paramName") == ip.get("linked_from_param"):
-                            p["linkParamOutputId"] = op["id"]
-                            break
-        node_payload = {"id": node_id, "objective": step["objective"], **_with_tool(built, tool, step.get("evaluation_criteria"))}
+        node_payload = {"id": key_to_id[node_key], **tool_step(integ, {key: source_details.get(sid) for key, sid in key_to_id.items()})}
         _http("PATCH", api.base + "/agent-graphs/update-node",
               api._headers_for("/agent-graphs/update-node"),
               body={"agentId": agent_id, "graphId": graph_id, "node": node_payload})
@@ -2862,7 +2871,8 @@ def cmd_deploy(api, args):
 
     # Step 5 - verify (reuse the node list fetched in step 2) --------------
     all_ok, links = do_verify(api, agent_id, nodes_data.get("nodes", []) or [],
-                              consent=consent, graph_id=graph_id)
+                              consent=consent, graph_id=graph_id,
+                              tools={key_to_id[i["node_key"]]: i["tool_function_name"] for i in integrations})
     if consent:
         steps.append({"step": "verify_consent", "status": "ok",
                       "detail": f"Verified {len(consent)} saved approval setting(s)."})
@@ -2917,28 +2927,75 @@ def _check_is_draft(api, agent_id, graph_id=None, node_id=None, edge_id=None):
                         next_step=f"Take the ids of the draft from beam agent-builder get-nodes {agent_id}")
 
 
-def _draft_changes(api, agent_id, but=None):
-    """What differs between the draft and the live version, by step. but: a step that needs no mention. None if that can't be read."""
-    def what(node, names):
-        tool = {k: v for k, v in (node.get("toolConfiguration") or {}).items() if k in (
-            "toolFunctionName", "prompt", "preferredModel", "fallbackModels", "requiresConsent", "integrationProviderId", "code")}
-        for side in ("inputParams", "outputParams"):
-            tool[side] = [[p.get(k) for k in ("paramName", "paramDescription", "fillType", "staticValue", "linkedOutputParamName", "dataType", "required")]
-                          for p in (node.get("toolConfiguration") or {}).get(side) or []]
-        edges = sorted([names.get(e.get("targetAgentGraphNodeId")) or "", str(e.get("condition") or ""), json.dumps(e.get("conditionGroups"), sort_keys=True)]
-                       for e in node.get("childEdges") or [])
-        return json.dumps([node.get("nodeType"), node.get("nodeConfigurations"), node.get("onError"), node.get("evaluationCriteria") or [], tool, edges], sort_keys=True)
+# Beam's bookkeeping, which is another one in each version. parentEdges repeats the childEdges of the step before.
+_BOOKKEEPING = {"createdAt", "updatedAt", "xCoordinate", "yCoordinate", "isEdited", "agentGraph", "agentGraphId", "parentEdges"}
+# What gets a new id in each version, and the field that says what it is. Any other id, such as an account's, is compared.
+_OWN_IDS = {"inputParams": "paramName", "outputParams": "paramName", "childEdges": "targetAgentGraphNodeId", "toolConfiguration": "toolFunctionName",
+            "agentGraphNodeTools": "toolFunctionName", "agentGraphNodeMcpIntegrations": "integrationId", "tools": "toolId"}
+_FIELD_NAMES = {"childEdges": "routes", "agentGraphNodeMcpIntegrations": "MCP tools", "agentGraphNodeTools": "tools", "toolFunctionName": "tool",
+                "integrationProviderId": "account", "inputParams": "inputs", "outputParams": "outputs"}
 
+
+def _comparable(nodes):
+    """Each step under its name, with all its fields. Ids differ between versions, so a link has the name of what it leads to."""
+    steps, names, count = {}, {}, {}
+    for node in nodes:
+        name = _objective(node) or str(node.get("nodeType") or "step")
+        count[name] = count.get(name, 0) + 1
+        steps[name if count[name] == 1 else f"{name} #{count[name]}"] = node
+    for name, node in steps.items():
+        names[node["id"]] = name
+        tool = node.get("toolConfiguration") or {}
+        if isinstance(tool.get("id"), str):
+            names.setdefault(tool["id"], name + "/tool")
+        for side in ("inputParams", "outputParams"):
+            for place, param in enumerate(tool.get(side) or []):
+                if isinstance(param.get("id"), str):
+                    same = [p for p in (tool.get(side) or [])[:place] if p.get("paramName") == param.get("paramName")]
+                    names.setdefault(param["id"], f"{name}/{side}/{param.get('paramName')}/{len(same)}")
+
+    def plain(value, key=""):
+        if isinstance(value, dict):
+            fields = {k: plain(v, k) for k, v in value.items() if k not in _BOOKKEEPING and not (k == "id" and value.get(_OWN_IDS.get(key)))}
+            return {k: v for k, v in fields.items() if v not in (None, "", [], {})}
+        if isinstance(value, list):
+            values = [plain(v, key) for v in value]
+            return sorted(values, key=lambda v: json.dumps(v, sort_keys=True)) if all(isinstance(v, dict) for v in values) else values
+        return names.get(value, value) if isinstance(value, str) and (key.endswith(("Id", "Ids")) or _is_uuid(value)) else value
+
+    return {name: plain({k: v for k, v in node.items() if k != "id"}) for name, node in steps.items()}
+
+
+def _changes(live, nodes):
+    """How these steps differ from the live ones: each step that does, with every field that does. There is no list of
+    fields that count, so one that is new in Beam is named too. The one comparison for all previews and results."""
+    def different(was, now):
+        fields = []
+        for key in sorted({*was, *now}):
+            old, new = was.get(key), now.get(key)
+            if old == new:
+                continue
+            if key in ("toolConfiguration", "nodeConfigurations") and isinstance(old or {}, dict) and isinstance(new or {}, dict):
+                fields += different(old or {}, new or {})
+            elif key == "requiresConsent":
+                fields += [] if bool(old) == bool(new) else ["asks a person first now" if new else "no longer asks a person first"]
+            else:
+                fields.append(_FIELD_NAMES.get(key, key))
+        return fields
+
+    live, nodes = _comparable(live), _comparable(nodes)
+    said = [(name, "new" if name not in live else ", ".join(different(live[name], now))) for name, now in nodes.items()]
+    return [f"{name} ({what})" for name, what in said if what] + [f"{name} (removed)" for name in live if name not in nodes]
+
+
+def _draft_changes(api, agent_id, nodes=None):
+    """What differs from the live version in the draft, or in the steps it is about to get. None if that can't be read."""
     try:
         live, draft = _agent_graph_ids(api, agent_id)
-        versions = [(_load_graph(api, agent_id, one) or {}).get("nodes") or [] for one in (live, draft)]
-    except BeamError:
+        live = (_load_graph(api, agent_id, live) or {}).get("nodes") or []
+        return _changes(live, nodes if nodes is not None else (_load_graph(api, agent_id, draft) or {}).get("nodes") or [])
+    except (BeamError, AttributeError, KeyError, TypeError):  # also an answer in another form than expected
         return None
-    live, draft = ([(n, _objective(n), what(n, {m["id"]: _objective(m) for m in nodes})) for n in nodes] for nodes in versions)
-    seen = {(name, is_) for _, name, is_ in live}
-    names = {name for _, name, _ in live}
-    return [name if name in names else f"{name} (new)" for n, name, is_ in draft if (name, is_) not in seen and n["id"] != but] + [
-        f"{name} (removed)" for _, name, _ in live if name not in {one for _, one, _ in draft}]
 
 
 def _publish(api, agent_id, graph_id):
@@ -2959,10 +3016,8 @@ def _need_yes(given, expected, effect, extra=None):
 def _triggers_at_stake(api, agent_id, nodes):
     """The titles of the agent's triggers, which Beam deletes when the whole graph is sent. None if they can't be read."""
     entry = next((n for n in nodes if n.get("isEntryNode")), None)
-    if not entry:
-        return []
     try:
-        data = api.t_get(f"/agent-trigger/{agent_id}", params={"agentGraphNodeId": entry["id"]})
+        data = api.t_get(f"/agent-trigger/{agent_id}", params={"agentGraphNodeId": entry["id"]} if entry else None)
     except BeamError as exc:
         return [] if exc.status == 404 else None
     found = data if isinstance(data, list) else (data or {}).get("triggers", [data])
@@ -2975,11 +3030,34 @@ def _trigger_loss(titles):
     return "This sends the whole graph again, and Beam then deletes the agent's trigger, which has to be made again after it: " + ", ".join(json.dumps(t, ensure_ascii=False) for t in titles)
 
 
-def _ask_about_triggers(api, args, nodes, expected=None):
-    titles = _triggers_at_stake(api, args.agent_id, nodes)
-    if titles != []:
-        _need_yes(args.confirm, expected or args.agent_id, _trigger_loss(titles), {"triggers": titles})
-    return titles
+def _goes_live(changes, edited):
+    """edited: the changes include the ones of this command."""
+    if changes is None:
+        return "The whole draft goes live with it, and what else is in it could not be read"
+    if not changes:
+        return "The whole draft goes live with it. " + ("All its steps are the same as in the live version" if edited else "Apart from this change its steps are the same as in the live version")
+    return ("The whole draft goes live. " if edited else "The whole draft goes live with it. ") + "Different from the live version: " + ", ".join(
+        json.dumps(one, ensure_ascii=False) for one in changes)
+
+
+def _send_graph(api, args, payload, saved, after=None, steps=None):
+    """The one way to send the whole graph of an agent. Its question names everything the yes is for: the removed
+    step, the triggers that go with it, and with --publish all that goes live. after: the steps once all is done."""
+    expected = args.node_id if args.command == "remove-node" else args.agent_id
+    if args.confirm != expected:
+        effects, told = [], {}
+        if args.command == "remove-node":
+            effects.append("This removes the step " + _quoted([n for n in saved if n["id"] == args.node_id]))
+        titles = _triggers_at_stake(api, args.agent_id, saved)
+        if titles != []:
+            effects.append(_trigger_loss(titles))
+            told["triggers"] = titles
+        if getattr(args, "publish", False):
+            told["alsoLive"] = _draft_changes(api, args.agent_id, after if after is not None else payload["nodes"])
+            effects.append("--publish makes this live at once. " + _goes_live(told["alsoLive"], True))
+        if effects:
+            _need_yes(args.confirm, expected, ". ".join(effects), {**told, **({"steps": steps} if steps else {})})
+    return api.put(f"/agent-graphs/{args.agent_id}", payload)
 
 
 def cmd_publish(api, args):
@@ -3006,9 +3084,10 @@ def cmd_attach_tool(api, args):
     node_payload = {"id": args.node_id, "objective": args.objective or saved.get("objective") or "", **_with_tool(saved, tool)}
     data = api.patch_with_body("/agent-graphs/update-node", {
         "agentId": args.agent_id, "graphId": args.graph_id, "node": node_payload})
+    now = api.get(f"/agent-graphs/{args.agent_id}/nodes/{args.node_id}")
+    _check_tool(args.agent_id, args.graph_id, args.node_id, tc["toolFunctionName"], now)
     if "requiresConsent" in tc:
-        _check_consent(args.agent_id, args.graph_id, args.node_id, tc["requiresConsent"],
-                       api.get(f"/agent-graphs/{args.agent_id}/nodes/{args.node_id}"))
+        _check_consent(args.agent_id, args.graph_id, args.node_id, tc["requiresConsent"], now)
     return {"attached": True, "agentId": args.agent_id, "requiresConsent": node_payload["toolConfiguration"]["requiresConsent"], "node": data}
 
 
@@ -3207,8 +3286,7 @@ def cmd_update_metadata(api, args):
         if args.restrictions is not None:
             settings["agentRestrictions"] = args.restrictions
         payload["settings"] = settings
-    _ask_about_triggers(api, args, payload["nodes"])
-    result = api.put(f"/agent-graphs/{args.agent_id}", payload)
+    result = _send_graph(api, args, payload, payload["nodes"])
     graph_id = result.get("draftGraphId")
     # Beam may materialize a fresh draft-node set for a whole-graph update.
     # Return the authoritative IDs so a CLI caller can safely issue its next
@@ -3356,8 +3434,7 @@ def cmd_add_node(api, args):
     # update DTO, so omitting them keeps the agent's existing metadata (the GET
     # response nests agentName under graph.agent.name, so sending the top-level
     # value would send null and blank the agent).
-    _ask_about_triggers(api, args, existing_nodes)
-    result = api.put(f"/agent-graphs/{args.agent_id}", {"nodes": existing_nodes})
+    result = _send_graph(api, args, {"nodes": existing_nodes}, existing_nodes)
     graph_id = result.get("draftGraphId")
     # Do not report the client-generated ID as authoritative: Beam can replace
     # IDs when it writes a draft graph. Resolve the node we just added by its
@@ -3392,7 +3469,8 @@ def cmd_add_node(api, args):
 
     says = integration or ns
     consent = {actual_new_node_id: says["requires_consent"]} if "requires_consent" in says else None
-    all_ok, _ = do_verify(api, args.agent_id, consent=consent, graph_id=graph_id)
+    all_ok, _ = do_verify(api, args.agent_id, consent=consent, graph_id=graph_id,
+                          tools={actual_new_node_id: integration["tool_function_name"]} if integration else None)
     steps.append({"step": "verify", "status": "ok" if all_ok else "warning"})
     published = False
     if args.publish and graph_id:
@@ -3451,7 +3529,7 @@ def cmd_remove_node(api, args):
                 link(pid, cid)
 
     # PUT only the nodes - keeps the agent's existing metadata (see cmd_add_node).
-    result = api.put(f"/agent-graphs/{args.agent_id}", {"nodes": nodes})
+    result = _send_graph(api, args, {"nodes": nodes}, existing_nodes)
     graph_id = result.get("draftGraphId")
     published = False
     if args.publish and graph_id:
@@ -5889,7 +5967,6 @@ COMMANDS = {
 # What each of these does, and the argument whose value --confirm has to repeat.
 _CONFIRM = {
     "publish": ("graph_id", "Publishing makes this draft live"),
-    "remove-node": ("node_id", "This removes the step and any trigger the agent has"),
     "delete-trigger": ("trigger_id", "This deletes the trigger"),
     "update-trigger": ("trigger_id", "This changes when the agent starts runs by itself"),
     "create-webhook": ("agent_id", "This makes a URL. Anyone who has it can start runs of the agent"),
@@ -5898,12 +5975,13 @@ _CONFIRM = {
 }
 
 
-# These ask only if there is a trigger to lose, or for the agent named in the file.
-_MAY_CONFIRM = ("deploy", "create", "add-node", "update-metadata", "create-trigger")
+# These send the whole graph of an agent and ask right before that, when they know what it changes.
+_WHOLE_GRAPH = ("deploy", "create", "add-node", "update-metadata", "remove-node")
+_MAY_CONFIRM = (*_WHOLE_GRAPH, "create-trigger")
 
 
 def _check_confirmed(args, api=None):
-    if getattr(args, "dry_run", False):
+    if getattr(args, "dry_run", False) or args.command in _WHOLE_GRAPH and getattr(args, "agent_id", None):
         return
     if args.command in _CONFIRM:
         name, effect = _CONFIRM[args.command]
@@ -5912,24 +5990,10 @@ def _check_confirmed(args, api=None):
         expected, effect = args.agent_id or "publish", "--publish makes the change live at once"
     else:
         return
-    if getattr(args, "publish", False) and args.command in _CONFIRM:
-        effect += ", and --publish makes that live at once"
-    if args.confirm == expected:
-        return
     extra = {}
-    if api and args.command == "remove-node":
-        try:
-            titles = _triggers_at_stake(api, args.agent_id, _whole_graph(api, args.agent_id)["graph"]["nodes"])
-        except BeamError:
-            titles = None
-        if titles != []:
-            effect, extra["triggers"] = f"{effect}. {_trigger_loss(titles)}", titles
-    if api and getattr(args, "agent_id", None) and (args.command == "publish" or getattr(args, "publish", False)):
-        also = _draft_changes(api, args.agent_id, but=getattr(args, "node_id", None))
-        extra["alsoLive"] = also
-        effect += ", and with it the whole draft. " + (
-            "What else is in it could not be read" if also is None else "Different from the live version now: " + ", ".join(json.dumps(n, ensure_ascii=False) for n in also)
-            if also else "It has no other changes now")
+    if args.confirm != expected and api and getattr(args, "agent_id", None) and (args.command == "publish" or getattr(args, "publish", False)):
+        extra["alsoLive"] = _draft_changes(api, args.agent_id)
+        effect += ". " + _goes_live(extra["alsoLive"], args.command == "publish")
     _need_yes(args.confirm, expected, effect, extra)
 
 

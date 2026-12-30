@@ -767,7 +767,9 @@ class DraftSetup(unittest.TestCase):
                               "tool_name": "Post", "requires_consent": True}]}
         args = argparse.Namespace(spec_file="unused", agent_id=None, dry_run=False, publish=True)
         self.api.post.return_value = {"agentId": "agent", "draftGraphId": "draft"}
-        self.api.get.side_effect = [{"nodes": [self.nodes[-1]]}, step("send", "slack", False)]
+        saved = step("send", "slack", False)
+        saved["toolConfiguration"]["toolFunctionName"] = "slack_v2-post-message"
+        self.api.get.side_effect = [{"nodes": [self.nodes[-1]]}, saved]
         with patch.object(beam, "_read_json_file", return_value=spec), patch.object(beam, "_prepare_models"), \
                 patch.object(beam, "_http") as save, self.assertRaises(beam.BeamError) as err:
             beam.cmd_deploy(self.api, args)
