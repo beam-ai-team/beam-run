@@ -26,8 +26,9 @@ class Safety(unittest.TestCase):
         self.saved.write_text("BEAM_INSTANCE_ID=app\nBEAM_INSTANCE_NAME=App\nBEAM_API_KEY=%s\nBEAM_API_URL=https://api.beamstudio.ai\n" % KEY)
 
     def serve(self, answer):
-        """answer(path) gives (status, headers, body). Returns the address and the requests it got."""
-        seen = []
+        """answer(path) gives (status, headers, body). Returns the address and the requests it got. self.writes has what changes something."""
+        seen, writes = [], []
+        self.writes = writes
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
@@ -38,6 +39,14 @@ class Safety(unittest.TestCase):
                     self.send_header(name, value)
                 self.end_headers()
                 self.wfile.write(body.encode())
+
+            def write(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                if self.path != "/auth/access-token":
+                    writes.append((self.command, self.path, json.loads(body or "null")))
+                self.do_GET()
+
+            do_POST = do_PUT = do_PATCH = do_DELETE = write
 
             def log_message(self, *args):
                 pass
@@ -246,6 +255,227 @@ class Safety(unittest.TestCase):
         run = self.beam("validate", BEAM_WORKSPACE_ID="from-the-environment")
         self.assertEqual(run.returncode, 2, run.stdout)
         self.assertIn("No Beam workspace selected", run.stdout)
+
+    def local(self, *args, answers=None, program="agent-builder"):
+        """Run a command signed in to a local server. Gives the run, its answer, and every request."""
+        self.saved.unlink(missing_ok=True)
+        url, seen = self.serve(lambda path: (200, {}, json.dumps({"/auth/access-token": {"idToken": "t"}, **(answers or {})}.get(path.split("?")[0], {}))))
+        run = self.beam(*args, BEAM_API_KEY=KEY, BEAM_WORKSPACE_ID="w", BEAM_API_URL=url, BEAM_LOCAL_DEV="1", program=program)
+        return run, seen
+
+    def file(self, content, name="input.json"):
+        path = self.home / name
+        path.write_text(json.dumps(content))
+        return str(path)
+
+    def test_an_id_cannot_reach_another_operation(self):
+        bad = "agent/a?x="
+        commands = [["get-node", "agent", one] for one in ("a/b", "../agent/a", "a?b=c", "a#b", "..", "a b", "a%2fb", "", "a\nb")]
+        commands += [["get-graph", bad], ["toggle-trigger", bad, "--confirm", bad], ["delete-webhook", bad, "--confirm", bad],
+                     ["publish", bad, "--agent-id", "agent", "--confirm", bad], ["publish", "graph", "--agent-id", bad, "--confirm", "graph"]]
+        for command in commands:
+            with self.subTest(command):
+                run, seen = self.local(*command)
+                self.assertEqual((run.returncode, seen), (2, []), run.stdout + run.stderr)
+
+    def test_an_id_of_another_command_cannot_either(self):
+        for bad in ("../agent-trigger/one", "a/../../agent-trigger/one", "a/%2e%2E/one", "..", "a/..?b=c", "view?x=/one", "a#b", "{a,b}", "a[1-2]"):
+            for program, command in (("agents", ["delete", bad, "--confirm", bad]), ("tasks", ["delete", bad, "--confirm", bad]), ("agents", ["get", bad]),
+                                     ("agents", ["tools", bad]), ("agents", ["upload-file", bad, self.file({})])):
+                with self.subTest(program=program, command=command):
+                    run, seen = self.local(*command, program=program)
+                    self.assertEqual((run.returncode, run.stdout, seen), (2, "", []), run.stderr)
+                    self.assertRegex(run.stderr, "no id has|not an agent id")
+                    self.assertNotIn("network_error", run.stderr)
+        run, seen = self.local("delete", "one", "--confirm", "one", program="tasks")
+        self.assertEqual((run.returncode, self.writes), (0, [("DELETE", "/agent-tasks/one", None)]), run.stdout + run.stderr)
+        run, seen = self.local("latest", "one", program="tasks")
+        self.assertEqual((run.returncode, len(seen)), (0, 1), run.stdout + run.stderr)
+
+    def test_an_id_from_a_file_cannot_either(self):
+        node = self.file({"id": "../../agent/a?x=", "toolConfiguration": {"toolFunctionName": "t"}})
+        run, seen = self.local("update-node", "agent", "graph", node)
+        self.assertEqual((run.returncode, [path for path, _ in seen]), (2, ["/auth/access-token"]), run.stdout + run.stderr)
+
+    def test_a_change_that_goes_live_or_deletes_needs_its_id_again(self):
+        text = self.home / "prompt.md"
+        text.write_text("Do it.")
+        spec = str(ROOT / "beam/internal/agent-builder/assets/example-specs/linear-blog-emailer.json")
+        for expected, command in (
+                ("graph", ["publish", "graph", "--agent-id", "agent"]), ("node", ["remove-node", "agent", "node"]),
+                ("node", ["remove-node", "agent", "node", "--publish"]), ("trigger", ["delete-trigger", "trigger"]),
+                ("trigger", ["toggle-trigger", "trigger"]), ("agent", ["delete-webhook", "agent"]),
+                ("publish", ["deploy", spec, "--publish"]), ("agent", ["deploy", spec, "--agent-id", "agent", "--publish"]),
+                ("agent", ["update-node-prompt", "agent", "node", str(text), "--publish"]),
+                ("agent", ["update-node-params", "agent", "node", "--publish"]),
+                ("agent", ["update-metadata", "agent", "--name", "x", "--publish"]),
+                ("agent", ["add-node", "agent", self.file({}), "--publish"])):
+            for extra in ([], ["--confirm", "yes"]):
+                with self.subTest(command + extra):
+                    run, seen = self.local(*command, *extra)
+                    self.assertEqual((run.returncode, seen), (2, []), run.stdout + run.stderr)
+                    self.assertIn("confirmation_required", run.stdout)
+                    self.assertIn("--confirm " + expected, run.stdout)
+
+    def test_a_confirmed_change_is_made(self):
+        for method, path, command in (("DELETE", "/agent-trigger/one", ["delete-trigger", "one", "--confirm", "one"]),
+                                      ("PATCH", "/agent-trigger/one/toggle-deactivation", ["toggle-trigger", "one", "--confirm", "one"]),
+                                      ("DELETE", "/agent/webhook", ["delete-webhook", "agent", "--confirm", "agent"])):
+            with self.subTest(command):
+                run, _ = self.local(*command)
+                self.assertEqual((run.returncode, [w[:2] for w in self.writes]), (0, [(method, path)]), run.stdout + run.stderr)
+
+    def test_publishing_a_graph_needs_its_id_again(self):
+        for args in (["graph"], ["graph", "--confirm"], ["graph", "--confirm", "other"], ["a/b", "--confirm", "a/b"], ["graph", "--yes"]):
+            with self.subTest(args):
+                run, seen = self.local("publish", *args, program="agents")
+                self.assertEqual((run.returncode, seen), (2, []), run.stdout + run.stderr)
+        run, _ = self.local("publish", "graph", "--confirm", "graph", program="agents")
+        self.assertEqual((run.returncode, [w[:2] for w in self.writes]), (0, [("PATCH", "/agent-graphs/graph/publish")]), run.stdout + run.stderr)
+
+    def update(self, steps, integrations):
+        """Dry-run an update. steps: (objective, tool, asks for approval now)."""
+        def saved(name, objective, **more):
+            return {"id": name, "objective": objective, "nodeType": "executionNode", **more}
+        graph = {"graph": {"nodes": [saved("e", "Start", isEntryNode=True)] + [
+            saved("n%d" % i, objective, toolConfiguration={"id": "t%d" % i, "toolFunctionName": tool, "requiresConsent": asks})
+            for i, (objective, tool, asks) in enumerate(steps)]}}
+        spec = {"agentName": "A", "agentDescription": "d", "nodes": [
+            {"key": "entry", "name": "Entry", "objective": "Start", "is_entry": True, "edges": [{"target": "k0"}]}] + [
+            {"key": "k%d" % i, "name": "Step %d" % i, "objective": objective, "edges": [{"target": "k%d" % (i + 1)}] if i + 1 < len(integrations) else []}
+            for i, (objective, _, _) in enumerate(integrations)],
+            "integrations": [{"node_key": "k%d" % i, "tool_function_name": tool, "tool_name": "T", **more}
+                             for i, (_, tool, more) in enumerate(integrations)]}
+        run, _ = self.local("deploy", self.file(spec), "--agent-id", "agent", "--dry-run", answers={"/agent-graphs/agent": graph})
+        self.assertEqual((run.returncode, self.writes), (0, []), run.stdout + run.stderr)
+        result = json.loads(run.stdout)
+        return [i.get("requires_consent") for i in result["integrationsToAttach"]], json.dumps(result.get("steps"))
+
+    def test_an_update_keeps_an_approval_the_spec_leaves_out(self):
+        now = [("Send it", "Mail_Send", True), ("File it", "Mail_Send", False)]
+        kept, steps = self.update(now, [("Send it", "Mail_Send", {}), ("File it", "Mail_Send", {})])
+        self.assertEqual(kept, [True, None])
+        self.assertIn("Still ask a person first: Send it", steps)
+        self.assertEqual(self.update(now, [("Send it", "Other_Send", {})])[0], [True])
+        self.assertEqual(self.update(now, [("Send the reworded mail", "Mail_Send", {})])[0], [True])
+
+    def test_a_new_step_does_not_take_over_an_approval(self):
+        now = [("Send it", "Mail_Send", True)]
+        kept, steps = self.update(now, [("Send it", "Mail_Send", {}), ("Send a second mail", "Mail_Send", {})])
+        self.assertEqual(kept, [True, None])
+        self.assertNotIn("second", steps)
+
+    def test_an_approval_whose_step_is_not_recognised_is_named(self):
+        kept, steps = self.update([("Send invoice", "Mail_Send", True), ("Send receipt", "Mail_Send", True)], [("Email both", "Mail_Send", {})])
+        self.assertEqual(kept, [True])
+        self.assertIn("not in the spec: Send invoice; Send receipt.", steps)
+        now = [("Send it", "Mail_Send", True), ("File it", "Drive_Save", False)]
+        for spec in ([("Mail it out", "Other_Send", {})], [("File it", "Drive_Save", {})]):
+            with self.subTest(spec):
+                kept, steps = self.update(now, spec)
+                self.assertEqual(kept, [None])
+                self.assertIn("not in the spec: Send it.", steps)
+
+    def test_a_step_without_its_integration(self):
+        """The update reuses a step that still does something, with its approval. A step that ends the flow has none."""
+        graph = {"graph": {"nodes": [{"id": "n", "objective": "Send it", "nodeType": "executionNode",
+                                      "toolConfiguration": {"id": "t", "toolFunctionName": "Mail_Send", "requiresConsent": True}}]}}
+        for kind, objective, tool, warned in (("executionNode", "Send it", "Mail_Send", False), ("exitNode", "Send it", "Mail_Send", True),
+                                              ("executionNode", "Send it now", "GPTAction_Custom_Send", False)):
+            with self.subTest(kind=kind, objective=objective):
+                graph["graph"]["nodes"][0]["toolConfiguration"]["toolFunctionName"] = tool
+                spec = {"agentName": "A", "agentDescription": "d", "nodes": [
+                    {"key": "entry", "name": "Entry", "objective": "Start", "is_entry": True, "edges": [{"target": "k"}]},
+                    {"key": "k", "name": "Send", "objective": objective, "node_type": kind, "edges": []}]}
+                run, _ = self.local("deploy", self.file(spec), "--agent-id", "agent", "--dry-run", answers={"/agent-graphs/agent": graph})
+                result = json.loads(run.stdout)
+                self.assertEqual((result["payload"]["nodes"][1].get("toolConfiguration") or {}).get("requiresConsent"), None if warned else True)
+                self.assertEqual("not in the spec: Send it" in json.dumps(result["steps"]), warned)
+
+    def test_a_space_after_an_objective_does_not_stop_an_update_halfway(self):
+        tool = {"id": "t", "toolFunctionName": "Mail_Send", "requiresConsent": True, "inputParams": []}
+        node = {"id": "n", "objective": "Send it", "nodeType": "executionNode", "toolConfiguration": tool}
+        spec = {"agentName": "A", "agentDescription": "d", "integrations": [{"node_key": "k", "tool_function_name": "Mail_Send", "tool_name": "T"}], "nodes": [
+            {"key": "entry", "name": "Entry", "objective": "Start", "is_entry": True, "edges": [{"target": "k"}]},
+            {"key": "k", "name": "Send", "objective": "Send it ", "edges": []}]}
+        run, _ = self.local("deploy", self.file(spec), "--agent-id", "agent", answers={
+            "/agent-graphs/agent": {"agentId": "agent", "draftGraphId": "graph", "graph": {"nodes": [node]}},
+            "/agent-graphs/agent/nodes/lite": {"graphId": "graph", "nodes": [node]}, "/agent-graphs/agent/nodes/n": node})
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIs(self.writes[-1][2]["node"]["toolConfiguration"]["requiresConsent"], True)
+
+    def test_a_reused_step_that_lost_its_approval_is_not_published(self):
+        tool = {"id": "t", "toolFunctionName": "GPTAction_Custom_Send", "requiresConsent": True, "inputParams": []}
+        node = {"id": "n", "objective": "Send it", "nodeType": "executionNode", "toolConfiguration": tool}
+        spec = {"agentName": "A", "agentDescription": "d", "nodes": [
+            {"key": "entry", "name": "Entry", "objective": "Start", "is_entry": True, "edges": [{"target": "k"}]},
+            {"key": "k", "name": "Send", "objective": "Send it now", "edges": []}]}
+        for saved in (True, False):
+            with self.subTest(saved=saved):
+                run, _ = self.local("deploy", self.file(spec), "--agent-id", "agent", *([] if saved else ["--publish", "--confirm", "agent"]), answers={
+                    "/agent-graphs/agent": {"agentId": "agent", "draftGraphId": "graph", "graph": {"nodes": [node]}},
+                    "/agent-graphs/agent/nodes/lite": {"graphId": "graph", "nodes": [node]},
+                    "/agent-graphs/agent/nodes/n": {**node, "toolConfiguration": {**tool, "requiresConsent": saved}}})
+                self.assertEqual(run.returncode, 0 if saved else 2, run.stdout + run.stderr)
+                self.assertEqual([w[0] for w in self.writes], ["PUT"])
+                self.assertIs(self.writes[0][2]["nodes"][1]["toolConfiguration"]["requiresConsent"], True)
+
+    def test_two_steps_of_one_name(self):
+        now = [("Send it", "Mail_Send", True), ("Send it ", "Sms_Send", True)]
+        for order in (now, now[::-1]):
+            kept, steps = self.update(order, [("Send it", "Mail_Send", {})])
+            self.assertEqual(kept, [True])
+            self.assertIn("not in the spec: Send it (Sms_Send).", steps)
+            self.assertEqual(self.update(order, [("Send it", "Slack_Send", {}), ("Mail it", "Mail_Send", {})])[0], [True, True])
+        spec = {"agentName": "A", "agentDescription": "d", "integrations": [{"node_key": "b", "tool_function_name": "Mail_Send", "tool_name": "T"}], "nodes": [
+            {"key": "entry", "name": "Entry", "objective": "Start", "is_entry": True, "edges": [{"target": "a"}, {"target": "b"}]},
+            {"key": "a", "name": "First", "objective": "", "edges": []}, {"key": "b", "name": "Send", "objective": " ", "edges": []}]}
+        for blank, objective in (("", " "), ("First", "Start")):
+            spec["nodes"][1]["objective"], spec["nodes"][2]["objective"] = blank, objective
+            run, seen = self.local("deploy", self.file(spec))
+            self.assertEqual((run.returncode, self.writes), (2, []), run.stdout + run.stderr)
+
+    def test_reused_steps_that_cannot_be_told_apart_are_not_written(self):
+        """A reused step keeps its objective, so two objectives in the spec can still be one in Beam."""
+        def saved(name, objective, tool, **more):
+            return {"id": name, "objective": objective, "nodeType": "executionNode", "toolConfiguration": {"id": "t" + name, "toolFunctionName": tool, "requiresConsent": True}, **more}
+        nodes = [saved("a", "Send invoice", "GPTAction_Custom_Send"), saved("b", "Send invoice ", "GPTAction_Custom_Text")]
+        spec = {"agentName": "A", "agentDescription": "d", "nodes": [
+            {"key": "entry", "name": "Entry", "objective": "Start", "is_entry": True, "edges": [{"target": "a"}, {"target": "b"}]},
+            {"key": "a", "name": "Send", "objective": "Mail it", "edges": []}, {"key": "b", "name": "Text", "objective": "Text it", "edges": []}]}
+        run, _ = self.local("deploy", self.file(spec), "--agent-id", "agent", "--publish", "--confirm", "agent", answers={"/agent-graphs/agent": {"graph": {"nodes": nodes}}})
+        self.assertEqual((run.returncode, self.writes), (2, []), run.stdout + run.stderr)
+        self.assertIn("same objective", run.stdout)
+
+    def test_a_kept_approval_cannot_be_in_a_parallel_loop(self):
+        spec = {"agentName": "A", "agentDescription": "d", "integrations": [{"node_key": "send", "tool_function_name": "Mail_Send", "tool_name": "T"}], "nodes": [
+            {"key": "entry", "name": "Entry", "objective": "Start", "is_entry": True, "edges": [{"target": "loop"}]},
+            {"key": "loop", "name": "Loop", "objective": "Repeat", "node_type": "loopingNode", "node_configurations": {"iterationCount": 2, "maxConcurrency": 3}, "edges": []},
+            {"key": "send", "name": "Send", "objective": "Send it", "parent": "loop", "edges": []}]}
+        for asks, integrations, expected in ((True, spec["integrations"], 2), (False, spec["integrations"], 0), (True, [], 2)):
+            with self.subTest(asks=asks, integrations=integrations):
+                spec["integrations"] = integrations
+                graph = {"graph": {"nodes": [{"id": "n", "objective": "Send it", "nodeType": "executionNode",
+                                              "toolConfiguration": {"id": "t", "toolFunctionName": "Mail_Send", "requiresConsent": asks}}]}}
+                run, _ = self.local("deploy", self.file(spec), "--agent-id", "agent", "--dry-run", answers={"/agent-graphs/agent": graph})
+                self.assertEqual((run.returncode, self.writes), (expected, []), run.stdout + run.stderr)
+
+    def test_an_update_that_turns_an_approval_off_says_so(self):
+        now = [("Send it", "Mail_Send", True)]
+        kept, steps = self.update(now, [("Send it", "Mail_Send", {"requires_consent": False})])
+        self.assertEqual(kept, [False])
+        self.assertIn("No longer ask a person first: Send it", steps)
+
+    def test_a_step_change_keeps_an_approval_the_file_leaves_out(self):
+        saved = {"/agent-graphs/agent/nodes/node": {"id": "node", "toolConfiguration": {"requiresConsent": True}}}
+        for more, expected in (({}, True), ({"requiresConsent": None}, True), ({"requiresConsent": False}, False)):
+            tool = {"toolFunctionName": "Mail_Send", "toolName": "Mail", "inputParams": [], **more}
+            for command in (["attach-tool", "agent", "graph", "node", self.file(tool, "tool.json")],
+                            ["update-node", "agent", "graph", self.file({"id": "node", "objective": "o", "toolConfiguration": tool})]):
+                with self.subTest(command=command[0], more=more):
+                    run, _ = self.local(*command, answers=saved)
+                    self.assertTrue(self.writes, run.stdout + run.stderr)
+                    self.assertIs(self.writes[0][2]["node"]["toolConfiguration"].get("requiresConsent"), expected)
 
 
 if __name__ == "__main__":
