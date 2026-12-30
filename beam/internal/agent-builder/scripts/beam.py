@@ -1446,7 +1446,7 @@ def build_payload(spec, integ_outputs=None):
 # Payload builder - UPDATE (port of buildPayloadUpdate)
 # ===========================================================================
 
-def build_payload_update(spec, existing_graph_resp, integ_outputs=None):
+def build_payload_update(spec, existing_graph_resp, integ_outputs=None, integrations=None):
     """Merge a spec onto an existing graph for PUT /agent-graphs/{agentId}.
 
     Existing nodes are matched by toolFunctionName: matched nodes keep their
@@ -1507,6 +1507,21 @@ def build_payload_update(spec, existing_graph_resp, integ_outputs=None):
     for ns in nodes_spec:
         if ns["key"] in spec_fn or ns.get("node_type") == "exitNode" and not ns.get("is_entry"):
             match(ns, existing_by_objective.get(_objective(ns)))
+    # A step with a new name and the same tool as before, if only one can be meant.
+    tools, new_names = {i.get("node_key"): i.get("tool_function_name") for i in integrations or []}, set()
+    for tool in dict.fromkeys(tools.values()):
+        renamed = [ns for ns in nodes_spec if ns["key"] in spec_fn and ns["key"] not in matched and tools.get(ns["key"]) == tool]
+        left = [n for n in existing_nodes if tool and get_fn(n) == tool and n["id"] not in owner and not n.get("isEntryNode") and n.get("nodeType") not in ("conditionNode", "loopingNode", "exitNode")]
+        unsaid = any(i.get("tool_function_name") == tool and "input_params" not in i for i in integrations or [])
+        loses = any((n["toolConfiguration"].get("integrationProviderId") or unsaid and n["toolConfiguration"].get("inputParams")) for n in left)
+        if renamed and loses and (len(renamed) > 1 or len(left) > 1):
+            raise BeamError(
+                f"These steps use {tool} now and are not in the spec under their names: {_quoted(left)}. The spec has these as new, with the same tool: {_quoted(renamed)}. "
+                "It isn't clear which of them is the same step and keeps its account and inputs, so nothing was changed.", code="validation_error",
+                next_step="Ask the user. Give a step that goes on its old objective in the spec. Take one that is to go out first, with beam agent-builder remove-node.")
+        if len(renamed) == len(left) == 1:
+            match(renamed[0], left[0])
+            new_names.add(renamed[0]["key"])
     conditions = [ns for ns in nodes_spec if ns.get("node_type") == "conditionNode" and not ns.get("is_entry")]
     for ns in conditions:
         match(ns, next((n for n in existing_conditions if _objective(n) and _objective(n) == _objective(ns)), None))
@@ -1540,14 +1555,37 @@ def build_payload_update(spec, existing_graph_resp, integ_outputs=None):
                 OP.setdefault(f"{nk}.{nm}", None)
 
     EDGES = {}
+    # The id each saved step has after this. Only a loop gets a new one, because it is built again.
+    now_id = {one: NODE[key] for one, key in owner.items()}
+    for ns in nodes_spec:
+        loops = [n["id"] for n in existing_nodes if n.get("nodeType") == ns.get("node_type") == "loopingNode" and _objective(n) == _objective(ns)]
+        now_id.update({loops[0]: NODE[ns["key"]]} if len(loops) == 1 else {})
+    gone = {n["id"]: n for n in existing_nodes if n["id"] not in now_id}
+
+    def with_new_ids(value):
+        if isinstance(value, dict):
+            return {k: with_new_ids(v) for k, v in value.items()}
+        return [with_new_ids(v) for v in value] if isinstance(value, list) else now_id.get(value, value) if isinstance(value, str) else value
+
     for ns in nodes_spec:
         for e in ns.get("edges", []) or []:
+            # A route the agent has already keeps what the spec leaves out.
+            route = next((r for r in matched.get(ns["key"], {}).get("childEdges") or [] if now_id.get(r.get("targetAgentGraphNodeId")) == NODE[e["target"]]), None)
             edge = {
+                "isAttachmentDataPulledIn": True,
+                **{k: with_new_ids(v) for k, v in (route or {}).items() if k not in ("id", "createdAt", "updatedAt")},
                 "sourceAgentGraphNodeId": NODE[ns["key"]],
                 "targetAgentGraphNodeId": NODE[e["target"]],
-                "condition": e.get("condition", ""),
-                "isAttachmentDataPulledIn": True,
             }
+            edge["condition"] = e["condition"] if "condition" in e else edge.get("condition") or ""
+            if e.get("condition_groups") == []:
+                edge.pop("conditionGroups", None)
+            elif not e.get("condition_groups"):
+                lost = [n for one, n in gone.items() if json.dumps(one) in json.dumps(edge.get("conditionGroups"))]
+                if lost:
+                    raise BeamError(
+                        f"The route from {_objective(ns)!r} to {e['target']!r} has saved rules that use {_quoted(lost)}, and that step is not in the spec. Nothing was changed.",
+                        code="validation_error", next_step="Ask the user which rules the route gets now, and write them as condition_groups. An empty list takes them away.")
             if e.get("condition_groups"):
                 edge["conditionGroups"] = _resolve_condition_group_refs(
                     e["condition_groups"], NODE)
@@ -1770,6 +1808,8 @@ def build_payload_update(spec, existing_graph_resp, integ_outputs=None):
                 node = copy.deepcopy(ex)
                 node["childEdges"], node["parentEdges"] = ce, pe
                 rebuild_linked_params(node, ns)
+                if k in new_names:  # at once, so that the step is found again by the name it has now
+                    node["objective"] = ns["objective"]
                 final_nodes.append(node)
             else:
                 final_nodes.append(build_new_node(ns))
@@ -1837,7 +1877,14 @@ def _update_changes(spec, integrations, existing, payload):
     gone = [n for n in saved.values() if n["id"] not in {b["id"] for b in payload["nodes"]} and not n.get("isEntryNode")]
     if gone:
         lines.append(("warning", f"Not in the spec, so removed: {_quoted(gone)}"))
+    ends = {n["id"]: _objective(n) for n in [*saved.values(), *payload["nodes"]]}
     for node, built in zip(spec["nodes"], payload["nodes"]):
+        for old_route in (saved.get(built["id"]) or {}).get("childEdges") or []:
+            end = old_route.get("targetAgentGraphNodeId")
+            now = next((r.get("conditionGroups") for r in built.get("childEdges") or [] if end == r["targetAgentGraphNodeId"] or ends.get(end) == ends.get(r["targetAgentGraphNodeId"])), None)
+            replaced = now != old_route.get("conditionGroups") and any(e.get("condition_groups") for e in node.get("edges") or [])
+            if old_route.get("conditionGroups") and (replaced or not now):
+                lines.append(("warning", f"{_quoted([built])}: the saved rules of its route to {json.dumps(ends.get(end), ensure_ascii=False)} {'are replaced' if now else 'go'}"))
         was, name = saved.get(built["id"]), json.dumps(_objective(built), ensure_ascii=False)
         if node.get("is_entry"):
             continue
@@ -1852,6 +1899,8 @@ def _update_changes(spec, integrations, existing, payload):
             else:
                 different = [k for k in new if k != "shortDescription" and (new[k] or None) != (old.get(k) or None)]
                 lines += [("ok", f"{name}: changes {', '.join(different)}")] if different else []
+            if _objective(node) != _objective(was):
+                lines.append(("ok", f"{_quoted([was])}: now called {json.dumps(_objective(node), ensure_ascii=False)}"))
             continue
         if built.get("nodeType") not in ("executionNode", "waitingNode"):
             continue
@@ -1977,7 +2026,8 @@ def _keep_approvals(integrations, spec, existing, payload):
         if node["key"] not in attached and not custom:
             if built.get("toolConfiguration"):  # goes on as it is
                 old = [n for n in old if n.get("id") != built.get("id")]
-                kept += [node] if _asks(built) and not node.get("is_entry") else []
+                if _asks(built) and not node.get("is_entry"):
+                    (turned_off if says.get("requires_consent") is False else kept).append(node)
             continue
         tool = says.get("tool_function_name") if says is not node else _tool_function_name(node.get("tool_name") or node.get("name") or "")
         new.append({"node": node, "built": built, "says": says, "tool": tool})
@@ -2028,7 +2078,12 @@ def _keep_approvals(integrations, spec, existing, payload):
         for step in new:
             settle(step, False)
         gone = []
-    return {"kept": kept, "turnedOff": turned_off, "gone": gone}
+    # A new approval can look like an old one that moved. With all that will ask in the list, one that is gone can be missed there.
+    if any(_asks(n) for n in (existing.get("graph") or {}).get("nodes") or []):
+        said = [node for node in spec["nodes"] if attached.get(node["key"], node).get("requires_consent") is True and node not in kept]
+    else:
+        said = []
+    return {"kept": kept, "said": said, "turnedOff": turned_off, "gone": gone}
 
 
 def _quoted(nodes):
@@ -2048,6 +2103,7 @@ def _write_approvals(spec, integrations, payload):
 def _approval_steps(approvals):
     return [{"step": "approvals", "status": status, "detail": f"{text}: {_quoted(approvals[name])}"} for name, status, text in (
         ("kept", "ok", "Still ask a person first"),
+        ("said", "ok", "The spec says requires_consent true. Ask a person first"),
         ("turnedOff", "warning", "The spec says requires_consent false. No longer ask a person first"),
         ("gone", "warning", "These steps asked a person first and are not in the spec")) if approvals[name]]
 
@@ -2471,7 +2527,7 @@ def _node_summary(detail):
         ],
         "childEdges": [
             {"id": e.get("id"), "target": e.get("targetAgentGraphNodeId"),
-             "condition": e.get("condition", "")}
+             "condition": e.get("condition", ""), **({"conditionGroups": e["conditionGroups"]} if e.get("conditionGroups") else {})}
             for e in detail.get("childEdges", []) or []
         ],
         "parentEdges": [
@@ -2551,7 +2607,7 @@ def cmd_create(api, args):
     _prepare_models(api, spec)
     if args.agent_id:
         existing = _whole_graph(api, args.agent_id)
-        payload = build_payload_update(spec, existing)
+        payload = build_payload_update(spec, existing, integrations=_integrations(spec))
         integrations = _integrations(spec)
         steps = _approval_steps(_keep_approvals(integrations, spec, existing, payload))
         _write_approvals(spec, integrations, payload)
@@ -2602,7 +2658,7 @@ def cmd_deploy(api, args):
     # Step 1 - create or update --------------------------------------------
     if args.agent_id:
         existing = _whole_graph(api, args.agent_id)
-        payload = build_payload_update(spec_no_integ, existing, integ_outputs)
+        payload = build_payload_update(spec_no_integ, existing, integ_outputs, integrations)
         steps += _approval_steps(_keep_approvals(integrations, spec, existing, payload))
         _write_approvals(spec, integrations, payload)
         steps += _update_changes(spec, integrations, existing, payload)

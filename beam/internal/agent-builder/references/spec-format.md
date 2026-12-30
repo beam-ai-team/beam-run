@@ -207,7 +207,8 @@ An outgoing connection. Listed in the source node's `edges` array.
 - `target` — the `key` of the destination node.
 - `condition` — for `conditionNode` (`llm_based`) edges, a natural-language
   string. `""` on a normal sequential edge.
-- `condition_groups` — for `conditionNode` (`rule_based`) edges only.
+- `condition_groups` — for `conditionNode` (`rule_based`) edges only. In an update,
+  leaving it out (or `null`) keeps the saved rules, and `[]` takes them away.
 
 **A non-condition node has exactly one outgoing edge** (or zero if it is the
 last node). Multiple unconditional edges from one node is not "run both" — it is
@@ -649,6 +650,11 @@ the agent has now:
   everything the spec leaves out: prompt, criteria, model, account, approval and
   parameters. A text such as `personality` or `restrictions` stays too, unless
   the spec has it. To empty one, write it as `""`.
+- **A step with a new objective and the same integration** is still that step, if
+  only one can be meant. If not, and an account or inputs would be lost, the
+  command stops and names the steps.
+- **An edge between the same two steps** keeps its condition, rules, name and
+  attachment setting when the spec leaves them out. `changes` says when rules go.
 - **A step with no match** is built new.
 - **A step the agent has and the spec doesn't** is removed.
 

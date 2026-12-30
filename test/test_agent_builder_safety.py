@@ -994,7 +994,7 @@ class Safety(StandIn):
         spec.update(personality="Kind", restrictions="")
         spec["integrations"][0].update(tool_function_name="Chat_Post", tool_name="Chat", preferred_model="GPT40")
         for command in ("deploy", "create"):
-            run, _ = self.local(command, self.file(spec), "--agent-id", "agent", answers=answers)
+            run = self.playing(nodes)(command, self.file(spec), "--agent-id", "agent")
             self.assertEqual(self.writes[0][2]["settings"], {"agentPersonality": "Kind", "agentRestrictions": ""}, run.stdout)
             self.assertRegex(run.stdout, "personality, restrictions")
             if command == "deploy":
@@ -1022,6 +1022,126 @@ class Safety(StandIn):
                 sent = {n["id"]: n for n in self.writes[0][2]["nodes"]}
                 self.assertEqual([(e["targetAgentGraphNodeId"], e["condition"], e.get("conditionGroups")) for e in sent["c"]["childEdges"]], [("b", "not paid", ["not paid"]), ("z", "paid", ["paid"])])
                 self.assertEqual([e["condition"] for e in sent["z"]["parentEdges"]], ["paid"])
+
+
+    def playing(self, saved, live=()):
+        """A server that keeps what it is sent, so that what a command reads back is what it wrote."""
+        draft, applied = [list(saved)], []
+        def answer(path):
+            for method, where, body in self.writes[len(applied):]:
+                applied.append(where)
+                if (method, where) == ("PUT", "/agent-graphs/agent"):
+                    draft[0] = body["nodes"]
+                elif where == "/agent-graphs/update-node":
+                    draft[0] = [{**n, **body["node"]} if n["id"] == body["node"]["id"] else n for n in draft[0]]
+            one = path.split("?")[0]
+            answers = {"/auth/access-token": {"idToken": "t"}, **{k: v(path) if callable(v) else v for k, v in self.graphs(list(live), draft[0]).items()}}
+            return 200, {}, json.dumps(answers.get(one, {}))
+        self.saved.unlink(missing_ok=True)
+        url, _ = self.serve(answer)
+        return lambda *args: self.beam(*args, BEAM_API_KEY=KEY, BEAM_WORKSPACE_ID="w", BEAM_API_URL=url, BEAM_LOCAL_DEV="1")
+
+    def test_a_renamed_step_keeps_its_account_and_inputs(self):
+        def mail(one, objective, **more):
+            return {"id": one, "objective": objective, "nodeType": "executionNode", "toolConfiguration": {
+                "id": "t" + one, "toolFunctionName": "Mail_Send", "toolName": "Mail", "requiresConsent": True, "integrationProviderId": "work",
+                "inputParams": [{"paramName": "to", "fillType": "static", "staticValue": "alice"}], "outputParams": [], **more}}
+        entry = {"id": "e", "objective": "Start", "nodeType": "entryNode", "isEntryNode": True}
+        def update(saved, *steps, dry=()):
+            spec = self.spec(*[(k, "Name " + k, objective, {}) for k, objective in steps], integrations=[{"node_key": k, "tool_function_name": "Mail_Send", "tool_name": "Mail"} for k, _ in steps])
+            return self.playing([entry, *saved])("deploy", self.file(spec), "--agent-id", "agent", *dry)
+        run = update([mail("m", "Notify")], ("a", "Notify again"))
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        attached = self.writes[1][2]["node"]
+        self.assertEqual((self.writes[0][2]["nodes"][1]["id"], attached["id"], attached["objective"]), ("m", "m", "Notify again"))
+        tool = attached["toolConfiguration"]
+        self.assertEqual((tool["integrationProviderId"], tool["inputParams"][0]["staticValue"], tool["requiresConsent"]), ("work", "alice", True))
+        run = update([mail("m", "Notify")], ("a", "Notify again"), dry=["--dry-run", "--summary"])
+        self.assertRegex(run.stdout, "Notify.*now called.*Notify again")
+        self.assertNotIn("removed", run.stdout)
+
+        run = update([mail("m", "Notify"), mail("o", "Remind")], ("a", "Remind"))
+        self.assertEqual([n["id"] for n in self.writes[0][2]["nodes"]], ["e", "o"], run.stdout)
+        run = update([mail("m", "Notify")], ("a", "Notify"), ("b", "Notify again"))
+        self.assertEqual([n["id"] == "m" for n in self.writes[0][2]["nodes"][1:]], [True, False], run.stdout)
+        for saved, steps in (([mail("m", "Notify"), mail("o", "Remind")], [("a", "Notify again")]), ([mail("m", "Notify")], [("a", "One"), ("b", "Two")])):
+            with self.subTest(steps):
+                run = update(saved, *steps)
+                self.assertEqual((run.returncode, self.writes), (2, []), run.stdout)
+                self.assertIn("Notify", json.loads(run.stdout)["error"])
+
+    def test_an_update_keeps_the_rules_of_a_branch(self):
+        entry = {"id": "e", "objective": "Start", "nodeType": "entryNode", "isEntryNode": True}
+        def rules(source):
+            return [{"rules": [{"sourceNodeId": source, "sourceOutputParamName": "sum", "operator": "greater_than", "comparisonValueType": "static", "comparisonValue": "80"}], "nextGroupOperator": None}]
+        def custom(one, name):
+            return {**self.STEP, "id": one, "objective": name, "toolConfiguration": {**self.STEP["toolConfiguration"], "id": "t" + one, "toolFunctionName": "GPTAction_Custom_" + name}}
+        route = {"id": "r", "objective": "Route", "nodeType": "conditionNode", "nodeConfigurations": {"conditionType": "rule_based"}, "childEdges": [
+            {"id": "e1", "sourceAgentGraphNodeId": "r", "targetAgentGraphNodeId": "big", "condition": "sum > 80", "conditionGroups": rules("sum"), "name": "Large", "isAttachmentDataPulledIn": False},
+            {"id": "e2", "sourceAgentGraphNodeId": "r", "targetAgentGraphNodeId": "small", "condition": "else"}]}
+        saved = [entry, custom("sum", "Sum"), route, custom("big", "Big"), custom("small", "Small")]
+        def update(edges, *more, without=(), loop={}):
+            nodes = [{"key": "entry", "name": "Entry", "objective": "Start", "is_entry": True, "edges": [{"target": "sum" if "sum" not in without else "route"}]},
+                     *([{"key": "sum", "name": "Sum", "objective": "Sum", "edges": [{"target": "route"}]}] if "sum" not in without else []),
+                     {"key": "route", "name": "Route", "objective": "Route", "node_type": "conditionNode", "edges": edges},
+                     {"key": "big", "name": "Big", "objective": "Big", "edges": [], **loop}, {"key": "small", "name": "Small", "objective": "Small", "edges": []},
+                     *([{"key": "each", "name": "Each", "objective": "Each", "parent": "big", "edges": []}] if loop else [])]
+            answers = {"/agent-graphs/agent": {"agentId": "agent", "draftGraphId": "graph", "graph": {"id": "graph", "nodes": saved}},
+                       "/agent-graphs/agent/nodes/lite": {"graphId": "graph", "nodes": saved}, **{"/agent-graphs/agent/nodes/" + n["id"]: n for n in saved}}
+            run, _ = self.local("deploy", self.file({"agentName": "A", "nodes": nodes, "integrations": []}), "--agent-id", "agent", *more, answers=answers)
+            put = next((w[2]["nodes"] for w in self.writes), [])
+            return run, {e["targetAgentGraphNodeId"]: e for n in put if n["id"] == "r" for e in n["childEdges"]}, {n["id"]: n for n in put}
+        run, edges, nodes = update([{"target": "big", "condition": "sum > 80"}, {"target": "small"}])
+        self.assertEqual({k: edges["big"].get(k) for k in ("conditionGroups", "name", "isAttachmentDataPulledIn", "condition")},
+                         {"conditionGroups": rules("sum"), "name": "Large", "isAttachmentDataPulledIn": False, "condition": "sum > 80"}, run.stdout)
+        self.assertEqual((edges["small"]["condition"], "id" in edges["big"]), ("else", False))
+        self.assertEqual(nodes["big"]["parentEdges"], [edges["big"]])
+        run, edges, _ = update([{"target": "big", "condition": "x", "condition_groups": []}, {"target": "small"}])
+        self.assertFalse(edges["big"].get("conditionGroups"))
+        self.assertRegex(run.stdout, "rules.*Big")
+        run, edges, _ = update([{"target": "small"}])
+        self.assertRegex(run.stdout, "rules.*Big")
+        self.assertNotIn("the saved rules", update([{"target": "big"}, {"target": "small"}])[0].stdout)
+
+        # A loop is built again and gets a new id. A rule can lead to one, or read from one.
+        big = saved[3]
+        saved[3] = {"id": "big", "objective": "Big", "nodeType": "loopingNode", "nodeConfigurations": {"iterationCount": 1}}
+        route["childEdges"][0]["conditionGroups"] = rules("big")
+        run, edges, nodes = update([{"target": "big"}, {"target": "small"}], loop={"node_type": "loopingNode", "node_configurations": {"iterationCount": 1}})
+        self.assertEqual(run.returncode, 0, run.stdout)
+        new = next(n["id"] for n in nodes.values() if n["objective"] == "Big")
+        self.assertNotEqual(new, "big", run.stdout)
+        self.assertEqual(edges[new]["conditionGroups"], rules(new))
+        self.assertNotIn("the saved rules", run.stdout)
+        saved[3], route["childEdges"][0]["conditionGroups"] = big, rules("sum")
+        run, _, _ = update([{"target": "big"}, {"target": "small"}], without=["sum"])
+        self.assertEqual((run.returncode, self.writes), (2, []), run.stdout)
+        self.assertIn("Sum", json.loads(run.stdout)["error"])
+        run, _ = self.local("get-graph", "agent", answers={"/agent-graphs/agent": {"graph": {"nodes": saved}}, "/agent-graphs/agent/nodes/lite": {"graphId": "graph", "nodes": saved},
+                                                           **{"/agent-graphs/agent/nodes/" + n["id"]: n for n in saved}})
+        self.assertIn("greater_than", run.stdout)
+
+
+    def test_an_approval_that_goes_is_not_hidden_by_a_new_one(self):
+        def saved(one, objective, tool, asks=False, **more):
+            return {"id": one, "objective": objective, "nodeType": "executionNode", "toolConfiguration": {"id": "t" + one, "toolFunctionName": tool, "requiresConsent": asks}, **more}
+        entry = {"id": "e", "objective": "Start", "nodeType": "entryNode", "isEntryNode": True}
+        nodes = [entry, saved("a", "Post the offer to the customer", "Slack_Post", True), saved("b", "Send the team summary", "Gmail_Send"), saved("c", "Put the follow-up in the calendar", "Outlook_Add")]
+        spec = self.spec(("offer", "Offer", "Email the offer to the customer", {}), ("team", "Team", "Send the team summary", {}), integrations=[
+            {"node_key": "offer", "tool_function_name": "Gmail_Send", "tool_name": "Mail"}, {"node_key": "team", "tool_function_name": "Slack_Post", "tool_name": "Slack", "requires_consent": True}])
+        run = self.playing(nodes)("deploy", self.file(spec), "--agent-id", "agent", "--dry-run", "--summary")
+        said = " ".join(s["detail"] for s in json.loads(run.stdout)["steps"] if s["step"] == "approvals")
+        self.assertIn('Ask a person first: "Send the team summary"', said, run.stdout)
+        self.assertNotIn("Email the offer", said)
+
+    def test_a_waiting_step_that_no_longer_asks_is_not_said_to_ask(self):
+        entry = {"id": "e", "objective": "Start", "nodeType": "entryNode", "isEntryNode": True}
+        wait = {**self.STEP, "id": "w", "objective": "Wait for a reply", "nodeType": "waitingNode", "toolConfiguration": {**self.STEP["toolConfiguration"], "toolFunctionName": "GPTAction_Custom_Wait", "requiresConsent": True}}
+        for says, line in (({}, "Still ask"), ({"requires_consent": False}, "No longer ask")):
+            run = self.playing([entry, wait])("deploy", self.file(self.spec(("w", "Wait", "Wait for a reply", says))), "--agent-id", "agent")
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIs(self.writes[0][2]["nodes"][1]["toolConfiguration"]["requiresConsent"], not says)
+            self.assertEqual([line in s["detail"] for s in json.loads(run.stdout)["steps"] if s["step"] == "approvals"], [True], run.stdout)
 
 
 if __name__ == "__main__":
