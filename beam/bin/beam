@@ -642,8 +642,9 @@ beam_curl() {
       set -- "$@" "$_bc_a"
     fi
   done
-  # A redirect would take the key to another address. The person's own ~/.curlrc can ask curl to follow one.
-  if curl -K "$_bc_cfg" --no-location --max-redirs 0 "$@"; then _bc_rc=0; else _bc_rc=$?; fi
+  # A redirect would take the key to another address, and a second try can do a change twice. The person's own
+  # ~/.curlrc can ask curl for both. _http_get tries a read again by itself.
+  if curl -K "$_bc_cfg" --no-location --max-redirs 0 --retry 0 "$@"; then _bc_rc=0; else _bc_rc=$?; fi
   rm -f "${_bc_cfg:?}"; trap - INT TERM HUP
   return "$_bc_rc"
 }

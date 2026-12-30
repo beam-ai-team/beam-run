@@ -58,6 +58,10 @@ class Commands(StandIn):
     def test_a_change_is_unknown_when_a_web_page_answers(self):
         self.lost({"status": [("any write", 200, "<html>Sign in</html>", 1)]})
 
+    def test_a_change_is_sent_once_whatever_the_curl_settings_say(self):
+        (self.home / ".curlrc").write_text("retry = 2\nretry-delay = 1\nretry-all-errors\n")
+        self.lost({"status": [("any write", 503, "", 1)]})
+
     def refused(self, words, code, body, exits, says):
         with self.subTest(words, code=code):
             run = self.answering(answers=self.ME, status=[("any write", code, body, 1)])(*words[1:], program=words[0])
