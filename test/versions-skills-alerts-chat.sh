@@ -62,7 +62,16 @@ bt skills list system; is 'c[2] == {"type": "system", "isEnabled": "all"}'
 bt skills list user --agent agent-1 --assignable; is 'c[2] == {"type": "user", "isEnabled": "disabled", "agentId": "agent-1"}'
 before="$(calls)"; bt skills assign agent-1 my-skill on; refused "assigning without a yes"
 bt skills assign agent-1 'my "skill"' off --confirm agent-1; is 'c[:2] == ["PATCH", "/agent/agent-1/skills/assign"] and c[3] == {"skillPaths": ["my \"skill\""], "enabled": False}'
-ok "skills are listed, given and taken"
+printf x > "$tm/new.skill"; bt skills import "$tm/new.skill"; is 'c[:2] == ["POST", "/workspace/skills/import"]'
+before="$(calls)"; printf x > "$tm/new.txt"; bt skills import "$tm/new.txt"; refused "a file that is no skill"
+ok "skills are listed, imported, given and taken"
+
+printf '\n=== chat agents ===\n'
+echo '{"name":"Triage","instructions":"Sort the mail"}' > "$tm/agent"
+bt agents create-chat "$tm/agent"; is 'c[:2] == ["POST", "/agent"] and c[3]["name"] == "Triage"'
+before="$(calls)"; bt agents update-chat agent-1 "$tm/agent"; refused "changing a chat agent without a yes"
+bt agents update-chat agent-1 "$tm/agent" --confirm agent-1; is 'c[:2] == ["PUT", "/agent/agent-1"]'
+ok "a chat agent is made, and changed only after a yes"
 
 printf '\n=== alert rules ===\n'
 echo '{"agentId":"agent-1","frequency":"DAILY","recipientUserIds":["u"]}' > "$tm/rule"; echo '{"agentId":"agent-2"}' > "$tm/wrong"

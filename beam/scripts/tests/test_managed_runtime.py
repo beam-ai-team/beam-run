@@ -99,7 +99,7 @@ class ManagedRuntimeTests(unittest.TestCase):
         result = subprocess.run(['python3', str(ROOT / 'beam/bin/operation_manifest.py')], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         operations = json.loads(result.stdout)['operations']
-        self.assertEqual(len(operations), 153)
+        self.assertEqual(len(operations), 156)
         by_id = {op['id']: op for op in operations}
         self.assertEqual(len(by_id), len(operations))
         self.assertEqual(by_id['connection.authorize']['safety'], 'read')

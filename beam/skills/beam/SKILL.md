@@ -139,6 +139,8 @@ rule. If none can do it, say so plainly and link the relevant Beam page with a
   defect, or the connection fails, run its CLI fallback with the same workspace and
   ids. A missing MCP tool is not a sign-in problem: check with
   `beam mcp check --tool <name>` and carry on through the CLI.
+  Never use the MCP tool `updateGraphNode`: it can put the whole draft live. Change a
+  step with the `graph.` actions.
 - **Ambiguous writes.** If a write's outcome is unclear, re-read current state
   before considering a retry. Never repeat a create, delete, publish or approval
   blindly.

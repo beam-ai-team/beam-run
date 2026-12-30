@@ -812,6 +812,24 @@ operations:
     status: ready
     notes: "Returns a shareable file link."
 
+  agent.create-chat:
+    execution: {"inputSchema":{"type":"object","properties":{"payloadFile":{"type":["object","array"],"description":"JSON payload staged by the host into a private file"}},"required":["payloadFile"],"additionalProperties":false},"commands":[[{"literal":"agents"},{"literal":"create-chat"},{"field":"payloadFile","kind":"json-file"}]]}
+    safety: reversible-write
+    confirmation: explicit
+    mcp: null
+    cli: beam agents create-chat <payloadFile>
+    postRead: agent.get
+    status: ready
+    notes: "Makes a chat agent, usable at once; it has no draft. Payload, all optional: name, description, instructions, model, reasoningEffort."
+  agent.update-chat:
+    execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"payloadFile":{"type":["object","array"],"description":"JSON payload staged by the host into a private file"}},"required":["agentId","payloadFile"],"additionalProperties":false},"commands":[[{"literal":"agents"},{"literal":"update-chat"},{"field":"agentId","kind":"value"},{"field":"payloadFile","kind":"json-file"},{"literal":"--confirm"},{"field":"agentId","kind":"value"}]]}
+    safety: external-effect
+    confirmation: always
+    mcp: null
+    cli: beam agents update-chat <agentId> <payloadFile> --confirm <agentId>
+    postRead: agent.get
+    status: ready
+    notes: "Chat agents only. Changes the live agent at once. Send only the fields that change: name, description, instructions, model, reasoningEffort. null clears a field."
   agent.compare:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"fromGraphId":{"type":"string","maxLength":200000},"toGraphId":{"type":"string","maxLength":200000}},"required":["agentId","fromGraphId","toGraphId"],"additionalProperties":false},"commands":[[{"literal":"agents"},{"literal":"compare"},{"field":"agentId","kind":"value"},{"field":"fromGraphId","kind":"value"},{"field":"toGraphId","kind":"value"}]]}
     safety: read
@@ -844,6 +862,15 @@ operations:
     cli: beam skills list <system|user> [--agent <agentId> [--assignable]]
     status: ready
     notes: "system is Beam's own skills, user is the workspace's. With --agent, only what that chat agent has; add --assignable for what it could still get."
+  skill.import:
+    execution: {"inputSchema":{"type":"object","properties":{"skillFile":{"type":"string","minLength":1,"description":"Prism artifact id; never a filesystem path"}},"required":["skillFile"],"additionalProperties":false},"commands":[[{"literal":"skills"},{"literal":"import"},{"field":"skillFile","kind":"artifact"}]]}
+    safety: external-effect
+    confirmation: explicit
+    mcp: null
+    cli: beam skills import <file.zip|file.skill>
+    postRead: skill.list
+    status: ready
+    notes: "Adds a skill to the whole workspace. Beam AI can use it at once; a chat agent only after skill.assign."
   skill.assign:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"skillName":{"type":"string","maxLength":200000},"state":{"type":"string","maxLength":200000,"enum":["on","off"]}},"required":["agentId","skillName","state"],"additionalProperties":false},"commands":[[{"literal":"skills"},{"literal":"assign"},{"field":"agentId","kind":"value"},{"field":"skillName","kind":"value"},{"field":"state","kind":"value"},{"literal":"--confirm"},{"field":"agentId","kind":"value"}]]}
     safety: external-effect

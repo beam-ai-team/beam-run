@@ -201,11 +201,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 for node in graph["nodes"]:
                     node.pop("agentGraphNodeMcpIntegrations", None)
             return self.send(200, {"graph": graph})
-        if self.headers.get("x-api-key") and path.split("/")[1] in ("agent-monitor", "agent", "workspace"):
+        if self.headers.get("x-api-key") and path != "/workspace/skills/import" and (
+                path.split("/")[1] in ("agent-monitor", "agent", "workspace")):
             return self.send(401, {"message": "Unauthorized"})  # these take the signed-in token only
-        if path in ("/agent-graphs", "/agent-graphs/restore-node-from-version") or (
-                path.startswith(("/agent-monitor", "/workspace/skills", "/agent/%s/" % TM_AGENT))):
-            body = self.tm_body() if method in ("POST", "PATCH") else None
+        if path in ("/agent", "/agent-graphs", "/agent-graphs/restore-node-from-version") or (
+                path.startswith(("/agent-monitor", "/workspace/skills", "/agent/%s" % TM_AGENT))):
+            if path.endswith("/import"):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                body = None
+            else:
+                body = self.tm_body() if method in ("POST", "PATCH", "PUT") else None
             append("calls", json.dumps([method, path, query, body], sort_keys=True))
             if path.endswith("/history"):
                 return self.send(200, {"messages": [{"role": "assistant", "content": "Hello"}]})
@@ -276,6 +281,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if host == TM_HOST:
             return self.tm_route("PATCH", path, query)
         self.send(404, {})
+
+    def do_PUT(self):
+        host, path, query = self.split()
+        return self.tm_route("PUT", path, query) if host == TM_HOST else self.send(404, {})
 
     def do_DELETE(self):
         host, path, query = self.split()

@@ -2573,6 +2573,28 @@ cmd_skills_list() {
   cmd_agents_related_get "skills" "/workspace/skills?$query"
 }
 
+cmd_skills_import() {
+  file="${1:-}"; [ -f "$file" ] || die "validation_error" "usage: beam skills import <file.zip|file.skill>" 2
+  case "$file" in *.zip|*.skill) ;; *) die "validation_error" "a skill is a .zip or .skill file" 2 ;; esac
+  require_workspace
+  set +e; resp="$(api_upload /workspace/skills/import file "$file")"; rc=$?; set -e
+  if [ "$rc" -eq 3 ]; then die "permission_denied" "importing the skill was refused: sign in again, or ask a workspace admin for access" 3; fi
+  if [ "$rc" -ne 0 ]; then die "network_error" "importing the skill did not confirm; check beam skills list user before trying again" 5; fi
+  printf '%s\n' "$resp"
+}
+
+cmd_agents_create_chat() {
+  body="$(read_payload_file "${1:-}")" || exit $?
+  bearer_write "creating the chat agent" POST /agent "$body"
+}
+
+cmd_agents_update_chat() {
+  need_id "${1:-}" "beam agents update-chat <agentId> <payloadFile> --confirm <agentId>"; agent_id="$1"
+  body="$(read_payload_file "${2:-}")" || exit $?
+  shift 2; need_confirm "$agent_id" "$@"
+  bearer_write "changing the chat agent" PUT "/agent/$agent_id" "$body"
+}
+
 cmd_skills_assign() {
   usage="beam skills assign <agentId> <skillName> <on|off> --confirm <agentId>"
   need_id "${1:-}" "$usage"; [ -n "${2:-}" ] || die "validation_error" "usage: $usage" 2
@@ -3824,6 +3846,8 @@ main() {
         sub-agents) [ -n "${1:-}" ] || die "validation_error" "usage: beam agents sub-agents <agentId>" 2; cmd_agents_related_get "agent sub-agents" "/agent/$1/mcp-integration" ;;
         files) [ -n "${1:-}" ] || die "validation_error" "usage: beam agents files <agentId>" 2; cmd_agents_related_get "agent context files" "/context/files?agentId=$1" ;;
         history) [ -n "${1:-}" ] || die "validation_error" "usage: beam agents history <agentId>" 2; cmd_agents_related_get "agent graph history" "/agent-graphs/history/$1" ;;
+        create-chat) cmd_agents_create_chat "$@" ;;
+        update-chat) cmd_agents_update_chat "$@" ;;
         compare) cmd_agents_compare "$@" ;;
         restore) cmd_agents_restore "$@" ;;
         restore-step) cmd_agents_restore_step "$@" ;;
@@ -3837,7 +3861,7 @@ main() {
         deploy) cmd_agents_deploy "$@" ;;
         publish) cmd_agents_publish "$@" ;;
         delete) cmd_agents_delete "$@" ;;
-        *) die "validation_error" "usage: beam agents <list|get|tools|sub-agents|files|history|compare|restore|restore-step|remove-tools|upload-file|external-files-add|context-file-delete|external-files-delete|change-file-agent|transcribe|deploy|publish|delete>" 2 ;;
+        *) die "validation_error" "usage: beam agents <list|get|tools|sub-agents|files|history|create-chat|update-chat|compare|restore|restore-step|remove-tools|upload-file|external-files-add|context-file-delete|external-files-delete|change-file-agent|transcribe|deploy|publish|delete>" 2 ;;
       esac ;;
     tasks)
       prepare_scoped_session
@@ -3930,7 +3954,7 @@ main() {
     skills)
       prepare_scoped_session
       sub="${1:-}"; shift || true
-      case "$sub" in list) cmd_skills_list "$@" ;; assign) cmd_skills_assign "$@" ;; *) die "validation_error" "usage: beam skills <list|assign>" 2 ;; esac ;;
+      case "$sub" in list) cmd_skills_list "$@" ;; import) cmd_skills_import "$@" ;; assign) cmd_skills_assign "$@" ;; *) die "validation_error" "usage: beam skills <list|import|assign>" 2 ;; esac ;;
     alerts)
       prepare_scoped_session
       sub="${1:-}"; shift || true
