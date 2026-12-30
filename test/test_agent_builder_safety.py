@@ -479,21 +479,25 @@ class Safety(unittest.TestCase):
 
     def test_every_small_update_keeps_each_approval_on_its_step_or_stops(self):
         """Up to two steps become up to three. A spec doesn't say which changes led to it, so this goes through all that could have,
-        up to one change more than the fewest. No approval may be lost, or be on another step, in any of them."""
+        up to one change more than the fewest. No approval may be lost, or be on another step, in any of them. A step that says yes or no itself is as it says."""
         path = ROOT / "beam/internal/agent-builder/scripts/beam.py"
         module = importlib.util.spec_from_file_location("beam_small_updates", path)
         beam = importlib.util.module_from_spec(module)
         module.loader.exec_module(beam)
         tools, went, stopped = ("Mail", "Chat", "File"), 0, 0
-        for size, count in itertools.product((1, 2), (1, 2, 3)):
+        for size, count, stated in itertools.product((1, 2), (1, 2, 3), (None, 0, 1)):
+            if count == 3 and stated is not None or stated == 1 and count == 1:
+                continue
             for has, asks in itertools.product(itertools.product(tools, repeat=size), itertools.product((True, False), repeat=size)):
                 old = [("old%d" % i, tool) for i, tool in enumerate(has)]
                 existing = {"graph": {"nodes": [{"id": o, "objective": o, "nodeType": "executionNode", "toolConfiguration": {
                     "id": o, "toolFunctionName": t, "requiresConsent": a}} for (o, t), a in zip(old, asks)]}}
                 texts = itertools.permutations([o for o, _ in old] + ["new%d" % i for i in range(count)], count)
-                for new in (list(zip(text, uses)) for text in texts for uses in itertools.product(tools, repeat=count)):
+                for new, answer in itertools.product((list(zip(text, uses)) for text in texts for uses in itertools.product(tools, repeat=count)), (None,) if stated is None else (True, False)):
                     spec = {"agentName": "A", "nodes": [{"key": o, "name": "Step " + o, "objective": o, "edges": []} for o, _ in new]}
                     integrations = [{"node_key": o, "tool_function_name": t, "tool_name": t} for o, t in new]
+                    if stated is not None:
+                        integrations[stated]["requires_consent"] = answer
                     readings = {}
                     for was in itertools.product((None, *range(size)), repeat=count):
                         known = [i for i in was if i is not None]
@@ -501,19 +505,25 @@ class Safety(unittest.TestCase):
                             readings[was] = size - len(known) + sum(
                                 1 if i is None else (step[0] != old[i][0]) + (step[1] != old[i][1]) for step, i in zip(new, was))
                     try:
-                        beam._keep_approvals(integrations, spec, existing, beam.build_payload_update({**spec, "integrations": []}, existing, {}))
+                        named = beam._keep_approvals(integrations, spec, existing, beam.build_payload_update({**spec, "integrations": []}, existing, {}))
                     except beam.BeamError:
                         stopped += 1
-                        self.assertGreater(min(readings.values()), 1, (old, asks, new))
+                        self.assertGreater(min(readings.values()), 1, (old, asks, new, stated, answer))
                         continue
                     went += 1
                     got = [i.get("requires_consent", False) for i in integrations]
+                    if stated is not None:
+                        self.assertIs(got[stated], answer)
+                        still = sum(g for i, g in enumerate(got) if i != stated or not answer)
+                        self.assertGreaterEqual(still + bool(answer) + len(named["turnedOff"]) + len(named["gone"]), sum(asks), (old, asks, new, stated, answer))
                     for was, changes in readings.items():
-                        if changes <= min(readings.values()) + 1:
+                        if changes <= min(readings.values()) + (stated is None):
+                            unsaid = [i for i in range(count) if i != stated]
                             should = [i is not None and asks[i] for i in was]
-                            removed = sum(a for i, a in enumerate(asks) if i not in was)
-                            self.assertFalse([1 for g, s in zip(got, should) if s and not g], (old, asks, new, was))
-                            self.assertLessEqual(sum(g and not s for g, s in zip(got, should)), removed, (old, asks, new, was))
+                            self.assertFalse([i for i in unsaid if should[i] and not got[i]], (old, asks, new, was, stated, answer))
+                            if stated is None:
+                                removed = sum(a for i, a in enumerate(asks) if i not in was)
+                                self.assertLessEqual(sum(g and not s for g, s in zip(got, should)), removed, (old, asks, new, was))
         self.assertGreater(min(went, stopped), 1000)
 
     def test_ordinary_updates_do_not_stop(self):
@@ -831,6 +841,30 @@ class Safety(unittest.TestCase):
                 run, seen = self.local("attach-mcp-tools", "agent", "node", self.file([{**good, **wrong}]))
                 self.assertEqual((run.returncode, seen), (2, []), run.stdout + run.stderr)
                 self.assertIn("validation_error", run.stdout)
+
+    def test_an_approval_is_not_lost_to_a_step_that_says_no(self):
+        """A step with requires_consent false can't be the one that asks now. Its own no says nothing about the others."""
+        now = [("Post the offer", "Chat_Post", True), ("Post in the log", "Chat_Post", False), ("Book a call", "Cal_Book", False)]
+        answer = self.update(now, [("Send the offer", "Cal_Book", {}), ("Write in the log", "Chat_Post", {"requires_consent": False})], stops=True)
+        self.assertEqual((answer["asksNow"], answer["setRequiresConsentOn"]), (["Post the offer"], ["k0"]))
+        for spec in ([("Write in the log", "Chat_Post", {"requires_consent": False})], [("Post in the log", "Chat_Post", {"requires_consent": False})],
+                     [("Write in the log", "Chat_Post", {"requires_consent": False}), ("Post in the log", "Chat_Post", {})]):
+            with self.subTest(spec=spec):
+                _, steps = self.update(now[:2], spec)
+                self.assertRegex(steps, 'not in the spec: .*"Post the offer|No longer ask a person first: .*"Write in the log')
+
+    def test_a_step_without_a_tool_or_that_now_waits_does_not_break_an_update(self):
+        spec = self.spec(("k", "Send", "Send it", {}))
+        for kind, tool in (("executionNode", None), ("waitingNode", {"id": "t", "toolFunctionName": "GPTAction_Custom_Send", "requiresConsent": True})):
+            node = {"id": "n", "objective": "Send it", "nodeType": "executionNode", **({"toolConfiguration": tool} if tool else {})}
+            spec["nodes"][1]["node_type"] = kind
+            for command in ("deploy", "create"):
+                with self.subTest(kind=kind, command=command):
+                    run, _ = self.local(command, self.file(spec), "--agent-id", "agent", "--dry-run", answers={"/agent-graphs/agent": {"graph": {"nodes": [node]}}})
+                    self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                    result = json.loads(run.stdout)
+                    self.assertIs((result["payload"]["nodes"][1].get("toolConfiguration") or {}).get("requiresConsent"), tool and True)
+                    self.assertEqual("Still ask a person first" in json.dumps(result["steps"]), bool(tool))
 
 
 if __name__ == "__main__":

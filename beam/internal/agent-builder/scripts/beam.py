@@ -1073,8 +1073,8 @@ def _check_step_consent(node, integration):
         raise BeamError(f"Step {name!r} and its integration say different things in requires_consent. Nothing was changed.", code="validation_error")
 
 
-def _validate_spec(spec):
-    """Catch the most common spec mistakes before any UUIDs are generated."""
+def _validate_spec(spec, also_ask=()):
+    """Catch the most common spec mistakes before any UUIDs are generated. also_ask: steps that ask a person first, though the spec doesn't say so."""
     if not isinstance(spec, dict):
         raise BeamError("Spec must be a JSON object.", code="validation_error")
     if not spec.get("agentName"):
@@ -1167,7 +1167,7 @@ def _validate_spec(spec):
             _check_loop_run_settings(node.get("key"), config)
             if (config.get("maxConcurrency") or 1) > 1:
                 consent_keys = {i.get("node_key") for i in spec.get("integrations") or []
-                                if i.get("requires_consent")} | {n["key"] for n in nodes if n.get("requires_consent")}
+                                if i.get("requires_consent")} | {n["key"] for n in nodes if n.get("requires_consent")} | set(also_ask)
                 serial = [n.get("key") for n in nodes if n.get("parent") == node.get("key")
                           and (n.get("node_type") == "waitingNode" or n.get("key") in consent_keys)]
                 if serial:
@@ -1862,9 +1862,11 @@ def _keep_approvals(integrations, spec, existing, payload):
     kept, turned_off, new = [], [], []
     for node, built in zip(spec["nodes"], payload["nodes"]):
         says = attached.get(node["key"], node)
-        if node["key"] not in attached and (node.get("is_entry") or built.get("nodeType") != "executionNode"):
-            if built.get("toolConfiguration"):
+        custom = not node.get("is_entry") and (node.get("node_type") or "executionNode") == built.get("nodeType") == "executionNode" and built.get("toolConfiguration")
+        if node["key"] not in attached and not custom:
+            if built.get("toolConfiguration"):  # goes on as it is
                 old = [n for n in old if n.get("id") != built.get("id")]
+                kept += [node] if _asks(built) and not node.get("is_entry") else []
             continue
         tool = says.get("tool_function_name") if says is not node else _tool_function_name(node.get("tool_name") or node.get("name") or "")
         new.append({"node": node, "built": built, "says": says, "tool": tool})
@@ -1896,7 +1898,7 @@ def _keep_approvals(integrations, spec, existing, payload):
             step["asking"], step["silent"] = hints(step, asking), hints(step, silent)
         unsaid = [step for step in new if "requires_consent" not in step["says"]]
         quiet = [step for step in unsaid if not step["asking"]]
-        owners = [[i for i, step in enumerate(new) if place in step["asking"]] for place in range(len(asking))]
+        owners = [[i for i, step in enumerate(new) if place in step["asking"] and step["says"].get("requires_consent") is not False] for place in range(len(asking))]
         clear = not any(step["asking"] and step["silent"] for step in unsaid) and _one_each([step["asking"] for step in unsaid if step["asking"]])
         if quiet:  # one of these could be a step that asks, unless each step that asks and each of these has its own
             clear = clear and _one_each(owners) and _one_each([step["silent"] for step in quiet])
@@ -1908,7 +1910,9 @@ def _keep_approvals(integrations, spec, existing, payload):
                 extra={"asksNow": [_objective(n) for n in asking], "setRequiresConsentOn": [s["node"]["key"] for s in unsaid]})
         for step in new:
             settle(step, bool(step["asking"]) and not step["silent"])
-        gone = [n for n, fits in zip(asking, owners) if not fits] if _one_each([f for f in owners if f]) else asking
+        found = [[i for i, step in enumerate(new) if place in step["asking"] and (step["says"].get("requires_consent") is True or step["node"] in turned_off)]
+                 for place in range(len(asking))]
+        gone = [n for n, fits in zip(asking, found) if not fits] if _one_each([f for f in found if f]) else asking
     else:
         for step in new:
             settle(step, False)
@@ -2479,7 +2483,7 @@ def cmd_deploy(api, args):
         payload = build_payload(spec_no_integ, integ_outputs)
     reused = _reused_approvals(integrations, spec, payload)
     # A parallel loop can't hold a step that asks, also when the spec leaves out that it does.
-    _validate_spec({**spec, "integrations": integrations + [{"node_key": key, "requires_consent": True} for key in reused]})
+    _validate_spec({**spec, "integrations": integrations}, also_ask=reused)
     _check_one_step_each({i.get("node_key") for i in integrations} | set(reused), spec, payload)
 
     if args.dry_run and getattr(args, "summary", False):
