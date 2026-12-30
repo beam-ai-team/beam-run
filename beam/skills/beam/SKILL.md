@@ -110,12 +110,12 @@ consent state before any write, test, publish, approval or other external effect
 | Notifications; approve or reject a consent request; answer a question a run is waiting on | `clear-whats-waiting-on-me.md` |
 | Explain how an agent works, its trigger, webhook, tools or recent changes — no changes | `explain-how-an-agent-works.md` |
 | Build a brand-new agent | `build-a-new-agent.md` |
-| Change an existing agent's flow: steps, prompts, inputs, routing, integrations, consent, model, triggers or webhook | `change-an-agents-flow.md` |
+| Change an existing agent's flow: steps, prompts, inputs, routing, integrations, consent, model, triggers or webhook; go back to an older version | `change-an-agents-flow.md` |
 | Make a draft live | `publish-a-draft.md` |
 | Check connection health, reconnect or set up missing draft integrations, connect an app, resume browser authorization, check, rename, set default, remove or create integrations | `connect-or-fix-an-integration.md` |
 | Find a template, check what it needs, create an agent from it | `start-from-a-template.md` |
-| Agent name, description, starter prompts, enabled tools, sub-agents, memory files; delete an agent | `manage-agent-settings-and-files.md` |
-| Volume, success rate, score, run time, export; why a number moved | `check-how-an-agent-is-doing.md` |
+| Agent name, description, starter prompts, enabled tools, skills, sub-agents, memory files; delete an agent | `manage-agent-settings-and-files.md` |
+| Volume, success rate, score, run time, export; why a number moved; alert rules | `check-how-an-agent-is-doing.md` |
 | Learning Hub: issues, feedback, improvement jobs, accuracy, tuner settings | `improve-an-agent-from-feedback.md` |
 | Saved Views: columns, records, export | `work-with-views.md` |
 
@@ -139,6 +139,8 @@ rule. If none can do it, say so plainly and link the relevant Beam page with a
   defect, or the connection fails, run its CLI fallback with the same workspace and
   ids. A missing MCP tool is not a sign-in problem: check with
   `beam mcp check --tool <name>` and carry on through the CLI.
+  Never use the MCP tool `updateGraphNode`: it can put the whole draft live. Change a
+  step with the `graph.` actions.
 - **Ambiguous writes.** If a write's outcome is unclear, re-read current state
   before considering a retry. Never repeat a create, delete, publish or approval
   blindly.

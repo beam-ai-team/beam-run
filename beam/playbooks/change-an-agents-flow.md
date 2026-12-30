@@ -43,6 +43,8 @@
    - webhook: `graph.create-webhook` / `graph.delete-webhook`
    - a broad restructure only: `graph.deploy` with `--agent-id`, including every
      step to keep
+   - go back to an older version: `agent.history`, show the difference with
+     `agent.compare`, then `agent.restore`, or `agent.restore-step` for one step
 3. Check the result with `graph.readiness` (it includes links) and re-read the
    changed step with `graph.node`. After a trigger change, run
    `graph.trigger-readiness`; after creating a webhook, `graph.webhook-readiness`.
@@ -57,6 +59,8 @@
 - A minor change the user asked for directly: apply it without a second approval,
   then report it.
 - An inferred fix (one the user did not spell out): show the before and after first.
+- `agent.restore`: always confirm; the current draft is lost. `agent.restore-step`:
+  always confirm; that step's draft is overwritten.
 - `graph.remove-node`, `graph.delete-trigger`, `graph.delete-webhook`: always
   confirm.
 - `graph.create-trigger`, `graph.update-trigger`, `graph.toggle-trigger`,
@@ -90,8 +94,12 @@ the CLI in Codex). Re-read with the re-check action after a change.
 
 | Action | MCP tool | CLI | Needs OK | Re-check | Notes |
 | --- | --- | --- | --- | --- | --- |
+| `agent.compare` | — | `beam agents compare <agentId> <fromGraphId> <toGraphId>` | no | — | Version ids come from agent.history (the newest 15). Lists steps added, removed and changed, with each changed setting before and after. |
 | `agent.get` | `getAgentGraph` | `beam agents get <agentId>` | no | — | Shows activeGraphId (live) and draftGraphId (unpublished). Report the model token exactly as returned. createdAt is the default start date for analytics. |
+| `agent.history` | — | `beam agents history <agentId>` | no | — | — |
 | `agent.list` | `listAgents` | `beam agents list` | no | — | When more than one agent matches a name, ask which one; never pick by display name alone. |
+| `agent.restore` | — | `beam agents restore <agentId> <graphId> --confirm <graphId>` | always | `agent.history` | Copies an old published version into the draft and throws the current draft away. The live agent does not change until graph.publish. Step ids change; read them again. |
+| `agent.restore-step` | — | `beam agents restore-step <agentId> <draftGraphId> <nodeId> <versionGraphId> <versionNodeId> --confirm <nodeId>` | always | `graph.node` | Overwrites one draft step with an older version of it. Take both step ids from agent.compare. Refuses a graph that is not the draft. |
 | `agent.tools` | — | `beam agents tools <agentId>` | no | — | Report toolName, description and requiresConsent per tool. Each tool's toolFunctionName is the key for integration.is-connected. |
 | `docs.search` | — | `beam docs <query> [--page url]` | no | — | Check the live product docs before relying on how a feature works (loops, automation modes, publishing, triggers, evaluation); the live docs outrank any vendored note. |
 | `graph.add-node` | — | `beam agent-builder add-node <agentId> <nodeFile> ...` | no | `graph.readiness` | Rewrites the graph: node ids change and an existing trigger is deleted. Re-read nodes afterwards and re-create the trigger. |

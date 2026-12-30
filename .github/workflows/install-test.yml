@@ -47,6 +47,9 @@ jobs:
           BEAM_API_KEY: ${{ secrets.BEAM_API_KEY }}
         run: sh test/e2e.sh
 
+      - name: versions, skills, alert rules and chat
+        run: sh test/versions-skills-alerts-chat.sh
+
       # What `beam` runs after a plugin update, for each host's folder layout.
       - name: launcher after an update
         run: sh test/launcher.sh

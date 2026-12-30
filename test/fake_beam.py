@@ -201,6 +201,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 for node in graph["nodes"]:
                     node.pop("agentGraphNodeMcpIntegrations", None)
             return self.send(200, {"graph": graph})
+        if self.headers.get("x-api-key") and path != "/workspace/skills/import" and (
+                path.split("/")[1] in ("agent-monitor", "agent", "workspace")):
+            return self.send(401, {"message": "Unauthorized"})  # these take the signed-in token only
+        if path in ("/agent", "/agent-graphs", "/agent-graphs/restore-node-from-version") or (
+                path.startswith(("/agent-monitor", "/workspace/skills", "/agent/%s" % TM_AGENT))):
+            if path.endswith("/import"):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                body = None
+            else:
+                body = self.tm_body() if method in ("POST", "PATCH", "PUT") else None
+            append("calls", json.dumps([method, path, query, body], sort_keys=True))
+            if path.endswith("/history"):
+                return self.send(200, {"messages": [{"role": "assistant", "content": "Hello"}]})
+            if "/chat/queue/" in path:
+                busy = os.path.exists(os.path.join(DIR, "replying"))
+                return self.send(200, {"active": {"messageId": "m"} if busy else None, "queued": []})
+            return self.send(200, None if method == "DELETE" else {"ok": path})
         if path.startswith("/agent-graphs/%s/nodes/" % TM_AGENT) and path.endswith("/connection") and method == "PATCH":
             body = self.tm_body()
             append("connections", json.dumps(body, sort_keys=True))
@@ -264,6 +281,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if host == TM_HOST:
             return self.tm_route("PATCH", path, query)
         self.send(404, {})
+
+    def do_PUT(self):
+        host, path, query = self.split()
+        return self.tm_route("PUT", path, query) if host == TM_HOST else self.send(404, {})
 
     def do_DELETE(self):
         host, path, query = self.split()
