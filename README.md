@@ -40,7 +40,7 @@ Start with the smallest action that fits the job:
 
 Beam Run is one agent with playbooks. The single public `beam` skill is the
 agent's brief: how to start a Beam session, its standing rules (safety, grounding,
-how it reports progress) and a list of 17 playbooks. Each playbook covers one
+how it reports progress) and a list of 18 playbooks. Each playbook covers one
 situation — such as "find out what happened", "clear what's waiting on me" or
 "build a new agent" — with what to check first, the steps, where to stop and ask,
 and how to prove the job is done. Every step names an action from one shared action
@@ -67,7 +67,17 @@ conversations can use different contexts without sharing active state.
 
 ## Set up
 
-New here? Point your coding agent at **[`GETTING_STARTED.md`](./GETTING_STARTED.md)**
+**Only the `beam` command?** On macOS or Linux, with Python 3.8 or newer:
+
+```
+npm install -g @beam-ai/cli
+beam setup
+```
+
+Setup also installs Beam Process Discovery and connects Beam in your browser.
+[More about the npm install](./beam/README.md): updating, removing, and using it next to the plugin.
+
+**The plugin for your coding agent**, with the playbooks and MCP tools? Point your coding agent at **[`GETTING_STARTED.md`](./GETTING_STARTED.md)**
 and ask it to set Beam up for you. It walks through installing the plugin and
 running `beam setup`, which:
 

@@ -642,13 +642,20 @@ waiting, looping).
 
 ## Update-merge semantics
 
-When you run `deploy --agent-id <id>`, `beam.py` merges your spec onto the live
-graph:
+When you run `deploy --agent-id <id>`, `beam.py` puts your spec on top of what
+the agent has now:
 
-- **Existing node matched** (by `toolFunctionName`, derived from `tool_name`) →
-  kept, with its prompt, params, and integration intact; edges are rewired.
-- **New spec node, no match** → built fresh.
-- **Existing node not in your spec → dropped.**
+- **A step the spec matches** (by the tool it uses, then by its objective) keeps
+  everything the spec leaves out: prompt, criteria, model, account, approval and
+  parameters. A text such as `personality` or `restrictions` stays too, unless
+  the spec has it. To empty one, write it as `""`.
+- **A step with no match** is built new.
+- **A step the agent has and the spec doesn't** is removed.
+
+Run it with `--dry-run` first. Under `changes` it lists what each step gets, which
+steps go, and what the spec says but an update doesn't use. The command stops,
+and names the steps, when two of them could be the same saved step, or when it
+can't tell which one a saved approval belongs to.
 
 Therefore: a full redeploy must include **every node you want to keep**, and
 node `name`/`tool_name` values must stay stable across updates so matching

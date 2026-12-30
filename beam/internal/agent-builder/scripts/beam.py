@@ -3827,8 +3827,8 @@ def cmd_delete_webhook(api, args):
 MIN_TEST_RUNS = 2
 MAX_TEST_RUNS = 200
 DEFAULT_TEST_RUNS = 2
-MCP_TEST_NOTE = "not settable yet (INT-11779)"
-TEST_MODE_WARNING = ("Test runs can still reach real integrations until INT-11779 enforces "
+MCP_TEST_NOTE = "not settable yet"
+TEST_MODE_WARNING = ("Test runs can still reach real integrations until Beam enforces "
                      "test-only connections; a step whose test connection is missing may use its live one.")
 
 
@@ -4113,7 +4113,7 @@ def _tool_row(agent_id, mode, node, tool_config, kind, connections, tool_id=None
                                            else "no test connection set")
         if missing and (live or kind == "llm_tool"):
             row["usesLiveInTest"] = True
-            reason = "falls back to live until INT-11779"
+            reason = "falls back to live for now"
     return _finish_row(row, agent_id, mode, connections, missing, reason)
 
 
@@ -4333,7 +4333,7 @@ def _connection_report(api, agent_id, modes):
     rows += _trigger_rows(agent_id, live_triggers, test_triggers, status["testMode"] == "on",
                           connections, [m for m in ("live", "test") if m in modes])
     if any(r["kind"] == "mcp_integration" for r in rows):
-        notes.append("MCP integrations on LLM steps have no test connection yet (INT-11779); "
+        notes.append("MCP integrations on LLM steps have no test connection yet; "
                      "test runs use their live connection and they are not counted as missing.")
     notes.append("Use separate test connections. Accounts used live are flagged across the agent.")
     _add_setup_links(api, rows)
@@ -4445,16 +4445,16 @@ def cmd_connections_authorize(api, args):
         raise BeamError("No verified app URL. Open Integrations in the selected workspace.",
                         code="validation_error")
     if args.open and not args.resume and os.environ.get("BEAM_MANAGED_CONTEXT") != "1":
+        key = os.environ.pop("BEAM_API_KEY", None)  # The browser would inherit it.
         try:
             report["browserOpened"] = bool(webbrowser.open(url, new=2))
-        key = os.environ.pop("BEAM_API_KEY", None)  # The browser would inherit it.
         except (OSError, webbrowser.Error):
             pass  # The copyable link is also the fallback on a headless machine.
-    return {**report, "status": "timed_out" if args.resume else "authorization_required",
-            "nextStep": f"beam connections authorize {agent} {integration} --resume {setup_id}"}
         finally:
             if key is not None:
                 os.environ["BEAM_API_KEY"] = key
+    return {**report, "status": "timed_out" if args.resume else "authorization_required",
+            "nextStep": f"beam connections authorize {agent} {integration} --resume {setup_id}"}
 
 
 def _setup_plan(api, agent):
@@ -4838,7 +4838,7 @@ def _resolve_target(graphs, agent_id, mode, node_id, tool_id):
         tool = next((t for t in node.get("agentGraphNodeTools") or [] if t.get("id") == tool_id), None)
         if tool is None:
             if any(m.get("id") == tool_id for m in node.get("agentGraphNodeMcpIntegrations") or []):
-                raise BeamError("MCP integrations have no test connection yet (INT-11779), and their live "
+                raise BeamError("MCP integrations have no test connection yet, and their live "
                                 "connection is not set through this command.", code="validation_error",
                                 next_step=f"Open beam://agent.flow?agentId={agent_id} to change it.")
             raise BeamError(f"Tool {tool_id} is not attached to node {node_id}.", code="validation_error",
