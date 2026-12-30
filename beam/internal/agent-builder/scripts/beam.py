@@ -2269,7 +2269,7 @@ def _docs_url(ref):
         url = urllib.parse.urlsplit(urllib.parse.urljoin(DOCS_BASE_URL + "/", ref.strip()))
     except ValueError:
         return None
-    if url[:2] != base[:2] or not (base.scheme == "https" or _is_loopback_url(DOCS_BASE_URL)):
+    if url[:2] != base[:2] or not (base.scheme == "https" or (base.scheme == "http" and _is_loopback_url(DOCS_BASE_URL))):
         return None
     return urllib.parse.urlunsplit(url[:3] + ("", ""))
 
@@ -4445,10 +4445,14 @@ def cmd_connections_authorize(api, args):
     if args.open and not args.resume and os.environ.get("BEAM_MANAGED_CONTEXT") != "1":
         try:
             report["browserOpened"] = bool(webbrowser.open(url, new=2))
+        key = os.environ.pop("BEAM_API_KEY", None)  # The browser would inherit it.
         except (OSError, webbrowser.Error):
             pass  # The copyable link is also the fallback on a headless machine.
     return {**report, "status": "timed_out" if args.resume else "authorization_required",
             "nextStep": f"beam connections authorize {agent} {integration} --resume {setup_id}"}
+        finally:
+            if key is not None:
+                os.environ["BEAM_API_KEY"] = key
 
 
 def _setup_plan(api, agent):

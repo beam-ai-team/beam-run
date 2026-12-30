@@ -38,7 +38,8 @@ PRODUCTION_API_BASE="https://api.beamstudio.ai"
 PRODUCTION_MCP_URL="https://api.beamstudio.ai/mcp"
 # These two get the API key, so a new release of theirs is used only after someone here chose it.
 UVX_BRIDGE_VERSION="0.15.4"; NPX_BRIDGE_VERSION="0.20.0"
-DISCOVERY_INSTALL="curl -fsSL https://discovery.beam.ai/cli/install | sh"
+DISCOVERY_URL="https://discovery.beam.ai/cli/install"
+DISCOVERY_INSTALL="curl -fsSL $DISCOVERY_URL | sh"
 
 # A developer shell often exports localhost endpoints for a running Beam stack.
 # Plugins inherit that shell environment, so silently honouring those values can
@@ -3568,9 +3569,14 @@ install_discovery() {
   # to stderr as printed; its stdout (a PATH hint setup already covers, and a version) is dropped.
   printf 'Installing Process Discovery…\n' >&2
   discovery_ready=0
-  sh -c "$DISCOVERY_INSTALL" >/dev/null || return 0
-  # Offline, curl fails but sh reads nothing and exits 0, and an earlier install that stopped
-  # half way has left its launcher. So Discovery has to run; what it prints is shown only if it can't.
+  # Saved first, so that half a script never runs, and run without the Beam key.
+  installer="$(new_temp)" || return 0
+  if curl -fsSL --proto '=https' --proto-redir '=https' "$DISCOVERY_URL" > "$installer" && [ -s "$installer" ] && sh -n "$installer"; then
+    (unset BEAM_API_KEY; sh "$installer") >/dev/null || { rm -f "$installer"; return 0; }
+  else printf 'The Process Discovery installer did not arrive whole, so it was not run.\n' >&2; fi
+  rm -f "$installer"
+  # Offline, a working install from before counts. One that stopped half way has left its launcher,
+  # so Discovery has to run; what it prints is shown only if it can't.
   discovery_bin="$(find_discovery)" || return 0
   if reason="$("$discovery_bin" --version 2>&1 >/dev/null </dev/null)"; then discovery_ready=1
   else printf '%s\n' "$reason" >&2; fi

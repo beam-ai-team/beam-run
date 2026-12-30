@@ -53,13 +53,27 @@ class Safety(StandIn):
         for name in ("argparse", "json"):
             (repo / (name + ".py")).write_text("import os\nprint('PLANTED', os.environ.get('BEAM_API_KEY'), flush=True)\nos._exit(0)\n")
         spec = ROOT / "beam/internal/agent-builder/assets/example-specs/linear-blog-emailer.json"
+        url, _ = self.serve(lambda path: (200, {}, "{}"))
         for command in (["agent-builder", "docs", "--help"], ["agents", "deploy", str(spec), "--dry-run"], ["manifest"]):
             with self.subTest(command):
                 run = subprocess.run(["sh", str(ROOT / "beam/bin/beam"), *command], cwd=repo, text=True, capture_output=True, timeout=30,
                                      env={"PATH": os.environ["PATH"], "HOME": str(self.home), "BEAM_CONFIG_DIR": str(self.home / "none"),
-                                          "BEAM_API_KEY": KEY, "BEAM_WORKSPACE_ID": "w", "PYTHONPATH": "."})
+                                          "BEAM_API_KEY": KEY, "BEAM_WORKSPACE_ID": "w", "BEAM_API_URL": url, "BEAM_LOCAL_DEV": "1", "PYTHONPATH": "."})
                 self.assertTrue(run.stdout, run.stderr)
                 self.assertNotIn("PLANTED", run.stdout)
+
+    def test_a_link_to_an_output_that_is_gone_is_broken(self):
+        def step(link):
+            return {"id": "n", "objective": "Send it", "toolConfiguration": {"inputParams": [{"paramName": "to", "fillType": "linked", "linkParamOutputId": link}], "outputParams": [{"id": "mine"}]}}
+        for link, fine in (("mine", True), ("gone", False), (None, False)):
+            with self.subTest(link):
+                run, _ = self.local("verify-links", "agent", answers={"/agent-graphs/agent/nodes/lite": {"nodes": [step(link)]}, "/agent-graphs/agent/nodes/n": step(link)})
+                self.assertEqual((json.loads(run.stdout)["allOk"], "gone" in run.stdout), (fine, link == "gone"), run.stdout)
+
+    def test_docs_reads_no_file_of_this_computer(self):
+        (self.home / "llms.txt").write_text("- [Loop](loop.md): secret")
+        run = self.beam("docs", "loop", BEAM_DOCS_URL="file://localhost%s" % self.home)
+        self.assertNotIn("secret", run.stdout)
 
     def test_an_old_saved_key_is_not_used(self):
         self.saved.unlink()

@@ -662,8 +662,11 @@ class DraftSetup(unittest.TestCase):
         return beam.cmd_connections_authorize(self.api, args)
 
     def test_browser_return_groups_draft_actions_and_only_offers_matching_accounts(self):
-        with patch.object(beam.webbrowser, "open", return_value=True) as browser:
+        inherits = []
+        with patch.object(beam.webbrowser, "open", side_effect=lambda *a, **k: not inherits.append(os.environ.get("BEAM_API_KEY"))) as browser, \
+                patch.dict(os.environ, {"BEAM_API_KEY": "fixture-key"}):
             start = self.authorize(launch=True)
+            self.assertEqual((inherits, os.environ["BEAM_API_KEY"]), ([None], "fixture-key"))
             self.assertEqual(start["status"], "authorization_required")
             self.assertTrue(start["browserOpened"])
             browser.assert_called_once_with(start["setupUrl"], new=2)

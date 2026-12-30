@@ -122,7 +122,8 @@ install = "curl -fsSL https://discovery.beam.ai/cli/install | sh"
 for needed in ("beam discovery --help --json", "Exit 3 means sign in", install):
     if needed not in section: raise SystemExit(f"FAIL: the beam skill's Process Discovery section lacks: {needed}")
 if install not in Path("beam/skills/setup/SKILL.md").read_text(): raise SystemExit("FAIL: the setup skill lacks Discovery's install line")
-if f'DISCOVERY_INSTALL="{install}"' not in Path("beam/bin/beam").read_text(): raise SystemExit("FAIL: beam and the skills name different install lines")
+said = subprocess.check_output(["sh", "-c", """eval "$(grep -E '^DISCOVERY_(URL|INSTALL)=' beam/bin/beam)"; printf %s "$DISCOVERY_INSTALL" """], text=True)
+if said != install: raise SystemExit("FAIL: beam and the skills name different install lines")
 PY
 ok "no copy of Discovery's own wording, and the install line is in both skills"
 

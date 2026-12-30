@@ -65,7 +65,7 @@ say "setup installs discovery and carries on when it cannot"
 # A stand-in curl: serves the installer in $INSTALLER, or fails as it does offline.
 cat > "$DISCOVERY_STUB/curl" <<'STUB'
 #!/bin/sh
-[ "$*" = "-fsSL https://discovery.beam.ai/cli/install" ] || { echo "unexpected curl: $*" >&2; exit 2; }
+[ "$*" = "-fsSL --proto =https --proto-redir =https https://discovery.beam.ai/cli/install" ] || { echo "unexpected curl: $*" >&2; exit 2; }
 [ -n "${INSTALLER:-}" ] || { echo "curl: (6) Could not resolve host: discovery.beam.ai" >&2; exit 6; }
 cat "$INSTALLER"
 STUB
