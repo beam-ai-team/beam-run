@@ -127,9 +127,26 @@ SESSION_FILE="$SESSIONS_DIR/$SESSION_ID"
 
 in_json() { printf '%s' "$1" | tr '[:cntrl:]' ' ' | sed 's/\\/\\\\/g; s/"/\\"/g'; }  # $1 as the inside of a JSON text
 
+has_python() {
+  # Whether Python 3.8 or newer runs here. On a Mac without Apple's developer tools, /usr/bin/python3
+  # is only a stand-in that opens a window which offers to install them.
+  [ -z "${python_runs:-}" ] || return "$python_runs"
+  python_runs=1
+  python_at="$(command -v python3 2>/dev/null)" || return 1
+  if [ "$python_at" = /usr/bin/python3 ] && [ "$(uname -s)" = Darwin ] && ! xcode-select -p >/dev/null 2>&1; then return 1; fi
+  python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1 || return 1
+  python_runs=0
+}
+
+need_python() {
+  # $1 = what needs it
+  has_python || die "python_missing" "$1 needs Python 3.8 or newer. Install it (on a Mac: xcode-select --install), then run this again.${2:-}" 1
+}
+
 die() {
   # Categorical exit codes agents can branch on:
   # 1 internal, 2 validation, 3 auth, 5 network, 6 still running
+  if [ "$1" = network_error ] && ! command -v curl >/dev/null 2>&1; then set -- curl_missing "beam needs curl to reach Beam. Install curl, then run this again." 1; fi
   printf '{"error":{"code":"%s","message":"%s"}}\n' "$1" "$(in_json "$2")" >&2
   exit "$3"
 }
@@ -416,7 +433,7 @@ workspaces_tsv() {
   # reads /v2/user/me JSON on stdin, prints one "id<TAB>name" line per workspace
   if command -v jq >/dev/null 2>&1; then
     jq -r '(.workspaces // [.workspace] // []) | .[]? | select(.id) | "\(.id)\t\(.name // "")"' 2>/dev/null || true
-  elif command -v python3 >/dev/null 2>&1; then
+  elif has_python; then
     python3 -I -c 'import json,sys
 try:
     d=json.load(sys.stdin)
@@ -573,7 +590,7 @@ extract_workspace_id() {
   # guessing across many is how users land in the wrong (often empty) workspace.
   if command -v jq >/dev/null 2>&1; then
     jq -r 'if .id then .id elif .workspaces then (.workspaces[0].id // "") elif .workspace then (.workspace.id // "") else "" end' 2>/dev/null || true
-  elif command -v python3 >/dev/null 2>&1; then
+  elif has_python; then
     python3 -I -c 'import json,sys
 try:
     d=json.load(sys.stdin)
@@ -655,7 +672,7 @@ from_api() {
 beam_says() {
   # The reason in an answer that refuses something. $1 = the answer.
   if command -v jq >/dev/null 2>&1; then said="$(printf '%s' "$1" | jq -r '(.message // .error // empty) | if type == "array" then map(tostring) | join("; ") else tostring end' 2>/dev/null)"
-  elif command -v python3 >/dev/null 2>&1; then said="$(printf '%s' "$1" | python3 -I -c 'import json,sys
+  elif has_python; then said="$(printf '%s' "$1" | python3 -I -c 'import json,sys
 d=json.load(sys.stdin); m=d.get("message") or d.get("error") or ""
 print("; ".join(map(str,m)) if isinstance(m,list) else m)' 2>/dev/null)"
   else said=""; fi
@@ -731,7 +748,7 @@ _http_get() {
 json_collection_empty() {
   if command -v jq >/dev/null 2>&1; then
     jq -e 'if type == "array" then length == 0 else ((.agents // .data // .items // []) | length == 0) end' >/dev/null 2>&1
-  elif command -v python3 >/dev/null 2>&1; then
+  elif has_python; then
     python3 -I -c 'import json,sys
 try:
     data=json.load(sys.stdin)
@@ -898,7 +915,7 @@ extract_id_token() {
   # reads /auth/access-token JSON on stdin, prints the idToken (or empty)
   if command -v jq >/dev/null 2>&1; then
     jq -r '.idToken // .accessToken // .token // ""' 2>/dev/null || true
-  elif command -v python3 >/dev/null 2>&1; then
+  elif has_python; then
     python3 -I -c 'import json,sys
 try:
     d=json.load(sys.stdin)
@@ -1277,7 +1294,7 @@ EOF
 # --- words of a command ---------------------------------------------------------
 
 known_words() {
-  # $1 = a command. Sets most (ids and texts it takes), valued (flags with a value), plain (flags alone).
+  # $1 = a command. Sets most (ids and texts it takes), ids (how many of them, from the first, are ids), valued (flags with a value), plain (flags alone).
   # 1 = the builder or Discovery reads its own words, or there is no such command.
   most=0; ids=0; valued=""; plain=""
   case "$1" in
@@ -1368,7 +1385,7 @@ help_for() {
 
 cmd_agent_builder_help() {
   # Without Python the builder can't print its own.
-  command -v python3 >/dev/null 2>&1 || { cmd_help; return; }
+  has_python || { cmd_help; return; }
   python3 -I "$(script_dir)/../internal/agent-builder/scripts/beam.py" ${1:+"$1"} --help
 }
 
@@ -1457,7 +1474,7 @@ cmd_login() {
   set +e; detect_key_instance "$key" "$workspace_url" "$url_kind"; vc=$?; set -e
   if [ "$vc" -eq 2 ]; then die "workspace_url_invalid" "the Beam instance could not be resolved from that workspace URL" 2; fi
   if [ "$vc" -eq 3 ]; then die "auth_invalid" "the API key was rejected by $DETECTED_INSTANCE_NAME — nothing was saved" 3; fi
-  if [ "$vc" -eq 5 ]; then die "network_error" "could not reach $DETECTED_INSTANCE_NAME — nothing was saved" 5; fi
+  if [ "$vc" -ne 0 ]; then die "network_error" "could not reach $DETECTED_INSTANCE_NAME — nothing was saved" 5; fi
 
   login_save
 }
@@ -1549,7 +1566,7 @@ login_probe() {
   # One short attempt. 0 = Connect is available; 1 = this instance has no Connect (404), so the key flow applies;
   # anything else is a network problem, said plainly.
   [ -n "$DETECTED_APP_URL" ] || return 1
-  command -v python3 >/dev/null 2>&1 || return 1
+  need_python "signing in with your browser" " Or sign in with a key: beam login <workspace URL> --api-key"
   probe_tmp="$(new_temp)" || exit 1
   if probe_code="$(beam_curl -sS --connect-timeout 5 --max-time 5 -o "$probe_tmp" -w '%{http_code}' "$DETECTED_APP_URL/api/cli/authorize" 2>/dev/null)"; then :; else probe_code=000; fi
   probe="$(cat "$probe_tmp")"; rm -f "${probe_tmp:?}"
@@ -1837,7 +1854,7 @@ cmd_workspace_create() {
 }
 
 cmd_agents_list() {
-  if ! read_workspace >/dev/null 2>&1; then die "workspace_required" "no workspace is checked out. Run: beam checkout <instance> <workspace>" 2; fi
+  require_workspace
   # NOTE: capped at pageSize=50 (no pagination yet — deferred, see specs).
   set +e; resp="$(api_read '/agent?pageNum=1&pageSize=50')"; rc=$?; set -e
   answered "$rc" "agents list"
@@ -1946,7 +1963,7 @@ cmd_agents_deploy() {
   [ -n "$spec" ] || die "validation_error" "usage: beam agents deploy <specFile> [--agent-id ID] [--publish --confirm <agentId, or publish for a new agent>] [--dry-run]" 2
   [ -f "$spec" ] || die "validation_error" "spec file not found: $spec" 2
   shift
-  command -v python3 >/dev/null 2>&1 || die "internal_error" "beam agents deploy needs python3 (the graph builder). Install Python 3.8+." 1
+  need_python "beam agents deploy"
   key="$(read_key)" || die "auth_missing" "not signed in — run beam login first" 3
   ws="$(read_workspace 2>/dev/null || true)"
   [ -n "$ws" ] || die "validation_error" "no workspace — run: beam workspace list, then beam workspace <id>" 2
@@ -1962,7 +1979,7 @@ cmd_agent_builder() {
   # `python3 scripts/beam.py …`, which only resolves if the agent happens to be
   # cwd'd into the skill directory — it never is, so every documented command
   # failed on a fresh install. Going through `beam` resolves the path here.
-  command -v python3 >/dev/null 2>&1 || die "internal_error" "the agent builder needs python3 (3.8+). Install Python, then retry." 1
+  need_python "this command"
   builder="$(script_dir)/../internal/agent-builder/scripts/beam.py"
   [ -f "$builder" ] || die "internal_error" "bundled agent builder not found ($builder) — reinstall the plugin, then run: beam setup" 1
   if [ $# -eq 0 ]; then set -- --help; fi
@@ -2003,7 +2020,7 @@ json_quote() {
   # Quote arbitrary task input without putting it in shell history. jq is
   # preferred, with Python available on every agent-builder installation.
   if command -v jq >/dev/null 2>&1; then printf '%s' "$1" | jq -Rs .; return; fi
-  if command -v python3 >/dev/null 2>&1; then
+  if has_python; then
     printf '%s' "$1" | python3 -I -c 'import json,sys; print(json.dumps(sys.stdin.read()))'
     return
   fi
@@ -2011,6 +2028,7 @@ json_quote() {
 }
 
 require_workspace() {
+  if ! read_key >/dev/null 2>&1; then die "auth_missing" "not signed in — run beam login first" 3; fi
   if ! read_workspace >/dev/null 2>&1; then
     die "workspace_required" "no workspace is checked out. Run: beam checkout <instance> <workspace>" 2
   fi
@@ -2027,7 +2045,6 @@ safe_query_value() {
   # Task ids, UUIDs, statuses, ISO dates, ordering and pagination values use this
   # conservative alphabet. Free-text search is intentionally not accepted here;
   # it would need a real URL encoder rather than shell interpolation.
-  if ! read_key >/dev/null 2>&1; then die "auth_missing" "not signed in — run beam login first" 3; fi
   value="$1"
   case "$value" in
     *[!A-Za-z0-9_.,:@+-]*) return 1 ;;
@@ -2282,7 +2299,7 @@ task_status() {
   # reads a task JSON on stdin, prints its top-level status
   if command -v jq >/dev/null 2>&1; then
     jq -r '.status // ""' 2>/dev/null || true
-  elif command -v python3 >/dev/null 2>&1; then
+  elif has_python; then
     python3 -I -c 'import json,sys
 try:
     print(json.load(sys.stdin).get("status") or "")
@@ -2298,7 +2315,7 @@ task_input_question() {
   # paused step asked for that parameter; the API matches answers by that text.
   if command -v jq >/dev/null 2>&1; then
     jq -r --arg n "$1" --arg p "$2" '[.agentTaskNodes[]? | select(.id == $n) | .input[]? | select(.name == $p) | .question // empty][0] // ""' 2>/dev/null || true
-  elif command -v python3 >/dev/null 2>&1; then
+  elif has_python; then
     python3 -I -c 'import json,sys
 try:
     d=json.load(sys.stdin)
@@ -2372,7 +2389,7 @@ read_payload_file() {
   [ -n "$payload" ] || die "validation_error" "JSON payload file is empty: $file" 2
   if command -v jq >/dev/null 2>&1; then
     printf '%s' "$payload" | jq -e . >/dev/null 2>&1 || die "validation_error" "invalid JSON payload: $file" 2
-  elif command -v python3 >/dev/null 2>&1; then
+  elif has_python; then
     printf '%s' "$payload" | python3 -I -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null || die "validation_error" "invalid JSON payload: $file" 2
   fi
   printf '%s' "$payload"
@@ -2536,7 +2553,7 @@ template_agent_payload() {
   requested_name="$1"
   if command -v jq >/dev/null 2>&1; then
     jq --arg n "$requested_name" '(.template // .) as $t | {name:(if $n != "" then $n else ($t.title // $t.name) end),agentCategoryId:$t.agentCategoryId,themeIconUrl:$t.themeIconUrl,description:($t.longDescription // $t.shortDescription // $t.description // ""),defaultTaskId:$t.defaultTaskId,graph:$t.graph} | with_entries(select(.value != null))'
-  elif command -v python3 >/dev/null 2>&1; then
+  elif has_python; then
     TEMPLATE_AGENT_NAME="$requested_name" python3 -I -c 'import json,os,sys; d=json.load(sys.stdin); t=d.get("template",d); out={"name":os.environ.get("TEMPLATE_AGENT_NAME") or t.get("title") or t.get("name"),"agentCategoryId":t.get("agentCategoryId"),"themeIconUrl":t.get("themeIconUrl"),"description":t.get("longDescription") or t.get("shortDescription") or t.get("description") or "","defaultTaskId":t.get("defaultTaskId"),"graph":t.get("graph")}; print(json.dumps({k:v for k,v in out.items() if v is not None}))'
   else
     die "internal_error" "creating from a template needs jq or python3 to preserve the graph safely" 1
@@ -2566,7 +2583,7 @@ cmd_analytics_get() {
     answered "$agent_rc" "lookup of the agent's creation date"
     if command -v jq >/dev/null 2>&1; then
       start="$(printf '%s' "$agent" | jq -r '(.createdAt // .agent.createdAt // "") | split("T")[0]' 2>/dev/null || true)"
-    elif command -v python3 >/dev/null 2>&1; then
+    elif has_python; then
       start="$(printf '%s' "$agent" | python3 -I -c 'import json,sys; d=json.load(sys.stdin); print((d.get("createdAt") or (d.get("agent") or {}).get("createdAt") or "").split("T")[0])' 2>/dev/null || true)"
     fi
     [ -n "$start" ] || die "internal_error" "agent response did not include createdAt; provide an explicit analytics date range" 1
@@ -2815,7 +2832,7 @@ cmd_learning_resume() {
 
 extract_user_id() {
   if command -v jq >/dev/null 2>&1; then jq -r '.id // .user.id // ""';
-  elif command -v python3 >/dev/null 2>&1; then python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(d.get("id") or (d.get("user") or {}).get("id") or "")';
+  elif has_python; then python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(d.get("id") or (d.get("user") or {}).get("id") or "")';
   else grep -o '"id"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n1 | sed 's/.*"\([^"]*\)"$/\1/'; fi
 }
 
@@ -3000,7 +3017,7 @@ cmd_mcp() {
 
   # Preferred: vendored stdlib-Python bridge — no npx/uvx, no install step.
   proxy="$(script_dir)/mcp_proxy.py"
-  if [ -f "$proxy" ] && command -v python3 >/dev/null 2>&1; then
+  if [ -f "$proxy" ] && has_python; then
     bridge_key="$key"
     [ -n "$ACTIVE_INSTANCE_ID" ] && bridge_key=""
     BEAM_API_KEY="$bridge_key" BEAM_MCP_URL="$MCP_URL" BEAM_API_URL="$API_BASE" \
@@ -3035,7 +3052,7 @@ cmd_mcp() {
     BEAM_API_KEY="$key" BEAM_MCP_URL="$MCP_URL" BEAM_MCP_HEADER='Authorization: Bearer ${BEAM_API_KEY}' \
       exec npx -y "--package=mcp-remote@$NPX_BRIDGE_VERSION" -c 'mcp-remote "$BEAM_MCP_URL" --header "$BEAM_MCP_HEADER"'
   fi
-  die "internal_error" "no MCP bridge available (python3, uvx and npx all missing). Install Python 3, then restart your agent." 1
+  die "internal_error" "no MCP bridge available (Python 3.8 or newer, uvx and npx are all missing). Install Python 3 (on a Mac: xcode-select --install), then restart your agent." 1
 }
 
 mcp_registered_hosts() {
@@ -3130,11 +3147,13 @@ cmd_doctor() {
   bindir="$(cd "$(dirname "$0")" 2>/dev/null && pwd || printf '')"
   # The launcher runs this file by its full path; what has to be on PATH is the launcher.
   if [ -x "${HOME:-}/.local/bin/beam" ]; then bindir="$HOME/.local/bin"; fi
+  on_path="$(command -v beam 2>/dev/null)" || on_path=""
   # shellcheck disable=SC2016  # literal $PATH is intentional (it's shown to the user)
-  case ":$PATH:" in
-    *":$bindir:"*) printf '  [ok] on PATH (%s)\n' "$bindir" ;;
-    *) printf '  [--] not on PATH — run beam by full path, or add to your shell rc: export PATH="%s:$PATH"\n' "$bindir" ;;
-  esac
+  # shellcheck disable=SC2012  # only the number of the file counts, so that a link is the program it leads to
+  if [ -n "$on_path" ] && { [ "$on_path" = "$bindir/beam" ] || is_launcher "$on_path" || [ "$(ls -Li "$on_path" 2>/dev/null | cut -d/ -f1)" = "$(ls -Li "$(script_dir)/beam" | cut -d/ -f1)" ]; }; then
+    printf '  [ok] on PATH (%s)\n' "$(dirname "$on_path")"
+  elif [ -n "$on_path" ]; then printf '  [--] beam in your terminal is another program: %s. To use this one, put %s before its folder in PATH\n' "$on_path" "$bindir"
+  else printf '  [--] not on PATH — run beam by full path, or add to your shell rc: export PATH="%s:$PATH"\n' "$bindir"; fi
 
   key="$(read_key 2>/dev/null || true)"
   verify_response=""
@@ -3150,7 +3169,7 @@ cmd_doctor() {
     case "$vc" in
       0) printf '  [ok] API key valid; Beam endpoint reachable\n' ;;
       3) printf '  [XX] API key rejected — run: beam login\n'; fail=1 ;;
-      5) printf '  [XX] cannot reach Beam (network/timeout) — check your internet, then retry\n'; fail=1 ;;
+      *) printf '  [XX] cannot reach Beam (network/timeout) — check your internet, then retry\n'; fail=1 ;;
     esac
   fi
 
@@ -3185,12 +3204,12 @@ cmd_doctor() {
     esac
   fi
 
-  if [ -f "$(script_dir)/mcp_proxy.py" ] && command -v python3 >/dev/null 2>&1; then
+  if [ -f "$(script_dir)/mcp_proxy.py" ] && has_python; then
     printf '  [ok] bundled MCP bridge present (stdio hosts need no npx/uvx)\n'
   elif command -v uvx >/dev/null 2>&1 || command -v npx >/dev/null 2>&1; then
     printf '  [ok] MCP bridge runtime available (uvx/npx) — only needed for stdio hosts\n'
   else
-    printf '  [XX] no local MCP bridge runtime — install Python 3, then restart your agent\n'; fail=1
+    printf '  [XX] no local MCP bridge runtime — install Python 3.8 or newer (on a Mac: xcode-select --install), then restart your agent\n'; fail=1
   fi
 
   if [ "$fail" -eq 0 ]; then printf '\nAll good. Try: beam whoami\n'; return 0; fi
@@ -3209,23 +3228,25 @@ add_to_path_rc() {
   sh_name="$(basename "${SHELL:-sh}")"
   case "$sh_name" in
     zsh) rc="$HOME/.zshrc" ;;
-    bash) rc="$HOME/.bashrc" ;;
+    bash) rc="$HOME/.bashrc"
+      # A terminal on a Mac starts bash as a login shell, which reads only the first of these.
+      if [ "$(uname -s)" = Darwin ]; then
+        rc="$HOME/.bash_profile"
+        for one in .profile .bash_login .bash_profile; do [ ! -f "$HOME/$one" ] || rc="$HOME/$one"; done
+      fi ;;
     fish) rc="$HOME/.config/fish/config.fish" ;;
     *) rc="$HOME/.profile" ;;
   esac
   # Already handled — by us previously, or by the user's own PATH management.
   # Returns 0 only when this call wrote the rc line (caller reports "open a new
-  # terminal"); 1 means it was already handled.
+  # terminal"); 1 means it was already handled, 2 that the line could not be written.
   if [ -f "$rc" ] && grep -q 'added by beam setup' "$rc" 2>/dev/null; then return 1; fi
   if [ -f "$rc" ] && grep -q '\.local/bin' "$rc" 2>/dev/null; then return 1; fi
   mkdir -p "$(dirname "$rc")" 2>/dev/null || true
   # shellcheck disable=SC2016  # literal $HOME/$PATH must reach the rc file unexpanded
-  if [ "$sh_name" = "fish" ]; then
-    printf '\n# added by beam setup\nset -gx PATH $HOME/.local/bin $PATH\n' >> "$rc" 2>/dev/null || true
-  else
-    # shellcheck disable=SC2016  # literal $HOME/$PATH must reach the rc file unexpanded
-    printf '\n# added by beam setup\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "$rc" 2>/dev/null || true
-  fi
+  if [ "$sh_name" = "fish" ]; then rc_line='set -gx PATH $HOME/.local/bin $PATH'
+  else rc_line='export PATH="$HOME/.local/bin:$PATH"'; fi
+  { printf '\n# added by beam setup\n%s\n' "$rc_line" >> "$rc"; } 2>/dev/null || return 2
   printf '  [ok] added ~/.local/bin to PATH in %s (open a new terminal to pick it up)\n' "$rc"
 }
 
@@ -3242,7 +3263,7 @@ claude_plugin_everywhere() {
   # Succeeds only when Claude Code's Beam plugin surely starts Beam for this person in every project:
   # installed for the user, switched on, and switched off by no settings file of a project Claude
   # Code knows, of this folder, or of an administrator. A file that can't be read means not sure.
-  command -v python3 >/dev/null 2>&1 || return 1
+  has_python || return 1
   claude_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
   python3 -I - "$claude_dir" "${CLAUDE_CODE_PLUGIN_CACHE_DIR:-$claude_dir/plugins}" "$(claude_settings)" <<'PY'
 import glob, json, os, sys
@@ -3305,7 +3326,7 @@ mcp_host_json() {
   #   add     write one for the user that starts $BEAM_REG_COMMAND, unless there is one
   #   point   change the old ones whose command is in $BEAM_REG_OLD, one per line, to $BEAM_REG_COMMAND
   #   remove  take out the user's, if it starts $BEAM_REG_COMMAND or is an old one whose command is in $BEAM_REG_OLD
-  command -v python3 >/dev/null 2>&1 || return 1
+  has_python || return 1
   BEAM_REG_COMMAND="${BEAM_REG_COMMAND:-}" BEAM_REG_OLD="${BEAM_REG_OLD:-}" python3 -I - "$1" "$2" "$CONFIG_DIR/settings-backup" <<'PY'
 import hashlib, json, os, shlex, stat, sys, tempfile, time
 
@@ -3470,7 +3491,7 @@ register_host() {
   # have exactly a form `beam register` wrote and start a copy of Beam. That takes the person's own
   # `beam register`, not setup or login. What it has to say goes to $todo (something to do) or $notes.
   found=""; kind=""; entry=""; starts=0
-  command -v python3 >/dev/null 2>&1 || return 1
+  has_python || return 1
   if [ "$register_auto" = 0 ] && BEAM_REG_OLD="$(own_old_entries "$2")" && [ -n "$BEAM_REG_OLD" ] && mcp_host_json point "$2"; then
     notes="${notes}Corrected the old \"beam\" entry in $2. It follows updates now.$_NL"
   fi
@@ -3565,6 +3586,8 @@ path_line() {
   # still cannot run `beam` — say so instead of claiming success.
   if [ "${path_added:-0}" = "1" ]; then
     printf '  ✅ beam installed — open a NEW terminal for the beam command to work\n'
+  elif [ "${path_added:-0}" = "2" ]; then
+    printf '  ⬜ beam installed, but %s can'"'"'t be changed. Add this line to the file your terminal reads: %s\n' "$rc" "$rc_line"
   else
     printf '  ✅ beam on your PATH\n'
   fi
@@ -3604,7 +3627,7 @@ cmd_setup() {
   emit_event install
   # Install + PATH (always).
   install_command
-  if add_to_path_rc >/dev/null 2>&1; then path_added=1; else path_added=0; fi
+  if add_to_path_rc >/dev/null 2>&1; then path_added=1; elif [ $? -eq 2 ]; then path_added=2; else path_added=0; fi
   emit_event path_ok
   install_discovery
   outdated_entries >&2 || :
@@ -3720,7 +3743,7 @@ own_command() {
 uninstall_entry() {
   # $1 = a host's settings file. Takes out the entry Beam wrote there, and says which "beam" entries stay.
   grep -q '"beam"' "$1" 2>/dev/null || return 0
-  if ! command -v python3 >/dev/null 2>&1; then
+  if ! has_python; then
     kept="$kept $1"; printf 'Reading %s needs Python 3. If it has a "beam" entry that starts Beam, take it out.\n' "$1" >&2; return 0
   fi
   BEAM_REG_COMMAND="$HOME/.config/beam-plugin/beam/bin/beam"
@@ -3755,8 +3778,10 @@ cmd_uninstall() {
   elif [ -e "$HOME/.local/bin/beam" ] || [ -L "$HOME/.local/bin/beam" ]; then
     kept="$kept $HOME/.local/bin/beam"; printf 'Left as it is: %s. Beam did not make it.\n' "$HOME/.local/bin/beam" >&2
   fi
-  if [ -e "$HOME/.config/beam-plugin/beam" ] || [ -L "$HOME/.config/beam-plugin/beam" ]; then
-    if sh "$(script_dir)/../install.sh" --remove; then removed="$removed ~/.config/beam-plugin/beam"; else kept="$kept $HOME/.config/beam-plugin/beam"; fi
+  tree="$HOME/.config/beam-plugin/beam"
+  if [ -f "$tree/.installed-files" ] && sh "$tree/install.sh" --remove; then removed="$removed ~/.config/beam-plugin/beam"
+  elif [ -e "$tree" ] || [ -L "$tree" ]; then
+    kept="$kept $tree"; printf 'Left as it is: %s. It can hold files of your own. If it has none, delete it.\n' "$tree" >&2
   fi
   printf '{"ok":true,"removed":"%s","kept":"%s"}\n' "$(in_json "${removed# }")" "$(in_json "${kept# }")"
   if [ -n "$npm_left" ]; then printf 'The copy from npm is still there. Remove it with: npm uninstall -g @beam-ai/cli\n' >&2; fi
@@ -3805,7 +3830,7 @@ main() {
   case "$cmd" in
     -h|--help|help) cmd_help ;;
     --version|version) printf 'beam %s\n' "$VERSION" ;;
-    manifest) python3 -I "$(script_dir)/operation_manifest.py" ;;
+    manifest) need_python "beam manifest"; python3 -I "$(script_dir)/operation_manifest.py" ;;
     setup) cmd_setup "$@" ;;
     doctor) cmd_doctor "$@" ;;
     login) cmd_login "$@" ;;
