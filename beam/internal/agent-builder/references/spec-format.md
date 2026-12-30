@@ -282,7 +282,7 @@ Rules for the node entry:
 |-------|---------|
 | `node_key` | The `key` of the node (in `nodes`) this tool attaches to. |
 | `tool_function_name` | Exact value from `search-tools` (e.g. `GmailAction_SendEmail`). |
-| `tool_name` / `description` / `requires_consent` | Tool metadata from `search-tools`. An update that leaves out `requires_consent` keeps the approval the step has. |
+| `tool_name` / `description` / `requires_consent` | Tool metadata from `search-tools`. An update that leaves out `requires_consent` keeps the approval the step has. When it can't tell which step that is, it stops before it changes anything: ask the user, then set `requires_consent` to `true` or `false` on the steps it names. A step without an integration can have `requires_consent` too, on its entry in `nodes`. |
 | `icon_src` / `preferred_model` | Optional — leave `null`. The node's model is set on the node entry in `nodes`, not here. |
 | `input_params` | The tool's inputs. Note the **camelCase** field names here (`paramName`, `fillType`, `paramDescription`, `dataType`) — different from a custom node's snake_case input params. |
 | `output_params` | Usually **omit** (leave `[]`). Beam publishes no output schema for integration tools, so a downstream node must not `link` to an integration output — see the note below. |

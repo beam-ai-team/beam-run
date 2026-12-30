@@ -1,9 +1,13 @@
 """What a text an agent reads, a cloned repository or a wrong setting must not make Beam do with the key. Local servers, invented keys."""
+import contextlib
 import http.server
+import importlib.util
+import io
 import itertools
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socketserver
 import subprocess
@@ -259,7 +263,10 @@ class Safety(unittest.TestCase):
     def local(self, *args, answers=None, program="agent-builder"):
         """Run a command signed in to a local server. Gives the run, its answer, and every request."""
         self.saved.unlink(missing_ok=True)
-        url, seen = self.serve(lambda path: (200, {}, json.dumps({"/auth/access-token": {"idToken": "t"}, **(answers or {})}.get(path.split("?")[0], {}))))
+        def answer(path):
+            body = {"/auth/access-token": {"idToken": "t"}, **(answers or {})}.get(path.split("?")[0], {})
+            return 200, {}, json.dumps(body() if callable(body) else body)
+        url, seen = self.serve(answer)
         run = self.beam(*args, BEAM_API_KEY=KEY, BEAM_WORKSPACE_ID="w", BEAM_API_URL=url, BEAM_LOCAL_DEV="1", program=program)
         return run, seen
 
@@ -293,9 +300,61 @@ class Safety(unittest.TestCase):
         self.assertEqual((run.returncode, len(seen)), (0, 1), run.stdout + run.stderr)
 
     def test_an_id_from_a_file_cannot_either(self):
-        node = self.file({"id": "../../agent/a?x=", "toolConfiguration": {"toolFunctionName": "t"}})
-        run, seen = self.local("update-node", "agent", "graph", node)
-        self.assertEqual((run.returncode, [path for path, _ in seen]), (2, ["/auth/access-token"]), run.stdout + run.stderr)
+        for node_id in ("../../agent/a?x=", "a b", "", None, 7):
+            for tool in ({"toolFunctionName": "t"}, {"toolFunctionName": "t", "requiresConsent": False}, None):
+                with self.subTest(node_id=node_id, tool=tool):
+                    run, _ = self.local("update-node", "agent", "graph", self.file({"id": node_id, "toolConfiguration": tool}))
+                    self.assertEqual((run.returncode, self.writes), (2, []), run.stdout + run.stderr)
+                    self.assertIn("validation_error", run.stdout)
+
+    def test_an_id_in_a_request_body_is_checked(self):
+        for program, command in (("agents", ["get", "a b"]), ("tasks", ["retry", "a b"]), ("tasks", ["retry", "a", "--task-node-id", "b c"]),
+                                 ("tasks", ["create", "a b", "Do it"]), ("tasks", ["approve", "a", "b c", "--confirm", "b c"]),
+                                 ("tasks", ["reject", "a b", "c", "--confirm", "c"]), ("analytics", ["export", "a b", "2026-01-01", "2026-01-02"]),
+                                 ("integrations", ["remove", "a b", "--confirm", "a b"]), ("integrations", ["set-default", "a", "b c"])):
+            with self.subTest(program=program, command=command):
+                run, seen = self.local(*command, program=program)
+                self.assertEqual((run.returncode, seen), (2, []), run.stdout + run.stderr)
+                self.assertIn("validation_error", run.stderr)
+        run, _ = self.local("retry", "one", "--task-node-id", "two", program="tasks")
+        self.assertEqual((run.returncode, self.writes), (0, [("POST", "/agent-tasks/retry", {"taskId": "one", "taskNodeId": "two"})]), run.stdout + run.stderr)
+
+    def test_a_file_key_may_have_a_written_out_dot(self):
+        for key in ("reports/Quarter%2Epdf", "reports%2fQuarter.v1.pdf", "a..b.pdf"):
+            with self.subTest(key):
+                run, _ = self.local("context-file-delete", "agent", key, "--confirm", key, program="agents")
+                self.assertEqual((run.returncode, self.writes), (0, [("DELETE", "/context/agent/agent/file/" + key, None)]), run.stdout + run.stderr)
+        for key in ("%2e%2E/x", "a/.%2e/x", "a%2F..%2fx", "a/%2e", "a b.pdf"):
+            with self.subTest(key):
+                run, seen = self.local("context-file-delete", "agent", key, "--confirm", key, program="agents")
+                self.assertEqual((run.returncode, seen), (2, []), run.stdout + run.stderr)
+                self.assertIn("validation_error", run.stderr)
+
+    def test_the_action_list_has_what_each_command_needs(self):
+        """A host builds commands from the action list, so each has to be one the agent builder takes."""
+        spec = importlib.util.spec_from_file_location("builder", ROOT / "beam/internal/agent-builder/scripts/beam.py")
+        builder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(builder)
+        checked = 0
+        for name, line in re.findall(r"^  ([a-z][a-z0-9.-]+):\n    execution: (.*)$", (ROOT / "beam/contracts/operations.yaml").read_text(), re.M):
+            entry = json.loads(line)
+            for command in entry["commands"]:
+                if command[0] != {"literal": "agent-builder"}:
+                    continue
+                words = []
+                for part in command[1:]:
+                    if not part.get("optional"):
+                        choices = entry["inputSchema"]["properties"].get(part.get("field"), {}).get("enum", ["x1"])
+                        words += [part["literal"]] if "literal" in part else [part["flag"], choices[0]] if part.get("flag") else [choices[0]]
+                with self.subTest(name), contextlib.redirect_stderr(io.StringIO()) as problem:
+                    try:
+                        args = builder.build_parser().parse_args(words)
+                        builder._check_ids(args)
+                        builder._check_confirmed(args)
+                    except SystemExit:
+                        self.fail(problem.getvalue())
+                    checked += 1
+        self.assertGreater(checked, 25)
 
     def test_a_change_that_goes_live_or_deletes_needs_its_id_again(self):
         text = self.home / "prompt.md"
@@ -310,7 +369,7 @@ class Safety(unittest.TestCase):
                 ("agent", ["update-node-params", "agent", "node", "--publish"]),
                 ("agent", ["update-metadata", "agent", "--name", "x", "--publish"]),
                 ("agent", ["add-node", "agent", self.file({}), "--publish"])):
-            for extra in ([], ["--confirm", "yes"]):
+            for extra in ([], ["--confirm"], ["--confirm", "yes"]):
                 with self.subTest(command + extra):
                     run, seen = self.local(*command, *extra)
                     self.assertEqual((run.returncode, seen), (2, []), run.stdout + run.stderr)
@@ -330,11 +389,14 @@ class Safety(unittest.TestCase):
             with self.subTest(args):
                 run, seen = self.local("publish", *args, program="agents")
                 self.assertEqual((run.returncode, seen), (2, []), run.stdout + run.stderr)
+        run, seen = self.local("publish", "--help", program="agents")
+        self.assertEqual((run.returncode, seen), (0, []), run.stderr)
+        self.assertIn("--confirm <graphId>", run.stdout)
         run, _ = self.local("publish", "graph", "--confirm", "graph", program="agents")
         self.assertEqual((run.returncode, [w[:2] for w in self.writes]), (0, [("PATCH", "/agent-graphs/graph/publish")]), run.stdout + run.stderr)
 
-    def update(self, steps, integrations):
-        """Dry-run an update. steps: (objective, tool, asks for approval now)."""
+    def update(self, steps, integrations, stops=False, command="deploy"):
+        """Dry-run an update. steps: (objective, tool, asks for approval now). One that stops gives its answer."""
         def saved(name, objective, **more):
             return {"id": name, "objective": objective, "nodeType": "executionNode", **more}
         graph = {"graph": {"nodes": [saved("e", "Start", isEntryNode=True)] + [
@@ -342,14 +404,17 @@ class Safety(unittest.TestCase):
             for i, (objective, tool, asks) in enumerate(steps)]}}
         spec = {"agentName": "A", "agentDescription": "d", "nodes": [
             {"key": "entry", "name": "Entry", "objective": "Start", "is_entry": True, "edges": [{"target": "k0"}]}] + [
-            {"key": "k%d" % i, "name": "Step %d" % i, "objective": objective, "edges": [{"target": "k%d" % (i + 1)}] if i + 1 < len(integrations) else []}
-            for i, (objective, _, _) in enumerate(integrations)],
+            {"key": "k%d" % i, "name": "Step %d" % i, "objective": objective, "edges": [{"target": "k%d" % (i + 1)}] if i + 1 < len(integrations) else [],
+             **(more if tool is None else {})} for i, (objective, tool, more) in enumerate(integrations)],
             "integrations": [{"node_key": "k%d" % i, "tool_function_name": tool, "tool_name": "T", **more}
-                             for i, (_, tool, more) in enumerate(integrations)]}
-        run, _ = self.local("deploy", self.file(spec), "--agent-id", "agent", "--dry-run", answers={"/agent-graphs/agent": graph})
-        self.assertEqual((run.returncode, self.writes), (0, []), run.stdout + run.stderr)
+                             for i, (_, tool, more) in enumerate(integrations) if tool]}
+        run, _ = self.local(command, self.file(spec), "--agent-id", "agent", "--dry-run", answers={"/agent-graphs/agent": graph})
+        self.assertEqual((run.returncode, self.writes), (2 if stops else 0, []), run.stdout + run.stderr)
         result = json.loads(run.stdout)
-        return [i.get("requires_consent") for i in result["integrationsToAttach"]], json.dumps(result.get("steps"))
+        if stops:
+            return result
+        self.asks = [(n.get("toolConfiguration") or {}).get("requiresConsent") for n in result["payload"]["nodes"][1:]]
+        return [i.get("requires_consent") for i in result.get("integrationsToAttach", [])], json.dumps(result.get("steps"))
 
     def test_an_update_keeps_an_approval_the_spec_leaves_out(self):
         now = [("Send it", "Mail_Send", True), ("File it", "Mail_Send", False)]
@@ -357,7 +422,7 @@ class Safety(unittest.TestCase):
         self.assertEqual(kept, [True, None])
         self.assertIn("Still ask a person first: Send it", steps)
         self.assertEqual(self.update(now, [("Send it", "Other_Send", {})])[0], [True])
-        self.assertEqual(self.update(now, [("Send the reworded mail", "Mail_Send", {})])[0], [True])
+        self.assertEqual(self.update(now[:1], [("Send the reworded mail", "Mail_Send", {})])[0], [True])
 
     def test_a_new_step_does_not_take_over_an_approval(self):
         now = [("Send it", "Mail_Send", True)]
@@ -370,11 +435,71 @@ class Safety(unittest.TestCase):
         self.assertEqual(kept, [True])
         self.assertIn("not in the spec: Send invoice; Send receipt.", steps)
         now = [("Send it", "Mail_Send", True), ("File it", "Drive_Save", False)]
-        for spec in ([("Mail it out", "Other_Send", {})], [("File it", "Drive_Save", {})]):
+        for spec in ([("Mail it out", "Other_Send", {"requires_consent": False})], [("File it", "Drive_Save", {})]):
             with self.subTest(spec):
                 kept, steps = self.update(now, spec)
-                self.assertEqual(kept, [None])
+                self.assertEqual(kept, [spec[0][2].get("requires_consent")])
                 self.assertIn("not in the spec: Send it.", steps)
+
+    def test_an_update_stops_when_it_cannot_tell_whose_approval_it_is(self):
+        """Nothing is written until the spec says for each step in doubt if it asks a person first."""
+        sends = ("Send it", "Mail_Send", True)
+        for now, spec in (([sends], [("Mail it out", "Other_Send")]), ([sends], [("Mail it out", None)]),
+                          ([sends], [("Mail the invoice", "Mail_Send"), ("Mail the receipt", "Mail_Send")]),
+                          ([sends, ("Send a copy", "Mail_Send", False)], [("Mail it out", "Mail_Send"), ("Mail a copy", "Mail_Send")]),
+                          ([sends, ("Send a copy", "Mail_Send", False)], [("Mail it out", "Mail_Send")]),
+                          ([sends, ("Log it", "GPTAction_Custom_Step0", False)], [("Mail it out", "Mail_Send")])):
+            for command in ("deploy", "create") if spec == [("Mail it out", "Other_Send")] else ("deploy",):
+                with self.subTest(spec=spec, command=command):
+                    answer = self.update(now, [(*step, {}) for step in spec], stops=True, command=command)
+                    self.assertIn("Send it", answer["error"])
+                    for objective, _ in spec:
+                        self.assertIn(objective, answer["next"])
+            for says in (True, False):
+                with self.subTest(spec=spec, says=says):
+                    self.update(now, [(*step, {"requires_consent": says}) for step in spec])
+                    self.assertEqual(self.asks, [says] * len(spec))
+        self.update([sends, ("File it", "Drive_Save", False)], [("File it", "Drive_Save", {}), ("Send it", "Mail_Send", {}), ("Something new", "Other_Send", {})])
+
+    def test_a_step_that_the_update_reuses_keeps_its_approval(self):
+        """Its objective and tool are both new, but Beam still has it as the same step."""
+        now = [("Review invoice", "GPTAction_Custom_Step0", True)]
+        kept, steps = self.update(now, [("Inspect invoice", "Mail_Send", {})])
+        self.assertEqual((kept, self.asks), ([True], [True]))
+        self.assertIn("Still ask a person first: Inspect invoice", steps)
+        self.assertNotIn("not in the spec", steps)
+        self.update(now, [("Inspect invoice", None, {"requires_consent": False})])
+        self.assertEqual(self.asks, [False])
+
+    def test_an_approval_does_not_spread(self):
+        now = [("Send it", "Mail_Send", False), ("Send it ", "Sms_Send", True)]
+        for order in (now, now[::-1]):
+            self.assertEqual(self.update(order, [("Send it", "Mail_Send", {})])[0], [None])
+
+    def test_a_step_without_an_integration_can_ask(self):
+        spec = {"agentName": "A", "agentDescription": "d", "nodes": [
+            {"key": "entry", "name": "Entry", "objective": "Start", "is_entry": True, "edges": [{"target": "k"}]},
+            {"key": "k", "name": "Send", "objective": "Send it", "edges": [], "requires_consent": True}]}
+        run, _ = self.local("deploy", self.file(spec), "--dry-run")
+        self.assertIs(json.loads(run.stdout)["payload"]["nodes"][1]["toolConfiguration"]["requiresConsent"], True)
+        spec["integrations"] = [{"node_key": "k", "tool_function_name": "Mail_Send", "tool_name": "T"}]
+        run, _ = self.local("deploy", self.file(spec), "--dry-run")
+        self.assertIs(json.loads(run.stdout)["integrationsToAttach"][0]["requires_consent"], True)
+        for change in ({"requires_consent": "yes"}, {"requires_consent": False}, {"node_type": "exitNode"}):
+            with self.subTest(change):
+                wrong = {**spec, "nodes": [spec["nodes"][0], {**spec["nodes"][1], **change}], "integrations": [{**spec["integrations"][0], "requires_consent": True}]}
+                run, seen = self.local("deploy", self.file(wrong))
+                self.assertEqual((run.returncode, self.writes), (2, []), run.stdout + run.stderr)
+
+    def test_objectives_that_differ_in_a_space(self):
+        """Fine for steps that nothing is attached to: deploy doesn't have to find them again."""
+        spec = {"agentName": "A", "agentDescription": "d", "nodes": [
+            {"key": "entry", "name": "Entry", "objective": "Start", "is_entry": True, "edges": [{"target": "a"}, {"target": "b"}]},
+            {"key": "a", "name": "First", "objective": "Check input", "edges": []}, {"key": "b", "name": "Second", "objective": "Check input ", "edges": []}]}
+        for integrations, expected in (([], 0), ([{"node_key": "a", "tool_function_name": "Mail_Send", "tool_name": "T"}], 2)):
+            with self.subTest(integrations):
+                run, _ = self.local("deploy", self.file({**spec, "integrations": integrations}), "--dry-run")
+                self.assertEqual(run.returncode, expected, run.stdout + run.stderr)
 
     def test_a_step_without_its_integration(self):
         """The update reuses a step that still does something, with its approval. A step that ends the flow has none."""
@@ -467,15 +592,20 @@ class Safety(unittest.TestCase):
         self.assertIn("No longer ask a person first: Send it", steps)
 
     def test_a_step_change_keeps_an_approval_the_file_leaves_out(self):
-        saved = {"/agent-graphs/agent/nodes/node": {"id": "node", "toolConfiguration": {"requiresConsent": True}}}
         for more, expected in (({}, True), ({"requiresConsent": None}, True), ({"requiresConsent": False}, False)):
             tool = {"toolFunctionName": "Mail_Send", "toolName": "Mail", "inputParams": [], **more}
             for command in (["attach-tool", "agent", "graph", "node", self.file(tool, "tool.json")],
                             ["update-node", "agent", "graph", self.file({"id": "node", "objective": "o", "toolConfiguration": tool})]):
-                with self.subTest(command=command[0], more=more):
-                    run, _ = self.local(*command, answers=saved)
-                    self.assertTrue(self.writes, run.stdout + run.stderr)
-                    self.assertIs(self.writes[0][2]["node"]["toolConfiguration"].get("requiresConsent"), expected)
+                for kept_by_beam in (True, False):
+                    with self.subTest(command=command[0], more=more, kept_by_beam=kept_by_beam):
+                        def saved():
+                            wrote = [w[2]["node"] for w in self.writes if w[1] == "/agent-graphs/update-node"]
+                            return wrote[-1] if wrote and kept_by_beam else {"id": "node", "toolConfiguration": {"requiresConsent": not wrote or not expected}}
+                        run, _ = self.local(*command, answers={"/agent-graphs/agent/nodes/node": saved, "/agent-graphs/agent/nodes/lite": {"graphId": "graph", "nodes": []}})
+                        self.assertIs(self.writes[0][2]["node"]["toolConfiguration"].get("requiresConsent"), expected)
+                        self.assertEqual(run.returncode, 0 if kept_by_beam else 2, run.stdout + run.stderr)
+                        if kept_by_beam:
+                            self.assertIs(json.loads(run.stdout)["requiresConsent"], expected)
 
 
 if __name__ == "__main__":

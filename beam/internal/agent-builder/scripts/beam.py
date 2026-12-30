@@ -1081,6 +1081,15 @@ def _validate_spec(spec):
     for integ in spec.get("integrations") or []:
         if "requires_consent" in integ and not isinstance(integ["requires_consent"], bool):
             raise BeamError("requires_consent must be a boolean.", code="validation_error")
+    said = {i.get("node_key"): i["requires_consent"] for i in spec.get("integrations") or [] if "requires_consent" in i}
+    for node in nodes:
+        if "requires_consent" not in node:
+            continue
+        if not isinstance(node["requires_consent"], bool) or (node.get("node_type") or "executionNode") != "executionNode" or node.get("is_entry"):
+            raise BeamError(f"Step {node['key']!r}: requires_consent must be true or false, on a step that runs a tool or a prompt.",
+                            code="validation_error")
+        if said.get(node["key"], node["requires_consent"]) != node["requires_consent"]:
+            raise BeamError(f"Step {node['key']!r} and its integration say different things in requires_consent.", code="validation_error")
     entries = [n for n in nodes if n.get("is_entry")]
     if len(entries) != 1:
         raise BeamError(f"Spec must have exactly one entry node (is_entry: true); found {len(entries)}.", code="validation_error")
@@ -1142,7 +1151,7 @@ def _validate_spec(spec):
             _check_loop_run_settings(node.get("key"), config)
             if (config.get("maxConcurrency") or 1) > 1:
                 consent_keys = {i.get("node_key") for i in spec.get("integrations") or []
-                                if i.get("requires_consent")}
+                                if i.get("requires_consent")} | {n["key"] for n in nodes if n.get("requires_consent")}
                 serial = [n.get("key") for n in nodes if n.get("parent") == node.get("key")
                           and (n.get("node_type") == "waitingNode" or n.get("key") in consent_keys)]
                 if serial:
@@ -1154,7 +1163,7 @@ def _validate_spec(spec):
 
     # Integrations are matched to nodes by exact 'objective' string, so a
     # duplicate silently attaches the tool to the wrong node.
-    objectives = [n["objective"].strip() for n in nodes if (n.get("objective") or "").strip()]
+    objectives = [n.get("objective") for n in nodes if n.get("objective")]
     dupe_obj = sorted({o for o in objectives if objectives.count(o) > 1})
     if dupe_obj:
         raise BeamError(
@@ -1302,7 +1311,7 @@ def build_payload(spec, integ_outputs=None):
             "preferredModel": (ns.get("model") or default_node_model()),
             "fallbackModels": _coerce_fallback_models(ns.get("fallback_models")),
             "accuracyScore": None,
-            "requiresConsent": False,
+            "requiresConsent": ns.get("requires_consent") is True,
             "isMemoryTool": False,
             "memoryLookupInstruction": "",
             "isBackgroundTool": False,
@@ -1626,7 +1635,7 @@ def build_payload_update(spec, existing_graph_resp, integ_outputs=None):
                 "preferredModel": (ns.get("model") or default_node_model()),
                 "fallbackModels": _coerce_fallback_models(ns.get("fallback_models")),
                 "accuracyScore": None,
-                "requiresConsent": False,
+                "requiresConsent": ns.get("requires_consent") is True,
                 "isMemoryTool": False,
                 "memoryLookupInstruction": "",
                 "isBackgroundTool": False,
@@ -1789,7 +1798,7 @@ def _asks(node):
 
 
 def _reused_approvals(integrations, spec, payload):
-    """The steps that have no integration in the spec, and that the update reuses with their approval."""
+    """The steps that have no integration in the spec, and that ask a person first."""
     attached = {i.get("node_key") for i in integrations}
     return {n["key"]: built for n, built in zip(spec["nodes"], payload["nodes"]) if n["key"] not in attached and _asks(built)}
 
@@ -1804,49 +1813,117 @@ def _check_one_step_each(keys, spec, payload):
                                                                "the one it has in Beam, so change it there or rename the step in the spec.")
 
 
-def _keep_approvals(integrations, spec, existing, reused):
+def _integrations(spec):
+    """The integrations of a spec. One without requires_consent takes it from its step."""
+    steps = {n["key"]: n for n in spec["nodes"]}
+    integrations = spec.get("integrations") or []
+    for integ in integrations:
+        node = steps.get(integ.get("node_key"), {})
+        if "requires_consent" in node:
+            integ.setdefault("requires_consent", node["requires_consent"])
+    return integrations
+
+
+def _keep_approvals(integrations, spec, existing, payload):
     """An update that leaves requires_consent out keeps the approval its step has now.
 
-    The update rewrites the graph under new node ids, so a step is recognised by its objective or, when
-    that was reworded, by its tool. Each existing step counts for one step of the spec. Returns what was
-    kept, what the spec turns off and what has no step in the spec any more, by objective.
+    A step is recognised by its objective and tool together, by the existing step the update reuses for it, or
+    by its objective or tool alone. Each existing step counts for one step of the spec. When a step that asks is
+    left over and a step of the spec is not recognised, only the user knows if they are the same one, so this
+    stops before anything is written. Returns what was kept, what the spec turns off and what has no step in the
+    spec any more, by objective.
     """
     left = [n for n in (existing.get("graph") or {}).get("nodes") or [] if n.get("toolConfiguration")]
     names = [_objective(n) for n in left]
-    unclear = []
+    attached = {i.get("node_key"): i for i in integrations}
+    kept, turned_off, new, unsure = [], [], [], []
 
-    def take(objective, tool):
-        same = [n for n in left if _objective(n) == objective]
-        taken = [n for n in same if _tool(n) == tool] or same
-        if len(taken) == 1:
-            left[:] = [n for n in left if n is not taken[0]]
-        elif taken:
-            unclear.append(taken)  # which one it was is settled last, so that a reworded step still finds its own
-        return same
+    def settle(step, found, taken=()):
+        """Every step in found may be this one. When they agree on asking, it doesn't matter which it is."""
+        if len({_asks(n) for n in found}) != 1:
+            return False
+        left[:] = [n for n in left if not any(n is t for t in taken)]
+        says, objective = step["says"], step["objective"]
+        if _asks(found[0]):
+            if "requires_consent" not in says:
+                says["requires_consent"] = True
+                kept.append(objective)
+            elif not says["requires_consent"]:
+                turned_off.append(objective)
+        new[:] = [other for other in new if other is not step]
+        return True
 
-    for built in reused.values():
-        take(_objective(built), _tool(built))
-    objectives = {n["key"]: _objective(n) for n in spec["nodes"]}
-    found = [(i, objectives[i["node_key"]], i.get("tool_function_name")) for i in integrations if i.get("node_key") in objectives]
-    found = [(i, objective, tool, take(objective, tool)) for i, objective, tool in found]
-    kept, turned_off = [], []
-    for integ, objective, tool, same in found:
-        if not any(_asks(n) for n in same or [n for n in left if _tool(n) == tool]):
-            continue
-        if "requires_consent" not in integ:
-            integ["requires_consent"] = True
-            kept.append(objective)
-        elif not integ["requires_consent"]:
-            turned_off.append(objective)
-    # Which of several steps with one tool was reworded is not known, so all of them are named.
-    reworded = [tool for _, _, tool, same in found if not same]
-    for several in unclear:
-        taken = min(several, key=lambda n: (_tool(n) in reworded, not _asks(n)))
-        left = [n for n in left if n is not taken]
-    gone = [n for n in left if _asks(n)]
-    gone = [n for n in gone if reworded.count(_tool(n)) < sum(_tool(n) == _tool(other) for other in gone)]
-    return {"kept": kept, "turnedOff": turned_off,
-            "gone": [_objective(n) + (f" ({_tool(n)})" if names.count(_objective(n)) > 1 else "") for n in gone]}
+    others = []
+    for node, built in zip(spec["nodes"], payload["nodes"]):
+        step = {"built": built, "objective": _objective(node), "says": attached.get(node["key"], node)}
+        if node["key"] in attached:
+            step["tool"] = attached[node["key"]].get("tool_function_name")
+            new.append(step)
+        elif built.get("toolConfiguration"):
+            same = [n for n in left if n.get("id") == built.get("id")]
+            if not same:
+                others += [step] if built.get("nodeType") == "executionNode" else []
+            elif _asks(same[0]) and node.get("requires_consent") is False:
+                turned_off.append(_objective(same[0]))
+            left = [n for n in left if n not in same]
+
+    for step in list(new):
+        same = [n for n in left if _objective(n) == step["objective"] and _tool(n) == step["tool"]]
+        settle(step, same, same[:1])
+    for step in list(new):
+        reused = [n for n in left if n.get("id") == step["built"].get("id") and _objective(n) != step["objective"]]
+        alike = [n for n in left if _objective(n) == step["objective"] or _tool(n) == step["tool"]]
+        if reused and not settle(step, reused + alike, reused):
+            unsure.append(step)
+    for step in [step for step in new if step not in unsure]:
+        same = [n for n in left if _objective(n) == step["objective"]]
+        if len(same) == 1:
+            settle(step, same, same)
+    several = [step for step in new if step not in unsure and any(_objective(n) == step["objective"] for n in left)]
+    for tool in sorted({step["tool"] or "" for step in new}):
+        steps = [step for step in new if step["tool"] == tool and step not in unsure and step not in several]
+        same = [n for n in left if _tool(n) == tool]
+        if len(steps) <= len(same):
+            for step in steps:
+                settle(step, same, same if len(steps) == len(same) and step is steps[-1] else ())
+    for step in several:
+        same = [n for n in left if _objective(n) == step["objective"]]
+        settle(step, same, same if len(same) == 1 else ())
+
+    gone = [_objective(n) + (f" ({_tool(n)})" if names.count(_objective(n)) > 1 else "") for n in left if _asks(n)]
+    unclear = [step["objective"] for step in new + others if "requires_consent" not in step["says"]]
+    if gone and unclear:
+        raise BeamError(
+            "These steps ask a person first, and the spec has no step that is clearly the same: " + "; ".join(gone)
+            + ". Nothing was changed.", code="validation_error",
+            next_step="Ask the user which steps have to ask a person first. Then set requires_consent to true or false on: "
+                      + "; ".join(unclear))
+    return {"kept": kept, "turnedOff": turned_off, "gone": gone}
+
+
+def _write_approvals(spec, integrations, payload):
+    """Put what is known about approvals in the update itself, so that no saved draft lacks one."""
+    attached = {i.get("node_key"): i for i in integrations}
+    for node, built in zip(spec["nodes"], payload["nodes"]):
+        says = attached.get(node["key"], node)
+        if built.get("toolConfiguration") and "requires_consent" in says:
+            built["toolConfiguration"]["requiresConsent"] = says["requires_consent"]
+
+
+def _approval_steps(approvals):
+    steps = []
+    if approvals["kept"]:
+        steps.append({"step": "approvals", "status": "ok",
+                      "detail": "Still ask a person first: " + "; ".join(approvals["kept"])})
+    if approvals["turnedOff"]:
+        steps.append({"step": "approvals", "status": "warning",
+                      "detail": "The spec says requires_consent false. No longer ask a person first: "
+                                + "; ".join(approvals["turnedOff"])})
+    if approvals["gone"]:
+        steps.append({"step": "approvals", "status": "warning",
+                      "detail": "These steps ask a person first and are not in the spec: " + "; ".join(approvals["gone"])
+                                + ". If one of them is now another step, set requires_consent true on it."})
+    return steps
 
 
 def _saved_approval(api, agent_id, node_id):
@@ -2336,13 +2413,17 @@ def cmd_create(api, args):
     if args.agent_id:
         existing = api.get(f"/agent-graphs/{args.agent_id}")
         payload = build_payload_update(spec, existing)
+        integrations = _integrations(spec)
+        steps = _approval_steps(_keep_approvals(integrations, spec, existing, payload))
+        _write_approvals(spec, integrations, payload)
     else:
         payload = build_payload(spec)
+        steps = []
     if args.dry_run and getattr(args, "summary", False):
         return {"dryRun": True, "summary": True, "nodeCount": len(payload["nodes"]),
-                "nodes": _payload_summary(payload)}
+                "nodes": _payload_summary(payload), "steps": steps}
     if args.dry_run:
-        return {"dryRun": True, "nodeCount": len(payload["nodes"]), "payload": payload}
+        return {"dryRun": True, "nodeCount": len(payload["nodes"]), "payload": payload, "steps": steps}
     if args.agent_id:
         result = api.put(f"/agent-graphs/{args.agent_id}", payload)
     else:
@@ -2352,6 +2433,7 @@ def cmd_create(api, args):
         "agentName": result.get("agentName"),
         "draftGraphId": result.get("draftGraphId"),
         "activeGraphId": result.get("activeGraphId"),
+        "steps": steps,
         "note": "Saved as a DRAFT. Not live until published.",
     }
 
@@ -2361,7 +2443,7 @@ def cmd_deploy(api, args):
     spec = _read_json_file(args.spec_file, "Spec file")
     _validate_spec(spec)
     _prepare_models(api, spec)
-    integrations = spec.get("integrations", []) or []
+    integrations = _integrations(spec)
     # Output-param names each integration declares - lets a downstream node
     # `link` to an integration output (resolved by the relink step post-attach).
     integ_outputs = {
@@ -2372,7 +2454,6 @@ def cmd_deploy(api, args):
     spec_no_integ = {k: v for k, v in spec.items() if k != "integrations"}
     spec_no_integ["integrations"] = []
     steps = []
-    reused = {}
 
     def progress(msg):
         print(f"[beam.deploy] {msg}", file=sys.stderr)
@@ -2381,23 +2462,13 @@ def cmd_deploy(api, args):
     if args.agent_id:
         existing = api.get(f"/agent-graphs/{args.agent_id}")
         payload = build_payload_update(spec_no_integ, existing, integ_outputs)
-        reused = _reused_approvals(integrations, spec, payload)
-        approvals = _keep_approvals(integrations, spec, existing, reused)
-        # A parallel loop can't hold a step that asks, also when the spec leaves out that it does.
-        _validate_spec({**spec, "integrations": integrations + [{"node_key": key, "requires_consent": True} for key in reused]})
-        if approvals["kept"]:
-            steps.append({"step": "approvals", "status": "ok",
-                          "detail": "Still ask a person first: " + "; ".join(approvals["kept"])})
-        if approvals["turnedOff"]:
-            steps.append({"step": "approvals", "status": "warning",
-                          "detail": "The spec says requires_consent false. No longer ask a person first: "
-                                    + "; ".join(approvals["turnedOff"])})
-        if approvals["gone"]:
-            steps.append({"step": "approvals", "status": "warning",
-                          "detail": "These steps ask a person first and are not in the spec: " + "; ".join(approvals["gone"])
-                                    + ". If one of them is now another step, set requires_consent true on it."})
+        steps += _approval_steps(_keep_approvals(integrations, spec, existing, payload))
+        _write_approvals(spec, integrations, payload)
     else:
         payload = build_payload(spec_no_integ, integ_outputs)
+    reused = _reused_approvals(integrations, spec, payload)
+    # A parallel loop can't hold a step that asks, also when the spec leaves out that it does.
+    _validate_spec({**spec, "integrations": integrations + [{"node_key": key, "requires_consent": True} for key in reused]})
     _check_one_step_each({i.get("node_key") for i in integrations} | set(reused), spec, payload)
 
     if args.dry_run and getattr(args, "summary", False):
@@ -2680,7 +2751,7 @@ def cmd_attach_tool(api, args):
     if "requiresConsent" in tc:
         _check_consent(args.agent_id, args.graph_id, args.node_id, tc["requiresConsent"],
                        api.get(f"/agent-graphs/{args.agent_id}/nodes/{args.node_id}"))
-    return {"attached": True, "agentId": args.agent_id, "node": data}
+    return {"attached": True, "agentId": args.agent_id, "requiresConsent": node_payload["toolConfiguration"]["requiresConsent"], "node": data}
 
 
 def cmd_attach_mcp_tools(api, args):
@@ -2728,21 +2799,23 @@ def cmd_attach_mcp_tools(api, args):
 def cmd_update_node(api, args):
     payload = _read_json_file(args.node_file, "Node file")
     node_obj = payload.get("node", payload) if isinstance(payload, dict) else payload
-    if isinstance(node_obj, dict) and node_obj.get("nodeType") == "loopingNode":
-        _check_loop_run_settings(node_obj.get("objective") or node_obj.get("id"),
-                                 node_obj.get("nodeConfigurations") or {})
-    if isinstance(node_obj, dict) and node_obj.get("toolConfiguration") and node_obj.get("id"):
-        if (node_obj["toolConfiguration"].get("requiresConsent") is None
-                and _saved_approval(api, args.agent_id, node_obj["id"])):
-            node_obj["toolConfiguration"]["requiresConsent"] = True
+    node_id = node_obj.get("id") if isinstance(node_obj, dict) else None
+    if not isinstance(node_id, str) or not _ID.fullmatch(node_id):
+        raise BeamError("The node file needs the id of the step. Nothing was changed.", code="validation_error",
+                        next_step="Copy the id from beam agent-builder get-nodes.")
+    if node_obj.get("nodeType") == "loopingNode":
+        _check_loop_run_settings(node_obj.get("objective") or node_id, node_obj.get("nodeConfigurations") or {})
+    tc = node_obj.get("toolConfiguration") or {}
+    if tc and tc.get("requiresConsent") is None and _saved_approval(api, args.agent_id, node_id):
+        tc["requiresConsent"] = True
     data = api.patch_with_body("/agent-graphs/update-node", {
         "agentId": args.agent_id, "graphId": args.graph_id, "node": node_obj})
-    tc = (node_obj.get("toolConfiguration") or {}) if isinstance(node_obj, dict) else {}
+    result = {"updated": True, "agentId": args.agent_id, "node": data}
     if "requiresConsent" in tc:
-        node_id = node_obj["id"]
         _check_consent(args.agent_id, args.graph_id, node_id, tc["requiresConsent"],
                        api.get(f"/agent-graphs/{args.agent_id}/nodes/{node_id}"))
-    return {"updated": True, "agentId": args.agent_id, "node": data}
+        result["requiresConsent"] = tc["requiresConsent"]
+    return result
 
 
 def cmd_update_node_prompt(api, args):
@@ -2890,6 +2963,10 @@ def cmd_add_node(api, args):
     _prepare_models(api, {"nodes": [ns]})
     integration = (_read_json_file(args.integration_file, "Integration file")
                    if args.integration_file else None)
+    if not isinstance(ns.get("requires_consent", False), bool):
+        raise BeamError("requires_consent must be a boolean.", code="validation_error")
+    if integration and "requires_consent" in ns:
+        integration.setdefault("requires_consent", ns["requires_consent"])
     existing = api.get(f"/agent-graphs/{args.agent_id}")
     existing_nodes = (existing.get("graph") or {}).get("nodes", []) or []
 
@@ -2944,7 +3021,7 @@ def cmd_add_node(api, args):
             "description": ns.get("tool_description", ""), "prompt": ns.get("prompt", ""),
             "preferredModel": (ns.get("model") or default_node_model()),
             "fallbackModels": _coerce_fallback_models(ns.get("fallback_models")), "accuracyScore": None,
-            "requiresConsent": False, "isMemoryTool": False,
+            "requiresConsent": ns.get("requires_consent") is True, "isMemoryTool": False,
             "memoryLookupInstruction": "", "isBackgroundTool": False,
             "isBatchExecutionEnabled": False, "isCodeExecutionEnabled": False,
             "isAvailableToWorkspace": False, "dynamicPropsId": None,
@@ -3035,8 +3112,8 @@ def cmd_add_node(api, args):
             steps.append({"step": "attach_integration", "status": "ok",
                           "detail": f"Attached {integration['tool_function_name']}."})
 
-    consent = ({actual_new_node_id: integration["requires_consent"]}
-               if integration and "requires_consent" in integration else None)
+    says = integration or ns
+    consent = {actual_new_node_id: says["requires_consent"]} if "requires_consent" in says else None
     all_ok, _ = do_verify(api, args.agent_id, consent=consent, graph_id=graph_id)
     steps.append({"step": "verify", "status": "ok" if all_ok else "warning"})
     published = False
@@ -5340,7 +5417,7 @@ def build_parser():
 
     for name, command in sub.choices.items():
         if name in _CONFIRM or any(action.dest == "publish" for action in command._actions):
-            command.add_argument("--confirm", metavar="ID", help="Repeat the id, after the user has said yes.")
+            command.add_argument("--confirm", nargs="?", metavar="ID", help="Repeat the id, after the user has said yes.")
     return p
 
 

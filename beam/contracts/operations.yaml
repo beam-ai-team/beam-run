@@ -310,10 +310,10 @@ operations:
     status: ready
     notes: "For a step's model or other configuration. Read the full node first and send it back whole."
   graph.update-edge:
-    execution: {"inputSchema":{"type":"object","properties":{"edgeId":{"type":"string","maxLength":200000},"condition":{"type":"string","maxLength":200000}},"required":["edgeId"],"additionalProperties":false},"commands":[[{"literal":"agent-builder"},{"literal":"update-edge"},{"field":"edgeId","kind":"value"},{"field":"condition","kind":"value","optional":true,"flag":"--condition"}]]}
+    execution: {"inputSchema":{"type":"object","properties":{"edgeId":{"type":"string","maxLength":200000},"agentId":{"type":"string","maxLength":200000},"condition":{"type":"string","maxLength":200000}},"required":["edgeId","agentId"],"additionalProperties":false},"commands":[[{"literal":"agent-builder"},{"literal":"update-edge"},{"field":"edgeId","kind":"value"},{"literal":"--agent-id"},{"field":"agentId","kind":"value"},{"field":"condition","kind":"value","optional":true,"flag":"--condition"}]]}
     safety: reversible-write
     mcp: null
-    cli: beam agent-builder update-edge <edgeId> [--condition TEXT]
+    cli: beam agent-builder update-edge <edgeId> --agent-id <agentId> [--condition TEXT]
     postRead: graph.readiness
     status: ready
   graph.trigger-actions:

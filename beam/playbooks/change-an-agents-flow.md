@@ -112,7 +112,7 @@ the CLI in Codex). Re-read with the re-check action after a change.
 | `graph.trigger-readiness` | — | `beam agent-builder validate-trigger <agentId> <entryNodeId>` | no | — | Run after every timer or integration trigger create or update; do not call a trigger working until it passes. |
 | `graph.triggers` | `getAgentGraph` | `beam agent-builder get-triggers <agentId> <entryNodeId>` | no | — | Needs the entry node id from graph.nodes as well as the agent id. |
 | `graph.update-consent` | — | `beam agent-builder update-node-consent <agentId> <nodeId> <true\|false>` | no | `graph.readiness` | A setting on an existing integration step, not a new step: the run asks for consent right before that tool runs. |
-| `graph.update-edge` | — | `beam agent-builder update-edge <edgeId> [--condition TEXT]` | no | `graph.readiness` | — |
+| `graph.update-edge` | — | `beam agent-builder update-edge <edgeId> --agent-id <agentId> [--condition TEXT]` | no | `graph.readiness` | — |
 | `graph.update-node` | — | `beam agent-builder update-node <agentId> <graphId> <nodeFile>` | no | `graph.readiness` | For a step's model or other configuration. Read the full node first and send it back whole. |
 | `graph.update-params` | — | `beam agent-builder update-node-params <agentId> <nodeId> ...` | no | `graph.readiness` | — |
 | `graph.update-prompt` | — | `beam agent-builder update-node-prompt <agentId> <nodeId> <promptFile>` | no | `graph.readiness` | Smallest change for prompt or tone edits. |
