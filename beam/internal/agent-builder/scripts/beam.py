@@ -1784,16 +1784,86 @@ def build_payload_update(spec, existing_graph_resp, integ_outputs=None):
             node["xCoordinate"], node["yCoordinate"] = layout[ns["key"]]
         node["parentNodeId"] = NODE[ns["parent"]] if ns.get("parent") else None
 
+    # Beam keeps what is left out here. An empty text would erase what the agent has.
+    settings = {name: spec[key] if spec[key] is not None else empty for key, name, empty in (
+        ("prompts", "prompts", []), ("personality", "agentPersonality", ""), ("restrictions", "agentRestrictions", "")) if key in spec}
     return {
         "agentName": spec["agentName"],
-        "agentDescription": spec.get("agentDescription", ""),
-        "settings": {
-            "prompts": spec.get("prompts", []) or [],
-            "agentPersonality": spec.get("personality", ""),
-            "agentRestrictions": spec.get("restrictions", ""),
-        },
+        **({"agentDescription": spec["agentDescription"]} if "agentDescription" in spec else {}),
+        **({"settings": settings} if settings else {}),
         "nodes": final_nodes,
     }
+
+
+def _with_tool(saved, tool, criteria=None):
+    """A step with this tool, on top of what is saved. tool has only what the user's file says.
+
+    The account and the values belong to the tool, so they stay only if it is the same one. The model belongs to the step.
+    """
+    was = saved.get("toolConfiguration") or {}
+    base = was if was.get("toolFunctionName") == tool["toolFunctionName"] else {k: was[k] for k in ("preferredModel", "fallbackModels") if k in was}
+    description = tool.get("description", base.get("description") or "")
+    return {
+        "isAttachmentDataPulledIn": saved.get("isAttachmentDataPulledIn", True),
+        "evaluationCriteria": criteria if criteria is not None else saved.get("evaluationCriteria") or [],
+        "toolConfiguration": {
+            "iconSrc": None, "preferredModel": None, "requiresConsent": False, "isMemoryTool": False, "isBackgroundTool": False,
+            "isBatchExecutionEnabled": False, "inputParams": [], "outputParams": [], **base,
+            "shortDescription": description, "description": description, **{k: v for k, v in tool.items() if v is not None},
+        },
+    }
+
+
+def _integration_tool(integ, step=None):
+    """What an integration in a spec says about its tool, in Beam's names. What it leaves out isn't here."""
+    tool = {name: integ[key] for key, name in (("tool_function_name", "toolFunctionName"), ("tool_name", "toolName"), ("description", "description"),
+                                               ("icon_src", "iconSrc"), ("requires_consent", "requiresConsent"), ("output_params", "outputParams")) if key in integ}
+    if "input_params" in integ:
+        tool["inputParams"] = [_clean_integration_param(ip) for ip in integ["input_params"] or []]
+    tool["preferredModel"] = integ.get("preferred_model") or (step or {}).get("model")
+    if (step or {}).get("fallback_models"):
+        tool["fallbackModels"] = _coerce_fallback_models(step["fallback_models"])
+    return tool
+
+
+def _update_changes(spec, integrations, existing, payload):
+    """What an update does to the agent, for the dry run and the result."""
+    lines, attached = [], {i["node_key"]: i for i in integrations}
+    saved = {n["id"]: n for n in existing["graph"]["nodes"]}
+    said = [k for k in ("agentDescription", "prompts", "personality", "restrictions") if k in spec]
+    if said:
+        lines.append(("ok", "Set to what the spec says: " + ", ".join(said)))
+    gone = [n for n in saved.values() if n["id"] not in {b["id"] for b in payload["nodes"]} and not n.get("isEntryNode")]
+    if gone:
+        lines.append(("warning", f"Not in the spec, so removed: {_quoted(gone)}"))
+    for node, built in zip(spec["nodes"], payload["nodes"]):
+        was, name = saved.get(built["id"]), json.dumps(_objective(built), ensure_ascii=False)
+        if node.get("is_entry"):
+            continue
+        if was is None:
+            lines.append(("ok", f"New step: {name}"))
+            continue
+        old = was.get("toolConfiguration") or {}
+        if node["key"] in attached:
+            new = _with_tool(was, _integration_tool(attached[node["key"]], node))["toolConfiguration"]
+            if _tool(was) != new["toolFunctionName"]:
+                lines.append(("warning", f"{name}: the tool changes from {_tool(was)} to {new['toolFunctionName']}. The old one's account and values go with it"))
+            else:
+                different = [k for k in new if k != "shortDescription" and (new[k] or None) != (old.get(k) or None)]
+                lines += [("ok", f"{name}: changes {', '.join(different)}")] if different else []
+            continue
+        if built.get("nodeType") not in ("executionNode", "waitingNode"):
+            continue
+        ignored = [key for key, value, now in (("prompt", node.get("prompt"), old.get("prompt")), ("model", node.get("model"), old.get("preferredModel")),
+                                                ("fallback_models", _coerce_fallback_models(node.get("fallback_models")), old.get("fallbackModels")),
+                                                ("objective", node.get("objective"), was.get("objective")), ("node_type", node.get("node_type"), was.get("nodeType")),
+                                                ("evaluation_criteria", node.get("evaluation_criteria"), was.get("evaluationCriteria")), ("on_error", node.get("on_error"), was.get("onError")),
+                                                ("input_params", [_param_name(p) for p in node.get("input_params") or []], [p.get("paramName") for p in old.get("inputParams") or []]),
+                                                ("output_params", [_param_name(p) for p in node.get("output_params") or []], [p.get("paramName") for p in old.get("outputParams") or []]))
+                   if value and value != now]
+        if ignored:
+            lines.append(("warning", f"{name} keeps what Beam has, so the spec's {', '.join(ignored)} is not used. Change it with update-node-prompt, update-node-params or update-node"))
+    return [{"step": "changes", "status": status, "detail": text} for status, text in lines]
 
 
 # ===========================================================================
@@ -2482,6 +2552,7 @@ def cmd_create(api, args):
         integrations = _integrations(spec)
         steps = _approval_steps(_keep_approvals(integrations, spec, existing, payload))
         _write_approvals(spec, integrations, payload)
+        steps += _update_changes(spec, integrations, existing, payload)
     else:
         payload = build_payload(spec)
         steps = []
@@ -2531,6 +2602,7 @@ def cmd_deploy(api, args):
         payload = build_payload_update(spec_no_integ, existing, integ_outputs)
         steps += _approval_steps(_keep_approvals(integrations, spec, existing, payload))
         _write_approvals(spec, integrations, payload)
+        steps += _update_changes(spec, integrations, existing, payload)
     else:
         payload = build_payload(spec_no_integ, integ_outputs)
     reused = _reused_approvals(integrations, spec, payload)
@@ -2636,9 +2708,9 @@ def cmd_deploy(api, args):
     def attach(integ):
         node_key = integ["node_key"]
         node_id = key_to_id[node_key]
-        clean_params = []
-        for ip in integ.get("input_params", []) or []:
-            p = _clean_integration_param(ip)
+        step, built = next((sn, built) for sn, built in zip(spec["nodes"], payload["nodes"]) if sn["key"] == node_key)
+        tool = _integration_tool(integ, step)
+        for ip, p in zip(integ.get("input_params") or [], tool.get("inputParams") or []):
             ft = ip.get("fillType") or ip.get("fill_type")
             if ft == "linked" and ip.get("linked_from_key"):
                 sid = key_to_id.get(ip["linked_from_key"])
@@ -2648,31 +2720,7 @@ def cmd_deploy(api, args):
                         if op.get("paramName") == ip.get("linked_from_param"):
                             p["linkParamOutputId"] = op["id"]
                             break
-            clean_params.append(p)
-        objective = next((sn["objective"] for sn in spec["nodes"]
-                          if sn["key"] == node_key), "")
-        node_model = next(((sn.get("model") or default_node_model()) for sn in spec["nodes"]
-                           if sn["key"] == node_key), default_node_model())
-        node_payload = {
-            "id": node_id, "objective": objective,
-            "isAttachmentDataPulledIn": True, "evaluationCriteria": [],
-            "toolConfiguration": {
-                "toolFunctionName": integ["tool_function_name"],
-                "toolName": integ["tool_name"],
-                "shortDescription": integ.get("description", ""),
-                "description": integ.get("description", ""),
-                "iconSrc": integ.get("icon_src"),
-                # The integration's model is optional. Preserve the model
-                # chosen on the graph node instead of overwriting it with null.
-                "preferredModel": integ.get("preferred_model") or node_model,
-                "requiresConsent": integ.get("requires_consent", False),
-                "isMemoryTool": False, "isBackgroundTool": False,
-                "isBatchExecutionEnabled": False,
-                "inputParams": clean_params,
-                "outputParams": integ.get("output_params", []) or [],
-            },
-        }
-        api.patch_body = None
+        node_payload = {"id": node_id, "objective": step["objective"], **_with_tool(built, tool, step.get("evaluation_criteria"))}
         _http("PATCH", api.base + "/agent-graphs/update-node",
               api._headers_for("/agent-graphs/update-node"),
               body={"agentId": agent_id, "graphId": graph_id, "node": node_payload})
@@ -2885,28 +2933,13 @@ def cmd_attach_tool(api, args):
     tc = _read_json_file(args.toolconfig_file, "Tool-config file")
     _validate_tool_file(tc, "toolFunctionName", "toolName")
     _check_is_draft(api, args.agent_id, args.graph_id, args.node_id)
-    if tc.get("requiresConsent") is None and _saved_approval(api, args.agent_id, args.node_id):
+    saved = api.get(f"/agent-graphs/{args.agent_id}/nodes/{args.node_id}")
+    if tc.get("requiresConsent") is None and _asks(saved):
         tc["requiresConsent"] = True
-    node_payload = {
-        "id": args.node_id,
-        "objective": args.objective or "",
-        "isAttachmentDataPulledIn": True,
-        "evaluationCriteria": [],
-        "toolConfiguration": {
-            "toolFunctionName": tc["toolFunctionName"],
-            "toolName": tc["toolName"],
-            "shortDescription": tc.get("description", ""),
-            "description": tc.get("description", ""),
-            "iconSrc": tc.get("iconSrc"),
-            "preferredModel": tc.get("preferredModel"),
-            "requiresConsent": tc.get("requiresConsent", False),
-            "isMemoryTool": False, "isBackgroundTool": False,
-            "isBatchExecutionEnabled": False,
-            "inputParams": [_clean_integration_param(ip)
-                            for ip in tc.get("inputParams", []) or []],
-            "outputParams": tc.get("outputParams", []) or [],
-        },
-    }
+    tool = {k: tc[k] for k in ("toolFunctionName", "toolName", "description", "iconSrc", "preferredModel", "requiresConsent", "outputParams") if k in tc}
+    if "inputParams" in tc:
+        tool["inputParams"] = [_clean_integration_param(ip) for ip in tc["inputParams"] or []]
+    node_payload = {"id": args.node_id, "objective": args.objective or saved.get("objective") or "", **_with_tool(saved, tool)}
     data = api.patch_with_body("/agent-graphs/update-node", {
         "agentId": args.agent_id, "graphId": args.graph_id, "node": node_payload})
     if "requiresConsent" in tc:
@@ -3312,6 +3345,8 @@ def cmd_remove_node(api, args):
     removed = next((n for n in existing_nodes if n["id"] == args.node_id), None)
     if not removed:
         raise BeamError(f"Node {args.node_id} not found in this agent.")
+    # The rule of a branch is on the route into the removed step, so it goes on to the next one.
+    rules = {e["sourceAgentGraphNodeId"]: {k: e[k] for k in ("condition", "conditionGroups") if e.get(k)} for e in removed.get("parentEdges") or []}
     parent_ids = [e["sourceAgentGraphNodeId"] for e in removed.get("parentEdges", []) or []]
     child_ids = [e["targetAgentGraphNodeId"] for e in removed.get("childEdges", []) or []]
 
@@ -3336,7 +3371,7 @@ def cmd_remove_node(api, args):
             ):
                 return
         edge = {"sourceAgentGraphNodeId": src, "targetAgentGraphNodeId": tgt,
-                "condition": "", "isAttachmentDataPulledIn": True}
+                "condition": "", "isAttachmentDataPulledIn": True, **rules.get(src, {})}
         for n in nodes:
             if n["id"] == src:
                 n.setdefault("childEdges", []).append(edge)

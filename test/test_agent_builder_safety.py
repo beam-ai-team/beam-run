@@ -418,7 +418,7 @@ class Safety(unittest.TestCase):
         if stops:
             return result
         self.asks = [(n.get("toolConfiguration") or {}).get("requiresConsent") for n in result["payload"]["nodes"][1:]]
-        return [i.get("requires_consent") for i in result.get("integrationsToAttach", [])], json.dumps(result.get("steps"))
+        return [i.get("requires_consent") for i in result.get("integrationsToAttach", [])], json.dumps([s for s in result["steps"] if s["step"] != "changes"])
 
     def test_an_update_keeps_an_approval_the_spec_leaves_out(self):
         now = [("Send it", "Mail_Send", True), ("File it", "Mail_Send", False)]
@@ -1055,6 +1055,61 @@ class Safety(unittest.TestCase):
                 self.assertEqual((run.returncode, self.writes), (2, []), run.stdout)
         run, _ = self.local("update-edge", "edge", "--agent-id", "agent", answers=answers)
         self.assertEqual([w[1] for w in self.writes], ["/agent-graphs/update-edge/edge"], run.stdout)
+
+    def test_an_update_keeps_what_the_spec_does_not_mention(self):
+        tool = {"id": "t", "toolFunctionName": "Mail_Send", "toolName": "Mail", "requiresConsent": False, "preferredModel": "CLAUDE", "fallbackModels": "GPT40", "integrationProviderId": "account",
+                "description": "Sends", "inputParams": [{"paramName": "to", "fillType": "static", "staticValue": "a@example.com"}], "outputParams": [{"id": "o", "paramName": "done"}]}
+        mail = {"id": "m", "objective": "Send it", "nodeType": "executionNode", "evaluationCriteria": ["Polite"], "toolConfiguration": tool}
+        write = {**self.STEP, "id": "w", "objective": "Write it", "toolConfiguration": {**self.STEP["toolConfiguration"], "toolFunctionName": "GPTAction_Custom_Write", "prompt": "old", "preferredModel": "CLAUDE"}}
+        nodes = [{"id": "e", "objective": "Start", "isEntryNode": True, "nodeType": "entryNode"}, write, mail, {**self.STEP, "id": "x", "objective": "Log it"}]
+        spec = self.spec(("w", "Write", "Write it", {"prompt": "new", "model": "GPT40"}), ("m", "Mail", "Send it", {}), integrations=[{"node_key": "m", "tool_function_name": "Mail_Send", "tool_name": "Mail"}])
+        del spec["agentDescription"]
+        answers = {"/agent-graphs/agent": {"agentId": "agent", "draftGraphId": "graph", "graph": {"id": "graph", "nodes": nodes}},
+                   "/agent-graphs/agent/nodes/lite": {"graphId": "graph", "nodes": nodes}, **{"/agent-graphs/agent/nodes/" + n["id"]: n for n in nodes}}
+        run, _ = self.local("deploy", self.file(spec), "--agent-id", "agent", answers=answers)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        (_, _, sent), (_, _, attached) = self.writes[:2]
+        self.assertEqual({k for k in sent if k != "nodes"}, {"agentName"})
+        node = attached["node"]
+        self.assertEqual(node["evaluationCriteria"], ["Polite"])
+        self.assertEqual({k: node["toolConfiguration"].get(k) for k in tool}, tool)
+        report = json.dumps([s for s in json.loads(run.stdout)["steps"] if s["step"] == "changes"])
+        self.assertRegex(report, "removed.*Log it")
+        self.assertRegex(report, "Write it.*prompt, model")
+        run, _ = self.local("deploy", self.file(spec), "--agent-id", "agent", "--dry-run", answers=answers)
+        self.assertEqual(json.dumps([s for s in json.loads(run.stdout)["steps"] if s["step"] == "changes"]), report)
+
+        spec.update(personality="Kind", restrictions="")
+        spec["integrations"][0].update(tool_function_name="Chat_Post", tool_name="Chat", preferred_model="GPT40")
+        for command in ("deploy", "create"):
+            run, _ = self.local(command, self.file(spec), "--agent-id", "agent", answers=answers)
+            self.assertEqual(self.writes[0][2]["settings"], {"agentPersonality": "Kind", "agentRestrictions": ""}, run.stdout)
+            self.assertRegex(run.stdout, "personality, restrictions")
+            if command == "deploy":
+                new = self.writes[1][2]["node"]["toolConfiguration"]
+                self.assertEqual([new.get(k) for k in ("toolFunctionName", "integrationProviderId", "preferredModel", "fallbackModels", "inputParams")], ["Chat_Post", None, "GPT40", "GPT40", []])
+                self.assertRegex(run.stdout, "Send it.*Mail_Send.*Chat_Post")
+
+    def test_attaching_a_tool_keeps_what_the_file_does_not_mention(self):
+        tool = {"id": "t", "toolFunctionName": "Mail_Send", "toolName": "Mail", "requiresConsent": False, "preferredModel": "CLAUDE", "integrationProviderId": "account", "inputParams": [], "outputParams": []}
+        node = {"id": "n", "objective": "Send it", "nodeType": "executionNode", "evaluationCriteria": ["Polite"], "toolConfiguration": tool}
+        run, _ = self.local("attach-tool", "agent", "graph", "n", self.file({"toolFunctionName": "Mail_Send", "toolName": "Mail 2"}), answers={"/agent-graphs/agent/nodes/n": node})
+        sent = self.writes[0][2]["node"]
+        self.assertEqual((sent["objective"], sent["evaluationCriteria"], {k: sent["toolConfiguration"].get(k) for k in tool}), ("Send it", ["Polite"], {**tool, "toolName": "Mail 2"}), run.stdout)
+
+    def test_a_removed_step_leaves_its_condition_on_the_route(self):
+        """A branch goes on to the next step under the same condition as before."""
+        def edge(a, b, condition=""):
+            return {"id": a + b, "sourceAgentGraphNodeId": a, "targetAgentGraphNodeId": b, "condition": condition, "conditionGroups": [condition] if condition else None}
+        nodes = [{"id": "c", "objective": "Is it paid?", "nodeType": "conditionNode", "childEdges": [edge("c", "a", "paid"), edge("c", "b", "not paid")], "parentEdges": []},
+                 {"id": "a", "objective": "A", "parentEdges": [edge("c", "a", "paid")], "childEdges": [edge("a", "z")]},
+                 {"id": "b", "objective": "B", "parentEdges": [edge("c", "b", "not paid")], "childEdges": []}, {"id": "z", "objective": "Z", "parentEdges": [edge("a", "z")], "childEdges": []}]
+        for extra in ([], ["--rewire-to", "z"]):
+            with self.subTest(extra=extra):
+                self.local("remove-node", "agent", "a", "--confirm", "a", *extra, answers={"/agent-graphs/agent": {"agentId": "agent", "draftGraphId": "graph", "graph": {"nodes": json.loads(json.dumps(nodes))}}})
+                sent = {n["id"]: n for n in self.writes[0][2]["nodes"]}
+                self.assertEqual([(e["targetAgentGraphNodeId"], e["condition"], e.get("conditionGroups")) for e in sent["c"]["childEdges"]], [("b", "not paid", ["not paid"]), ("z", "paid", ["paid"])])
+                self.assertEqual([e["condition"] for e in sent["z"]["parentEdges"]], ["paid"])
 
 
 if __name__ == "__main__":
