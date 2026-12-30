@@ -725,6 +725,113 @@ class Safety(unittest.TestCase):
                         if kept_by_beam:
                             self.assertIs(json.loads(run.stdout)["requiresConsent"], expected)
 
+    def spec(self, *steps, integrations=(), **entry):
+        """A spec with an entry that leads to the first step, and each step to the next. steps: (key, name, objective, more)."""
+        nodes = [{"key": "entry", "name": "Entry", "objective": "Start", "is_entry": True, "edges": [{"target": steps[0][0]}], **entry}]
+        for i, (key, name, objective, more) in enumerate(steps):
+            nodes.append({"key": key, "name": name, "objective": objective, "edges": [{"target": steps[i + 1][0]}] if i + 1 < len(steps) else [], **more})
+        return {"agentName": "A", "agentDescription": "d", "nodes": nodes, "integrations": list(integrations)}
+
+    def test_a_new_step_never_changes_an_old_one(self):
+        """The new step is found again by its objective. With one that a step already has, its tool would go to that step."""
+        old = {"id": "old", "objective": "Send it ", "nodeType": "executionNode", "toolConfiguration": {"id": "t", "toolFunctionName": "Mail_Send", "requiresConsent": True}}
+        tool = self.file({"tool_function_name": "Chat_Post", "tool_name": "T"}, "tool.json")
+        graph = {"agentId": "agent", "draftGraphId": "graph", "graph": {"id": "graph", "nodes": [old]}}
+        for objective, more in itertools.product(("Send it", "Send it ", " ", None), ([], ["--integration-file", tool])):
+            with self.subTest(objective=objective, more=more):
+                node = {"name": "Post", **({} if objective is None else {"objective": objective})}
+                run, _ = self.local("add-node", "agent", self.file(node), *more, answers={"/agent-graphs/agent": graph})
+                self.assertEqual((run.returncode, self.writes), (2, []), run.stdout + run.stderr)
+                self.assertIn("Nothing was changed", run.stdout)
+        for name, listed in (("missing", [old]), ("twice", [old, {"id": "a", "objective": "Post it"}, {"id": "b", "objective": "Post it"}]),
+                             ("only an old one", [{**old, "objective": "Post it"}])):
+            with self.subTest(name):
+                run, _ = self.local("add-node", "agent", self.file({"name": "Post", "objective": "Post it"}), "--integration-file", tool, answers={
+                    "/agent-graphs/agent": graph, "/agent-graphs/agent/nodes/lite": {"graphId": "graph", "nodes": listed}, "/agent-graphs/agent/nodes/old": old})
+                self.assertEqual([w[0] for w in self.writes], ["PUT"], run.stdout + run.stderr)
+                answer = json.loads(run.stdout)
+                self.assertEqual((run.returncode, answer["agentId"], answer["graphId"]), (1, "agent", "graph"))
+
+    def test_a_new_step_is_saved_with_its_tool_and_approval(self):
+        old = {"id": "old", "objective": "Send it", "nodeType": "executionNode", "toolConfiguration": {"id": "t", "toolFunctionName": "Mail_Send", "requiresConsent": True}}
+        for lost in (False, True):
+            def new():
+                wrote = [w[2]["node"] for w in self.writes if w[1] == "/agent-graphs/update-node"]
+                return {**(wrote[-1] if wrote and not lost else self.writes[0][2]["nodes"][-1]), "id": "new"}
+            with self.subTest(lost=lost):
+                run, _ = self.local("add-node", "agent", self.file({"name": "Post", "objective": "Post it"}), "--integration-file",
+                                    self.file({"tool_function_name": "Chat_Post", "tool_name": "T", "requires_consent": True}, "tool.json"), answers={
+                    "/agent-graphs/agent": {"agentId": "agent", "draftGraphId": "graph", "graph": {"nodes": [old]}},
+                    "/agent-graphs/agent/nodes/lite": lambda: {"graphId": "graph", "nodes": [old, new()] if self.writes else [old]},
+                    "/agent-graphs/agent/nodes/old": old, "/agent-graphs/agent/nodes/new": new})
+                self.assertEqual(run.returncode, 2 if lost else 0, run.stdout + run.stderr)
+                self.assertEqual([w[2]["node"]["id"] for w in self.writes[1:]], ["new"])
+                self.assertEqual(json.loads(run.stdout).get("nodeId" if lost else "newNodeId"), "new")
+
+    def test_a_step_is_not_joined_to_one_that_does_not_exist(self):
+        nodes = [{"id": "a", "objective": "A", "childEdges": [{"sourceAgentGraphNodeId": "a", "targetAgentGraphNodeId": "b"}]},
+                 {"id": "b", "objective": "B", "parentEdges": [{"sourceAgentGraphNodeId": "a", "targetAgentGraphNodeId": "b"}]}]
+        new = self.file({"name": "Post", "objective": "Post it"})
+        for command in (["add-node", "agent", new, "--source-node-id", "gone"], ["add-node", "agent", new, "--target-node-id", "gone"],
+                        ["remove-node", "agent", "b", "--rewire-to", "gone", "--confirm", "b"], ["remove-node", "agent", "b", "--rewire-to", "b", "--confirm", "b"]):
+            with self.subTest(command):
+                run, _ = self.local(*command, answers={"/agent-graphs/agent": {"agentId": "agent", "draftGraphId": "graph", "graph": {"nodes": nodes}}})
+                self.assertEqual((run.returncode, self.writes), (2, []), run.stdout + run.stderr)
+
+    def test_an_integration_needs_one_step_of_its_own(self):
+        """One without a step was skipped and counted as attached. Of two for one step, the last to arrive stayed."""
+        good = {"node_key": "a", "tool_function_name": "Mail_Send", "tool_name": "T"}
+        steps = (("a", "Send", "Send it", {}), ("wait", "Wait", "Wait a day", {"node_type": "waitingNode"}), ("end", "End", "End it", {"node_type": "exitNode"}))
+        for name, integrations in (("unknown", [{**good, "node_key": "gone"}]), ("none", [{k: v for k, v in good.items() if k != "node_key"}]), ("empty", [good, None]),
+                                   ("twice", [{**good, "requires_consent": True}, {**good, "tool_function_name": "Slack_Post", "requires_consent": False}]),
+                                   ("entry", [{**good, "node_key": "entry"}]), ("wait", [{**good, "node_key": "wait"}]), ("end", [{**good, "node_key": "end"}]),
+                                   ("no tool", [{"node_key": "a", "tool_name": "T"}]), ("no tool name", [{"node_key": "a", "tool_function_name": "Mail_Send"}])):
+            for command in (["deploy"], ["deploy", "--agent-id", "agent", "--publish", "--confirm", "agent"], ["create"], ["deploy", "--dry-run"]):
+                with self.subTest(name, command=command):
+                    run, _ = self.local(command[0], self.file(self.spec(*steps, integrations=integrations)), *command[1:], answers={"/agent-graphs/agent": {"graph": {"nodes": []}}})
+                    self.assertEqual((run.returncode, self.writes), (2, []), run.stdout + run.stderr)
+                    self.assertIn("validation_error", run.stdout)
+
+    def test_a_tool_whose_step_cannot_be_found_stops_before_publishing(self):
+        run, _ = self.local("deploy", self.file(self.spec(("a", "Send", "Send it", {}), integrations=[{"node_key": "a", "tool_function_name": "Mail_Send", "tool_name": "T"}])),
+                            "--publish", "--confirm", "publish", answers={"/agent-graphs/complete": {"agentId": "agent", "draftGraphId": "graph"},
+                                                                          "/agent-graphs/agent/nodes/lite": {"graphId": "graph", "nodes": [{"id": "x", "objective": "Something else"}]}})
+        self.assertEqual([w[1] for w in self.writes], ["/agent-graphs/complete"], run.stdout + run.stderr)
+        answer = json.loads(run.stdout)
+        self.assertEqual((run.returncode, answer["agentId"], answer["graphId"]), (1, "agent", "graph"))
+
+    def test_an_update_gives_each_saved_step_to_one_step(self):
+        def saved(name, objective, kind="executionNode", tool=None):
+            return {"id": name, "objective": objective, "nodeType": kind, **({"toolConfiguration": {"id": "t" + name, "toolFunctionName": tool, "requiresConsent": False}} if tool else {})}
+        rule = {"node_type": "conditionNode"}
+        for name, nodes, steps, ids in (
+                ("name and objective", [saved("old", "Old name", tool="GPTAction_Custom_Send")], [("s", "Send", "Send mail", {}), ("n", "New", "Old name", {})], None),
+                ("the other way round", [saved("old", "Old name", tool="GPTAction_Custom_Send")], [("n", "New", "Old name", {}), ("s", "Send", "Send mail", {})], None),
+                ("step and end", [saved("old", "Old name", tool="GPTAction_Custom_Send")], [("s", "Send", "Send mail", {}), ("n", "New", "Old name", {"node_type": "exitNode"})], None),
+                ("swapped objectives", [saved("a", "A", tool="GPTAction_Custom_One"), saved("b", "B", tool="GPTAction_Custom_Two")], [("o", "One", "B", {}), ("t", "Two", "A", {})], ["a", "b"]),
+                ("conditions", [saved("c", "Is it new?", "conditionNode"), saved("d", "Is it paid?", "conditionNode")],
+                 [("x", "New", "Is it late?", rule), ("y", "Paid", "Is it new?", rule)], ["d", "c"]),
+                ("a condition too many", [saved("c", "Is it new?", "conditionNode")], [("x", "New", "Is it late?", rule), ("y", "Paid", "Is it new?", rule)], [None, "c"])):
+            for command in ("deploy", "create"):
+                with self.subTest(name, command=command):
+                    run, _ = self.local(command, self.file(self.spec(*steps)), "--agent-id", "agent", "--dry-run", answers={
+                        "/agent-graphs/agent": {"graph": {"nodes": [{"id": "e", "objective": "Start", "isEntryNode": True}, *nodes]}}})
+                    self.assertEqual((run.returncode, self.writes), (0 if ids else 2, []), run.stdout + run.stderr)
+                    if ids is None:
+                        self.assertIn("Nothing was changed", run.stdout)
+                        continue
+                    got = [n["id"] for n in json.loads(run.stdout)["payload"]["nodes"][1:]]
+                    self.assertEqual(len(set(got)), len(got))
+                    self.assertEqual([i if i in "abcd" else None for i in got], ids)
+
+    def test_an_mcp_attachment_needs_real_ids(self):
+        good = {"integrationId": "one", "tools": [{"toolId": "read", "isActive": True}]}
+        for wrong in ({"integrationId": "a/b"}, {"integrationId": 7}, {"integrationProviderId": "a b"}, {"tools": [{"toolId": "a\nb"}]}, {"tools": [{"toolId": 7}]}, {"tools": ["read"]}, {"tools": {}}):
+            with self.subTest(wrong):
+                run, seen = self.local("attach-mcp-tools", "agent", "node", self.file([{**good, **wrong}]))
+                self.assertEqual((run.returncode, seen), (2, []), run.stdout + run.stderr)
+                self.assertIn("validation_error", run.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
