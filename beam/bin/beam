@@ -104,7 +104,8 @@ APP_URL_FLAG=""
 
 session_id() {
   # A process number is used again later. With the time it started, a new terminal can't take over an old one's workspace.
-  shell_id="shell-$PPID-$(LC_ALL=C TZ=UTC ps -o lstart= -p "$PPID" 2>/dev/null)"
+  # A sandbox can forbid ps, and a small Linux has none. Then the number has to do.
+  shell_id="shell-$PPID-$(LC_ALL=C TZ=UTC ps -o lstart= -p "$PPID" 2>/dev/null || true)"
   raw="${BEAM_SESSION_ID:-${CODEX_THREAD_ID:-${CODEX_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-${CLAUDE_SESSION_ID:-${CURSOR_SESSION_ID:-$shell_id}}}}}}"
   printf '%s' "$raw" | tr -c 'A-Za-z0-9._-' '_'
 }

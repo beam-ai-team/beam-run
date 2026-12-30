@@ -1,6 +1,7 @@
 """What every beam command does with its words, and what it says when Beam's answer is lost. Local servers, invented keys."""
 import json
 import os
+from pathlib import Path
 import re
 import unittest
 
@@ -246,3 +247,15 @@ class Commands(StandIn):
 
 if __name__ == "__main__":
     unittest.main()
+    def test_a_computer_that_cannot_run_ps(self):
+        """A sandbox can forbid it, and a small Linux has none or a simpler one."""
+        tools = Path(self.path_without_python())
+        for name, script in (("forbidden", "echo 'ps: Operation not permitted' >&2; exit 1"), ("simpler", "echo 'ps: bad -o argument' >&2; exit 1"), ("missing", None)):
+            with self.subTest(name):
+                (tools / "ps").unlink()
+                if script:
+                    (tools / "ps").write_text("#!/bin/sh\n%s\n" % script)
+                    (tools / "ps").chmod(0o755)
+                run = self.beam(program="--version", PATH=str(tools))
+                self.assertEqual((run.returncode, run.stdout[:5], run.stderr), (0, "beam ", ""))
+
