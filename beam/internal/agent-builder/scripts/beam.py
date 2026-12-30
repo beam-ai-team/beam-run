@@ -3495,6 +3495,8 @@ def cmd_remove_node(api, args):
 
     nodes = [n for n in existing_nodes if n["id"] != args.node_id]
     _check_steps_exist(nodes, args.rewire_to)
+    # The first route that fits is taken, so the new route takes the place of the old one.
+    place = {n["id"]: i for n in nodes for i, e in enumerate(n.get("childEdges") or []) if e["targetAgentGraphNodeId"] == args.node_id}
     for n in nodes:
         n["childEdges"] = [e for e in n.get("childEdges", []) or []
                            if e["targetAgentGraphNodeId"] != args.node_id]
@@ -3517,7 +3519,8 @@ def cmd_remove_node(api, args):
                 "condition": "", "isAttachmentDataPulledIn": True, **rules.get(src, {})}
         for n in nodes:
             if n["id"] == src:
-                n.setdefault("childEdges", []).append(edge)
+                n["childEdges"].insert(place.get(src, len(n["childEdges"])), edge)
+                place[src] = place.get(src, len(n["childEdges"])) + 1
             if n["id"] == tgt:
                 n.setdefault("parentEdges", []).append(edge)
 

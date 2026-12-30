@@ -1020,7 +1020,7 @@ class Safety(StandIn):
             with self.subTest(extra=extra):
                 self.local("remove-node", "agent", "a", "--confirm", "a", *extra, answers={"/agent-graphs/agent": {"agentId": "agent", "draftGraphId": "graph", "graph": {"nodes": json.loads(json.dumps(nodes))}}})
                 sent = {n["id"]: n for n in self.writes[0][2]["nodes"]}
-                self.assertEqual([(e["targetAgentGraphNodeId"], e["condition"], e.get("conditionGroups")) for e in sent["c"]["childEdges"]], [("b", "not paid", ["not paid"]), ("z", "paid", ["paid"])])
+                self.assertEqual([(e["targetAgentGraphNodeId"], e["condition"], e.get("conditionGroups")) for e in sent["c"]["childEdges"]], [("z", "paid", ["paid"]), ("b", "not paid", ["not paid"])])
                 self.assertEqual([e["condition"] for e in sent["z"]["parentEdges"]], ["paid"])
 
     def playing(self, saved, live=()):
@@ -1098,6 +1098,23 @@ class Safety(StandIn):
                     self.assertEqual("same as in the live version" in answer["error"], not says)
                     for one in says:
                         self.assertIn(one, answer["error"])
+
+    def test_a_branch_keeps_its_place_when_its_step_is_removed(self):
+        """The first branch that fits is taken. At the end of the list the same rule may never get its turn."""
+        def step(name, *ends):
+            return {"id": name, "objective": name, "nodeType": "executionNode", "parentEdges": [], "childEdges": [
+                {"id": name + end, "sourceAgentGraphNodeId": name, "targetAgentGraphNodeId": end, "condition": "to " + end if name == "route" else ""} for end in ends]}
+        for ends, more, expected in ((["check", "pay", "log"], [], ["review", "pay", "log"]), (["pay", "check", "log"], [], ["pay", "review", "log"]),
+                                     (["pay", "log", "check"], [], ["pay", "log", "review"]), (["check", "log"], ["--rewire-to", "pay"], ["pay", "log"])):
+            with self.subTest(ends=ends, more=more):
+                nodes = [{**step("start", "route"), "isEntryNode": True}, step("route", *ends), step("check", "review"), step("review"), step("pay"), step("log")]
+                for node in nodes:
+                    node["parentEdges"] = [e for n in nodes for e in n["childEdges"] if e["targetAgentGraphNodeId"] == node["id"]]
+                run, _ = self.local("remove-node", "agent", "check", *more, "--confirm", "check", answers={**self.graphs([], nodes), "/agent-trigger/agent": {"triggers": []}})
+                self.assertEqual(run.returncode, 0, run.stdout)
+                routes = next(n for n in self.writes[0][2]["nodes"] if n["id"] == "route")["childEdges"]
+                self.assertEqual([e["targetAgentGraphNodeId"] for e in routes], expected)
+                self.assertEqual(routes[expected.index((more or [0, "review"])[1])]["condition"], "to check")
 
     def test_two_steps_of_the_same_name_are_not_mixed_up(self):
         def steps(version, *prompts):
