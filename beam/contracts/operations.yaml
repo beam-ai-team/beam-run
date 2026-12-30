@@ -64,33 +64,33 @@ operations:
   agent.tools:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000}},"required":["agentId"],"additionalProperties":false},"commands":[[{"literal":"agents"},{"literal":"tools"},{"field":"agentId","kind":"value"}]]}
     safety: read
-    mcp: beam_get_agent_tools
+    mcp: null
     cli: beam agents tools <agentId>
     status: ready
     notes: "Report toolName, description and requiresConsent per tool. Each tool's toolFunctionName is the key for integration.is-connected."
   agent.sub-agents:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000}},"required":["agentId"],"additionalProperties":false},"commands":[[{"literal":"agents"},{"literal":"sub-agents"},{"field":"agentId","kind":"value"}]]}
     safety: read
-    mcp: beam_list_sub_agents
+    mcp: null
     cli: beam agents sub-agents <agentId>
     status: ready
   agent.files:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000}},"required":["agentId"],"additionalProperties":false},"commands":[[{"literal":"agents"},{"literal":"files"},{"field":"agentId","kind":"value"}]]}
     safety: read
-    mcp: beam_list_context_files
+    mcp: null
     cli: beam agents files <agentId>
     status: ready
     notes: "The result is a list whose first entry holds the files."
   agent.history:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000}},"required":["agentId"],"additionalProperties":false},"commands":[[{"literal":"agents"},{"literal":"history"},{"field":"agentId","kind":"value"}]]}
     safety: read
-    mcp: beam_get_graph_history
+    mcp: null
     cli: beam agents history <agentId>
     status: ready
   agent.update-metadata:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"name":{"type":"string","maxLength":200000},"description":{"type":"string","maxLength":200000},"personality":{"type":"string","maxLength":200000},"restrictions":{"type":"string","maxLength":200000},"promptsFile":{"type":["object","array"],"description":"JSON payload staged by the host into a private file"}},"required":["agentId"],"additionalProperties":false},"commands":[[{"literal":"agent-builder"},{"literal":"update-metadata"},{"field":"agentId","kind":"value"},{"field":"name","kind":"value","optional":true,"flag":"--name"},{"field":"description","kind":"value","optional":true,"flag":"--description"},{"field":"personality","kind":"value","optional":true,"flag":"--personality"},{"field":"restrictions","kind":"value","optional":true,"flag":"--restrictions"},{"field":"promptsFile","kind":"json-file","optional":true,"flag":"--prompts-file"}]]}
     safety: reversible-write
-    mcp: agent_update_metadata
+    mcp: null
     cli: beam agent-builder update-metadata <agentId> ...
     postRead: agent.get
     status: ready
@@ -99,7 +99,7 @@ operations:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"payloadFile":{"type":["object","array"],"description":"JSON payload staged by the host into a private file"}},"required":["agentId","payloadFile"],"additionalProperties":false},"commands":[[{"literal":"agents"},{"literal":"remove-tools"},{"field":"agentId","kind":"value"},{"field":"payloadFile","kind":"json-file"},{"literal":"--confirm"},{"field":"agentId","kind":"value"}]]}
     safety: destructive-write
     confirmation: explicit
-    mcp: agent_remove_tools
+    mcp: null
     cli: beam agents remove-tools <agentId> <payloadFile> --confirm <agentId>
     postRead: agent.tools
     status: ready
@@ -107,14 +107,14 @@ operations:
   agent.external-files-add:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"payloadFile":{"type":["object","array"],"description":"JSON payload staged by the host into a private file"}},"required":["agentId","payloadFile"],"additionalProperties":false},"commands":[[{"literal":"agents"},{"literal":"external-files-add"},{"field":"agentId","kind":"value"},{"field":"payloadFile","kind":"json-file"}]]}
     safety: reversible-write
-    mcp: agent_upload_external_file
+    mcp: null
     cli: beam agents external-files-add <agentId> <payloadFile>
     postRead: agent.files
     status: ready
   agent.upload-file:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"localFile":{"type":"string","minLength":1,"description":"Prism artifact id; never a filesystem path"}},"required":["agentId","localFile"],"additionalProperties":false},"commands":[[{"literal":"agents"},{"literal":"upload-file"},{"field":"agentId","kind":"value"},{"field":"localFile","kind":"artifact"}]]}
     safety: reversible-write
-    mcp: agent_upload_context_file
+    mcp: null
     cli: beam agents upload-file <agentId> <localFile>
     postRead: agent.files
     status: ready
@@ -122,7 +122,7 @@ operations:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"fileKey":{"type":"string","maxLength":200000}},"required":["agentId","fileKey"],"additionalProperties":false},"commands":[[{"literal":"agents"},{"literal":"context-file-delete"},{"field":"agentId","kind":"value"},{"field":"fileKey","kind":"value"},{"literal":"--confirm"},{"field":"fileKey","kind":"value"}]]}
     safety: destructive-write
     confirmation: always
-    mcp: agent_delete_context_file
+    mcp: null
     cli: beam agents context-file-delete <agentId> <fileKey> --confirm <fileKey>
     postRead: agent.files
     status: ready
@@ -130,20 +130,20 @@ operations:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"payloadFile":{"type":["object","array"],"description":"JSON payload staged by the host into a private file"}},"required":["agentId","payloadFile"],"additionalProperties":false},"commands":[[{"literal":"agents"},{"literal":"external-files-delete"},{"field":"agentId","kind":"value"},{"field":"payloadFile","kind":"json-file"},{"literal":"--confirm"},{"field":"agentId","kind":"value"}]]}
     safety: destructive-write
     confirmation: always
-    mcp: agent_delete_external_file
+    mcp: null
     cli: beam agents external-files-delete <agentId> <payloadFile> --confirm <agentId>
     postRead: agent.files
     status: ready
   agent.change-file-agent:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"payloadFile":{"type":["object","array"],"description":"JSON payload staged by the host into a private file"}},"required":["agentId","payloadFile"],"additionalProperties":false},"commands":[[{"literal":"agents"},{"literal":"change-file-agent"},{"field":"agentId","kind":"value"},{"field":"payloadFile","kind":"json-file"}]]}
     safety: reversible-write
-    mcp: agent_change_file_agent
+    mcp: null
     cli: beam agents change-file-agent <agentId> <payloadFile>
     status: ready
   agent.transcribe:
     execution: {"inputSchema":{"type":"object","properties":{"localAudioFile":{"type":"string","minLength":1,"description":"Prism artifact id; never a filesystem path"}},"required":["localAudioFile"],"additionalProperties":false},"commands":[[{"literal":"agents"},{"literal":"transcribe"},{"field":"localAudioFile","kind":"artifact"}]]}
     safety: read
-    mcp: agent_transcribe_audio
+    mcp: null
     cli: beam agents transcribe <localAudioFile>
     status: ready
 
@@ -252,7 +252,7 @@ operations:
     mcp: null
     cli: beam agent-builder test-node <agentId> <graphId> <nodeId> <paramsJson> [--confirm-live <token>]
     status: ready
-    notes: "Test one draft step with a JSON object. If confirmation_required, show the real accounts and effects, then wait for explicit permission for this run before passing confirmationToken. Never reuse it."
+    notes: "Test one draft step with a JSON object. On not_supported nothing ran: this Beam cannot test one step, so offer task.create-draft. If confirmation_required, show the real accounts and effects, then wait for explicit permission for this run before passing confirmationToken. Never reuse it."
   graph.triggers:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"entryNodeId":{"type":"string","maxLength":200000}},"required":["agentId","entryNodeId"],"additionalProperties":false},"commands":[[{"literal":"agent-builder"},{"literal":"get-triggers"},{"field":"agentId","kind":"value"},{"field":"entryNodeId","kind":"value"}]]}
     safety: read
@@ -392,20 +392,20 @@ operations:
   task.statuses:
     execution: {"inputSchema":{"type":"object","properties":{"agentIds":{"type":"string","maxLength":200000}},"required":[],"additionalProperties":false},"commands":[[{"literal":"tasks"},{"literal":"statuses"},{"field":"agentIds","kind":"value","optional":true}]]}
     safety: read
-    mcp: beam_get_task_statuses
+    mcp: null
     cli: beam tasks statuses [agentIds]
     status: ready
     notes: "Counts by status; pass agent ids to narrow. There is no single success rate across all agents, so never invent one."
   task.agents:
     execution: {"inputSchema":{"type":"object","properties":{},"required":[],"additionalProperties":false},"commands":[[{"literal":"tasks"},{"literal":"agents"}]]}
     safety: read
-    mcp: beam_list_task_agents
+    mcp: null
     cli: beam tasks agents
     status: ready
   task.latest:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"pageSize":{"type":"string","maxLength":200000}},"required":["agentId"],"additionalProperties":false},"commands":[[{"literal":"tasks"},{"literal":"latest"},{"field":"agentId","kind":"value"},{"field":"pageSize","kind":"value","optional":true}]]}
     safety: read
-    mcp: beam_get_latest_task_executions
+    mcp: null
     cli: beam tasks latest <agentId> [pageSize]
     status: ready
     notes: "Preferred over task.list for 'show me the latest runs' on one agent."
@@ -549,7 +549,7 @@ operations:
     execution: {"inputSchema":{"type":"object","properties":{"taskNodeId":{"type":"string","maxLength":200000},"agentId":{"type":"string","maxLength":200000}},"required":["taskNodeId","agentId"],"additionalProperties":false},"commands":[[{"literal":"tasks"},{"literal":"cancel-wait"},{"field":"taskNodeId","kind":"value"},{"field":"agentId","kind":"value"},{"literal":"--confirm"},{"field":"taskNodeId","kind":"value"}]]}
     safety: destructive-write
     confirmation: always
-    mcp: task_cancel_wait_node
+    mcp: null
     cli: beam tasks cancel-wait <taskNodeId> <agentId> --confirm <taskNodeId>
     postRead: task.get
     status: ready
@@ -557,7 +557,7 @@ operations:
   task.update-tool:
     execution: {"inputSchema":{"type":"object","properties":{"toolFunctionName":{"type":"string","maxLength":200000},"payloadFile":{"type":["object","array"],"description":"JSON payload staged by the host into a private file"}},"required":["toolFunctionName","payloadFile"],"additionalProperties":false},"commands":[[{"literal":"tasks"},{"literal":"update-tool"},{"field":"toolFunctionName","kind":"value"},{"field":"payloadFile","kind":"json-file"}]]}
     safety: reversible-write
-    mcp: task_update_agent_tool
+    mcp: null
     cli: beam tasks update-tool <toolFunctionName> <payloadFile>
     postRead: agent.tools
     status: ready
@@ -600,7 +600,7 @@ operations:
   integration.categories:
     execution: {"inputSchema":{"type":"object","properties":{},"required":[],"additionalProperties":false},"commands":[[{"literal":"integrations"},{"literal":"categories"}]]}
     safety: read
-    mcp: beam_list_integration_categories
+    mcp: null
     cli: beam integrations categories
     status: ready
   integration.connected:
@@ -620,7 +620,7 @@ operations:
   integration.is-connected:
     execution: {"inputSchema":{"type":"object","properties":{"toolFunctionName":{"type":"string","maxLength":200000}},"required":["toolFunctionName"],"additionalProperties":false},"commands":[[{"literal":"integrations"},{"literal":"is-connected"},{"field":"toolFunctionName","kind":"value"}]]}
     safety: read
-    mcp: beam_is_integration_connected
+    mcp: null
     cli: beam integrations is-connected <toolFunctionName>
     status: ready
     notes: "Workspace connection state. A step's own isIntegrationConnected is per-agent wiring; never infer one from the other."
@@ -635,7 +635,7 @@ operations:
   integration.update:
     execution: {"inputSchema":{"type":"object","properties":{"payloadFile":{"type":["object","array"],"description":"JSON payload staged by the host into a private file"}},"required":["payloadFile"],"additionalProperties":false},"commands":[[{"literal":"integrations"},{"literal":"update"},{"field":"payloadFile","kind":"json-file"}]]}
     safety: reversible-write
-    mcp: integration_update_connection
+    mcp: null
     cli: beam integrations update <payloadFile>
     postRead: integration.connections
     status: ready
@@ -764,7 +764,7 @@ operations:
   template.categories:
     execution: {"inputSchema":{"type":"object","properties":{},"required":[],"additionalProperties":false},"commands":[[{"literal":"templates"},{"literal":"categories"}]]}
     safety: read
-    mcp: beam_list_template_categories
+    mcp: null
     cli: beam templates categories
     status: ready
     notes: "Resolve a category name to its id before filtering."
@@ -777,7 +777,7 @@ operations:
   template.prerequisites:
     execution: {"inputSchema":{"type":"object","properties":{"templateId":{"type":"string","maxLength":200000}},"required":["templateId"],"additionalProperties":false},"commands":[[{"literal":"templates"},{"literal":"get"},{"field":"templateId","kind":"value"}],[{"literal":"integrations"},{"literal":"connected"}]]}
     safety: read
-    mcp: beam_get_template_with_prerequisites
+    mcp: null
     cli: beam templates get <templateId> + beam integrations connected
     status: ready
     notes: "missingIntegrations is the 'what do I connect first' answer."
@@ -841,28 +841,28 @@ operations:
   view.linked-records:
     execution: {"inputSchema":{"type":"object","properties":{"viewId":{"type":"string","maxLength":200000},"columnId":{"type":"string","maxLength":200000},"numericRecordId":{"type":"string","maxLength":200000}},"required":["viewId","columnId","numericRecordId"],"additionalProperties":false},"commands":[[{"literal":"views"},{"literal":"linked-records"},{"field":"viewId","kind":"value"},{"field":"columnId","kind":"value"},{"field":"numericRecordId","kind":"value"}]]}
     safety: read
-    mcp: beam_list_linked_records
+    mcp: null
     cli: beam views linked-records <viewId> <columnId> <numericRecordId>
     status: ready
     notes: "Needs the link column id and the numeric record id."
   view.create:
     execution: {"inputSchema":{"type":"object","properties":{"payloadFile":{"type":["object","array"],"description":"JSON payload staged by the host into a private file"}},"required":["payloadFile"],"additionalProperties":false},"commands":[[{"literal":"views"},{"literal":"create"},{"field":"payloadFile","kind":"json-file"}]]}
     safety: reversible-write
-    mcp: view_create
+    mcp: null
     cli: beam views create <payloadFile>
     status: ready
   view.delete:
     execution: {"inputSchema":{"type":"object","properties":{"viewId":{"type":"string","maxLength":200000}},"required":["viewId"],"additionalProperties":false},"commands":[[{"literal":"views"},{"literal":"delete"},{"field":"viewId","kind":"value"},{"literal":"--confirm"},{"field":"viewId","kind":"value"}]]}
     safety: destructive-write
     confirmation: always
-    mcp: view_delete
+    mcp: null
     cli: beam views delete <viewId> --confirm <viewId>
     postRead: view.list
     status: ready
   view.add-column:
     execution: {"inputSchema":{"type":"object","properties":{"viewId":{"type":"string","maxLength":200000},"payloadFile":{"type":["object","array"],"description":"JSON payload staged by the host into a private file"}},"required":["viewId","payloadFile"],"additionalProperties":false},"commands":[[{"literal":"views"},{"literal":"add-column"},{"field":"viewId","kind":"value"},{"field":"payloadFile","kind":"json-file"}]]}
     safety: reversible-write
-    mcp: view_create_column
+    mcp: null
     cli: beam views add-column <viewId> <payloadFile>
     postRead: view.get
     status: ready
@@ -870,7 +870,7 @@ operations:
   view.update-column:
     execution: {"inputSchema":{"type":"object","properties":{"viewId":{"type":"string","maxLength":200000},"columnId":{"type":"string","maxLength":200000},"fullPayloadFile":{"type":["object","array"],"description":"JSON payload staged by the host into a private file"}},"required":["viewId","columnId","fullPayloadFile"],"additionalProperties":false},"commands":[[{"literal":"views"},{"literal":"update-column"},{"field":"viewId","kind":"value"},{"field":"columnId","kind":"value"},{"field":"fullPayloadFile","kind":"json-file"}]]}
     safety: reversible-write
-    mcp: view_update_column
+    mcp: null
     cli: beam views update-column <viewId> <columnId> <fullPayloadFile>
     postRead: view.get
     status: ready
@@ -879,7 +879,7 @@ operations:
     execution: {"inputSchema":{"type":"object","properties":{"viewId":{"type":"string","maxLength":200000},"columnId":{"type":"string","maxLength":200000}},"required":["viewId","columnId"],"additionalProperties":false},"commands":[[{"literal":"views"},{"literal":"delete-column"},{"field":"viewId","kind":"value"},{"field":"columnId","kind":"value"},{"literal":"--confirm"},{"field":"columnId","kind":"value"}]]}
     safety: destructive-write
     confirmation: always
-    mcp: view_delete_column
+    mcp: null
     cli: beam views delete-column <viewId> <columnId> --confirm <columnId>
     postRead: view.get
     status: ready
@@ -887,86 +887,86 @@ operations:
   learning.issues:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000}},"required":["agentId"],"additionalProperties":false},"commands":[[{"literal":"learning"},{"literal":"issues"},{"field":"agentId","kind":"value"}]]}
     safety: read
-    mcp: optimizeTool
+    mcp: null
     cli: beam learning issues <agentId>
     status: ready
     notes: "Tabs: issues (active), review (completed jobs awaiting a decision), archived. Default to issues."
   learning.issue:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"issueId":{"type":"string","maxLength":200000}},"required":["agentId","issueId"],"additionalProperties":false},"commands":[[{"literal":"learning"},{"literal":"issue"},{"field":"agentId","kind":"value"},{"field":"issueId","kind":"value"}]]}
     safety: read
-    mcp: getToolOptimizationStatus
+    mcp: null
     cli: beam learning issue <agentId> <issueId>
     status: ready
     notes: "Name the tool and its bucket when reporting an issue."
   learning.list-issues:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"toolFunctionName":{"type":"string","maxLength":200000},"sortBy":{"type":"string","maxLength":200000}},"required":["agentId"],"additionalProperties":false},"commands":[[{"literal":"learning"},{"literal":"list-issues"},{"field":"agentId","kind":"value"},{"field":"toolFunctionName","kind":"value","optional":true},{"field":"sortBy","kind":"value","optional":true}]]}
     safety: read
-    mcp: lh_list_issues
+    mcp: null
     cli: beam learning list-issues <agentId> [toolFunctionName] [sortBy]
     status: ready
     notes: "Issues for one tool, optionally sorted; use learning.issues for the tabbed overview."
   learning.feedbacks:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"issueId":{"type":"string","maxLength":200000}},"required":["agentId","issueId"],"additionalProperties":false},"commands":[[{"literal":"learning"},{"literal":"feedbacks"},{"field":"agentId","kind":"value"},{"field":"issueId","kind":"value"}]]}
     safety: read
-    mcp: lh_get_issue_feedbacks
+    mcp: null
     cli: beam learning feedbacks <agentId> <issueId>
     status: ready
   learning.feedback-summary:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"taskNodeId":{"type":"string","maxLength":200000}},"required":["agentId","taskNodeId"],"additionalProperties":false},"commands":[[{"literal":"learning"},{"literal":"feedback-summary"},{"field":"agentId","kind":"value"},{"field":"taskNodeId","kind":"value"}]]}
     safety: read
-    mcp: lh_get_feedback_node_summary
+    mcp: null
     cli: beam learning feedback-summary <agentId> <taskNodeId>
     status: ready
     notes: "Feedback summary for one step of a run (taskNodeId from task.get)."
   learning.update-feedback:
     execution: {"inputSchema":{"type":"object","properties":{"feedbackId":{"type":"string","maxLength":200000},"payloadFile":{"type":["object","array"],"description":"JSON payload staged by the host into a private file"}},"required":["feedbackId","payloadFile"],"additionalProperties":false},"commands":[[{"literal":"learning"},{"literal":"update-feedback"},{"field":"feedbackId","kind":"value"},{"field":"payloadFile","kind":"json-file"}]]}
     safety: reversible-write
-    mcp: lh_update_feedback
+    mcp: null
     cli: beam learning update-feedback <feedbackId> <payloadFile>
     status: ready
   learning.issue-jobs:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"issueId":{"type":"string","maxLength":200000}},"required":["agentId","issueId"],"additionalProperties":false},"commands":[[{"literal":"learning"},{"literal":"issue-jobs"},{"field":"agentId","kind":"value"},{"field":"issueId","kind":"value"}]]}
     safety: read
-    mcp: lh_get_issue_jobs
+    mcp: null
     cli: beam learning issue-jobs <agentId> <issueId>
     status: ready
   learning.job-activity:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"threadId":{"type":"string","maxLength":200000}},"required":["agentId","threadId"],"additionalProperties":false},"commands":[[{"literal":"learning"},{"literal":"job-activity"},{"field":"agentId","kind":"value"},{"field":"threadId","kind":"value"}]]}
     safety: read
-    mcp: lh_get_job_activity
+    mcp: null
     cli: beam learning job-activity <agentId> <threadId>
     status: ready
     notes: "What a job did, step by step; use it to explain a failed or slow job."
   learning.trend:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"startDate":{"type":"string","maxLength":200000},"endDate":{"type":"string","maxLength":200000}},"required":["agentId"],"additionalProperties":false},"commands":[[{"literal":"learning"},{"literal":"trend"},{"field":"agentId","kind":"value"},{"field":"startDate","kind":"value","optional":true},{"field":"endDate","kind":"value","optional":true}]]}
     safety: read
-    mcp: lh_get_accuracy_trend
+    mcp: null
     cli: beam learning trend <agentId> [startDate endDate]
     status: ready
     notes: "The default answer to 'how accurate is it?'."
   learning.tools:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"startDate":{"type":"string","maxLength":200000},"endDate":{"type":"string","maxLength":200000},"nodesFilter":{"type":"string","maxLength":200000}},"required":["agentId","startDate","endDate"],"additionalProperties":false},"commands":[[{"literal":"learning"},{"literal":"tools"},{"field":"agentId","kind":"value"},{"field":"startDate","kind":"value"},{"field":"endDate","kind":"value"},{"field":"nodesFilter","kind":"value","optional":true}]]}
     safety: read
-    mcp: lh_get_learning_tools
+    mcp: null
     cli: beam learning tools <agentId> <startDate> <endDate> [nodesFilter]
     status: ready
   learning.tool:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"toolFunctionName":{"type":"string","maxLength":200000},"startDate":{"type":"string","maxLength":200000},"endDate":{"type":"string","maxLength":200000},"nodesFilter":{"type":"string","maxLength":200000}},"required":["agentId","toolFunctionName","startDate","endDate"],"additionalProperties":false},"commands":[[{"literal":"learning"},{"literal":"tool"},{"field":"agentId","kind":"value"},{"field":"toolFunctionName","kind":"value"},{"field":"startDate","kind":"value"},{"field":"endDate","kind":"value"},{"field":"nodesFilter","kind":"value","optional":true}]]}
     safety: read
-    mcp: lh_get_tool_detail
+    mcp: null
     cli: beam learning tool <agentId> <toolFunctionName> <startDate> <endDate> [nodesFilter]
     status: ready
   learning.config:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000}},"required":["agentId"],"additionalProperties":false},"commands":[[{"literal":"learning"},{"literal":"config"},{"field":"agentId","kind":"value"}]]}
     safety: read
-    mcp: lh_get_tuner_config
+    mcp: null
     cli: beam learning config <agentId>
     status: ready
   learning.set-config:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"payloadFile":{"type":["object","array"],"description":"JSON payload staged by the host into a private file"}},"required":["agentId","payloadFile"],"additionalProperties":false},"commands":[[{"literal":"learning"},{"literal":"set-config"},{"field":"agentId","kind":"value"},{"field":"payloadFile","kind":"json-file"},{"literal":"--confirm"},{"field":"agentId","kind":"value"}]]}
     safety: reversible-write
     confirmation: always-two-turn
-    mcp: lh_set_tuner_config
+    mcp: null
     cli: beam learning set-config <agentId> <payloadFile> --confirm <agentId>
     postRead: learning.config
     status: ready
@@ -974,13 +974,13 @@ operations:
   learning.submit-feedback:
     execution: {"inputSchema":{"type":"object","properties":{"payloadFile":{"type":["object","array"],"description":"JSON payload staged by the host into a private file"}},"required":["payloadFile"],"additionalProperties":false},"commands":[[{"literal":"learning"},{"literal":"submit-feedback"},{"field":"payloadFile","kind":"json-file"}]]}
     safety: additive-write
-    mcp: lh_submit_feedback
+    mcp: null
     cli: beam learning submit-feedback <payloadFile>
     status: ready
   learning.submit-task-feedback:
     execution: {"inputSchema":{"type":"object","properties":{"payloadFile":{"type":["object","array"],"description":"JSON payload staged by the host into a private file"}},"required":["payloadFile"],"additionalProperties":false},"commands":[[{"literal":"learning"},{"literal":"submit-task-feedback"},{"field":"payloadFile","kind":"json-file"}]]}
     safety: additive-write
-    mcp: lh_submit_task_feedback
+    mcp: null
     cli: beam learning submit-task-feedback <payloadFile>
     status: ready
     notes: "May return isAmbiguous true; if so, say which steps it could apply to."
@@ -988,7 +988,7 @@ operations:
     execution: {"inputSchema":{"type":"object","properties":{"payloadFile":{"type":["object","array"],"description":"JSON payload staged by the host into a private file"}},"required":["payloadFile"],"additionalProperties":false},"commands":[[{"literal":"learning"},{"literal":"merge"},{"field":"payloadFile","kind":"json-file"},{"literal":"--confirm"},{"literal":"merge"}]]}
     safety: destructive-write
     confirmation: always-two-turn
-    mcp: lh_merge_issues
+    mcp: null
     cli: beam learning merge <payloadFile> --confirm merge
     status: ready
     notes: "Only issues on the same tool can be merged."
@@ -996,7 +996,7 @@ operations:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"issueId":{"type":"string","maxLength":200000}},"required":["agentId","issueId"],"additionalProperties":false},"commands":[[{"literal":"learning"},{"literal":"optimize"},{"field":"agentId","kind":"value"},{"field":"issueId","kind":"value"},{"literal":"--confirm"},{"field":"issueId","kind":"value"}]]}
     safety: external-effect
     confirmation: always
-    mcp: optimizeTool
+    mcp: null
     cli: beam learning optimize <agentId> <issueId> --confirm <issueId>
     status: ready
     notes: "Costs credits. Needs workspaceId and userId (from user.current)."
@@ -1004,14 +1004,14 @@ operations:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000},"issueId":{"type":"string","maxLength":200000}},"required":["agentId","issueId"],"additionalProperties":false},"commands":[[{"literal":"learning"},{"literal":"discard"},{"field":"agentId","kind":"value"},{"field":"issueId","kind":"value"},{"literal":"--confirm"},{"field":"issueId","kind":"value"}]]}
     safety: destructive-write
     confirmation: always-two-turn
-    mcp: lh_discard_issue
+    mcp: null
     cli: beam learning discard <agentId> <issueId> --confirm <issueId>
     status: ready
     notes: "Archives the feedback and closes the issue. Needs workspaceId and userId (from user.current)."
   learning.job:
     execution: {"inputSchema":{"type":"object","properties":{"threadId":{"type":"string","maxLength":200000}},"required":["threadId"],"additionalProperties":false},"commands":[[{"literal":"learning"},{"literal":"job"},{"field":"threadId","kind":"value"}]]}
     safety: read
-    mcp: getToolOptimizationStatus
+    mcp: null
     cli: beam learning job <threadId>
     status: ready
     notes: "Always report the job status, and scoreChange when completed."
@@ -1019,7 +1019,7 @@ operations:
     execution: {"inputSchema":{"type":"object","properties":{"threadId":{"type":"string","maxLength":200000}},"required":["threadId"],"additionalProperties":false},"commands":[[{"literal":"learning"},{"literal":"approve-job"},{"field":"threadId","kind":"value"},{"literal":"--confirm"},{"field":"threadId","kind":"value"}]]}
     safety: external-effect
     confirmation: always-two-turn
-    mcp: lh_approve_job
+    mcp: null
     cli: beam learning approve-job <threadId> --confirm <threadId>
     postRead: learning.job
     status: ready
@@ -1028,7 +1028,7 @@ operations:
     execution: {"inputSchema":{"type":"object","properties":{"threadId":{"type":"string","maxLength":200000},"enabled":{"type":"string","maxLength":200000,"enum":["true","false"]}},"required":["threadId","enabled"],"additionalProperties":false},"commands":[[{"literal":"learning"},{"literal":"reject-job"},{"field":"threadId","kind":"value"},{"literal":"--keep-feedbacks"},{"field":"enabled","kind":"value"},{"literal":"--confirm"},{"field":"threadId","kind":"value"}]]}
     safety: destructive-write
     confirmation: always-two-turn
-    mcp: lh_reject_job
+    mcp: null
     cli: beam learning reject-job <threadId> --keep-feedbacks <true|false> --confirm <threadId>
     postRead: learning.job
     status: ready
@@ -1037,7 +1037,7 @@ operations:
     execution: {"inputSchema":{"type":"object","properties":{"threadId":{"type":"string","maxLength":200000},"text":{"type":"string","maxLength":200000}},"required":["threadId","text"],"additionalProperties":false},"commands":[[{"literal":"learning"},{"literal":"reoptimize-job"},{"field":"threadId","kind":"value"},{"literal":"--feedback"},{"field":"text","kind":"value"},{"literal":"--confirm"},{"field":"threadId","kind":"value"}]]}
     safety: external-effect
     confirmation: always-two-turn
-    mcp: lh_reoptimize_job
+    mcp: null
     cli: beam learning reoptimize-job <threadId> --feedback <text> --confirm <threadId>
     postRead: learning.job
     status: ready
@@ -1046,7 +1046,7 @@ operations:
     execution: {"inputSchema":{"type":"object","properties":{"threadId":{"type":"string","maxLength":200000}},"required":["threadId"],"additionalProperties":false},"commands":[[{"literal":"learning"},{"literal":"cancel-job"},{"field":"threadId","kind":"value"},{"literal":"--confirm"},{"field":"threadId","kind":"value"}]]}
     safety: destructive-write
     confirmation: always-two-turn
-    mcp: lh_cancel_job
+    mcp: null
     cli: beam learning cancel-job <threadId> --confirm <threadId>
     postRead: learning.job
     status: ready
@@ -1055,7 +1055,7 @@ operations:
     execution: {"inputSchema":{"type":"object","properties":{"threadId":{"type":"string","maxLength":200000}},"required":["threadId"],"additionalProperties":false},"commands":[[{"literal":"learning"},{"literal":"run-job"},{"field":"threadId","kind":"value"},{"literal":"--confirm"},{"field":"threadId","kind":"value"}]]}
     safety: external-effect
     confirmation: always-two-turn
-    mcp: lh_run_job
+    mcp: null
     cli: beam learning run-job <threadId> --confirm <threadId>
     postRead: learning.job
     status: ready
@@ -1064,7 +1064,7 @@ operations:
     execution: {"inputSchema":{"type":"object","properties":{"agentId":{"type":"string","maxLength":200000}},"required":["agentId"],"additionalProperties":false},"commands":[[{"literal":"learning"},{"literal":"resume"},{"field":"agentId","kind":"value"},{"literal":"--confirm"},{"field":"agentId","kind":"value"}]]}
     safety: external-effect
     confirmation: always-two-turn
-    mcp: lh_resume_on_hold_jobs
+    mcp: null
     cli: beam learning resume <agentId> --confirm <agentId>
     postRead: learning.issues
     status: ready

@@ -55,13 +55,13 @@ the CLI in Codex). Re-read with the re-check action after a change.
 | `graph.nodes` | `getAgentGraph` | `beam agent-builder get-nodes <agentId>` | no | — | Light list of node id and objective. The entry node has the objective 'Entry Node'. |
 | `graph.validate` | — | `beam agent-builder validate` | no | — | Run before the first builder read or write. Exit 3 means sign in with beam login; exit 2 means a workspace is needed; exit 5 is a network problem (suggest beam doctor). Read the JSON next field on any failure. |
 | `user.current` | `getCurrentUser` | `beam whoami` | no | — | Gives the user id that Learning Hub writes need. Never invent a user id. |
-| `view.add-column` | `view_create_column` | `beam views add-column <viewId> <payloadFile>` | no | `view.get` | Name: letters, numbers and underscore, up to 60 characters. A non-link column needs the feeding agent's node id and parameter; if they cannot be resolved with confidence, do not guess: link beam://views?viewId=<id>. |
-| `view.create` | `view_create` | `beam views create <payloadFile>` | no | — | — |
-| `view.delete` | `view_delete` | `beam views delete <viewId> --confirm <viewId>` | always | `view.list` | — |
-| `view.delete-column` | `view_delete_column` | `beam views delete-column <viewId> <columnId> --confirm <columnId>` | always | `view.get` | — |
+| `view.add-column` | — | `beam views add-column <viewId> <payloadFile>` | no | `view.get` | Name: letters, numbers and underscore, up to 60 characters. A non-link column needs the feeding agent's node id and parameter; if they cannot be resolved with confidence, do not guess: link beam://views?viewId=<id>. |
+| `view.create` | — | `beam views create <payloadFile>` | no | — | — |
+| `view.delete` | — | `beam views delete <viewId> --confirm <viewId>` | always | `view.list` | — |
+| `view.delete-column` | — | `beam views delete-column <viewId> <columnId> --confirm <columnId>` | always | `view.get` | — |
 | `view.export` | — | `beam views export <viewId>` | no | — | — |
 | `view.get` | — | `beam views get <viewId>` | no | — | Read the column schema before explaining records. |
-| `view.linked-records` | `beam_list_linked_records` | `beam views linked-records <viewId> <columnId> <numericRecordId>` | no | — | Needs the link column id and the numeric record id. |
+| `view.linked-records` | — | `beam views linked-records <viewId> <columnId> <numericRecordId>` | no | — | Needs the link column id and the numeric record id. |
 | `view.list` | — | `beam views list` | no | — | — |
 | `view.records` | — | `beam views records <viewId>` | no | — | pageSize at most 100; supports where, sort and fields. |
-| `view.update-column` | `view_update_column` | `beam views update-column <viewId> <columnId> <fullPayloadFile>` | no | `view.get` | Send the full column, keeping the required mapping fields. |
+| `view.update-column` | — | `beam views update-column <viewId> <columnId> <fullPayloadFile>` | no | `view.get` | Send the full column, keeping the required mapping fields. |

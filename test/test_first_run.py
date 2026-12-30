@@ -436,6 +436,17 @@ class DraftSetup(unittest.TestCase):
         beam.cmd_test_node(self.api, args)
         self.api.post.assert_called_once()
 
+    def test_test_node_says_so_when_beam_has_no_such_route(self):
+        self.nodes[:] = [{"id": "plain", "toolConfiguration": {"toolFunctionName": "GPTAction_Answer"}}]
+        args = argparse.Namespace(agent_id="agent", graph_id="draft", node_id="plain", params="{}")
+        for message, code in (("Cannot POST /agent-graphs/test-node", "not_supported"),
+                              ("Node not found", "api_error")):
+            self.api.post.side_effect = beam.BeamError("Beam API error", code="api_error", status=404,
+                                                       api_message=message)
+            with self.assertRaises(beam.BeamError) as err:
+                beam.cmd_test_node(self.api, args)
+            self.assertEqual(err.exception.code, code)
+
     def test_test_node_cannot_bypass_nested_tool_consent(self):
         self.bind_live()
         nested = self.nodes[0]["toolConfiguration"]
