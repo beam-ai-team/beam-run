@@ -15,7 +15,7 @@
 #   - `beam agents get <id>` (inspect one agent)
 #   - `beam agents deploy <spec> [--publish --confirm ID] [--dry-run] [--agent-id ID]`
 #     (build/update an agent from a spec via the bundled agent-builder graph builder)
-#   - `beam agents publish <graphId> --confirm <graphId>` (promote a draft graph — x-api-key)
+#   - `beam agents publish <graphId> --agent-id <agentId> --confirm <graphId>` (the builder's publish, with its checks)
 #   - `beam agents delete <id>` (remove an agent — mints a short-lived Bearer JWT
 #     from the API key via /auth/access-token, since the delete route is JWT-gated)
 #   - write-capable HTTP layer (_http_send) + api_write / api_bearer helpers
@@ -125,7 +125,7 @@ SESSION_FILE="$SESSIONS_DIR/$SESSION_ID"
 die() {
   # Categorical exit codes agents can branch on:
   # 1 internal, 2 validation, 3 auth, 5 network, 6 still running
-  msg=$(printf '%s' "$2" | sed 's/\\/\\\\/g; s/"/\\"/g')
+  msg=$(printf '%s' "$2" | tr '[:cntrl:]' ' ' | sed 's/\\/\\\\/g; s/"/\\"/g')
   printf '{"error":{"code":"%s","message":"%s"}}\n' "$1" "$msg" >&2
   exit "$3"
 }
@@ -496,9 +496,7 @@ create_workspace_for_selection() {
   selection_key="${LOGIN_KEY:-$(read_key 2>/dev/null || true)}"
   [ -n "$selection_key" ] || die "auth_missing" "no saved key is available for $ACTIVE_INSTANCE_NAME" 3
   if created="$(_http_send POST "$API_BASE/v2/workspace" "$body" -H "x-api-key: $selection_key")"; then :; else
-    rc=$?
-    [ "$rc" -eq 3 ] && die "workspace_create_forbidden" "the workspace could not be created in $ACTIVE_INSTANCE_NAME; check your permission" 2
-    die "network_error" "workspace creation result is unknown; check the instance before retrying" 5
+    wrote "$?" "creating the workspace $new_workspace_name in $ACTIVE_INSTANCE_NAME" "beam workspace list" "$created"
   fi
   SELECTED_WORKSPACE_ID="$(printf '%s' "$created" | extract_workspace_id)"
   [ -n "$SELECTED_WORKSPACE_ID" ] || die "invalid_response" "the workspace was created but Beam did not return its id" 5
@@ -597,6 +595,11 @@ _NL='
 '
 _CR="$(printf '\r')"
 
+new_temp() {
+  # A name of our own choice could be a file or link that somebody else has put there.
+  mktemp 2>/dev/null || { printf 'beam could not make a temporary file in %s. Check that the folder exists and has space.\n' "${TMPDIR:-/tmp}" >&2; return 1; }
+}
+
 beam_curl() {
   # curl with every -H value moved into a private config file, so keys never appear in `ps`.
   # A value with a line break could add curl options to that file, so it is refused.
@@ -604,7 +607,7 @@ beam_curl() {
   # it in the commands main lets through. 1 is curl's own code for an address it can't use.
   for _bc_a in "$@"; do :; done
   key_may_go_to "$_bc_a" || return 1
-  _bc_cfg="$(umask 077; mktemp 2>/dev/null || { _bc_f="${TMPDIR:-/tmp}/beam.cfg.$$"; : > "$_bc_f"; printf '%s' "$_bc_f"; })"
+  _bc_cfg="$(umask 077; new_temp)" || return 1
   trap 'rm -f "${_bc_cfg:?}"; exit 130' INT TERM HUP
   _bc_n=$#
   while [ "$_bc_n" -gt 0 ]; do
@@ -617,7 +620,8 @@ beam_curl() {
       set -- "$@" "$_bc_a"
     fi
   done
-  if curl -K "$_bc_cfg" "$@"; then _bc_rc=0; else _bc_rc=$?; fi
+  # A redirect would take the key to another address. The person's own ~/.curlrc can ask curl to follow one.
+  if curl -K "$_bc_cfg" --no-location --max-redirs 0 "$@"; then _bc_rc=0; else _bc_rc=$?; fi
   rm -f "${_bc_cfg:?}"; trap - INT TERM HUP
   return "$_bc_rc"
 }
@@ -638,7 +642,45 @@ stays_in_api() {
   esac
 }
 
-# Returns: 0 ok (body on stdout) - 3 auth - 5 network/other. Bounded retry+backoff.
+from_api() {
+  # $1 = file with an answer. Beam's API sends JSON or nothing. A proxy or a sign-in page sends something else, also with 200.
+  [ "${ANY_ANSWER:-}" != 1 ] || return 0
+  case "$(head -c 200 "$1" | tr -d '[:space:]')" in ''|'{'*|'['*|'"'*|[0-9-]*|true*|false*|null*) return 0 ;; *) return 1 ;; esac
+}
+
+beam_says() {
+  # The reason in an answer that refuses something. $1 = the answer.
+  if command -v jq >/dev/null 2>&1; then said="$(printf '%s' "$1" | jq -r '(.message // .error // empty) | if type == "array" then map(tostring) | join("; ") else tostring end' 2>/dev/null)"
+  elif command -v python3 >/dev/null 2>&1; then said="$(printf '%s' "$1" | python3 -I -c 'import json,sys
+d=json.load(sys.stdin); m=d.get("message") or d.get("error") or ""
+print("; ".join(map(str,m)) if isinstance(m,list) else m)' 2>/dev/null)"
+  else said=""; fi
+  printf '%s' "${said:-$1}" | tr '[:cntrl:]' ' ' | cut -c1-300
+}
+
+wrote() {
+  # What came of a change. $1 = code of _http_send, $2 = the change, $3 = the command that shows what Beam has now, $4 = the answer.
+  # Beam can have made a change whose answer is lost, so then this never says that it wasn't made.
+  case "$1" in
+    0) return 0 ;;
+    3) die "auth_missing" "Beam did not accept the sign-in, so $2 was not done. Run beam login first" 3 ;;
+    7) die "permission_denied" "Beam refused $2 for your role or this workspace. Nothing was changed. $(beam_says "${4:-}")" 3 ;;
+    4) die "api_error" "Beam refused $2, so nothing was changed: $(beam_says "${4:-}")" 5 ;;
+    6) die "network_error" "Beam could not be reached, so $2 was not sent. Check your connection with beam doctor" 5 ;;
+    *) die "network_error" "No usable answer came back, so it is unknown if Beam did this: $2. Look first, and do not repeat the command before that: $3" 5 ;;
+  esac
+}
+
+answered() {
+  # What came of a request that only reads. $1 = code of _http_get, $2 = what it was.
+  case "$1" in
+    0) return 0 ;;
+    3) die "auth_missing" "not signed in — run beam login first" 3 ;;
+    7) die "permission_denied" "$2: Beam does not allow this for your role or this workspace" 3 ;;
+    4) die "not_found" "$2: Beam has nothing with that id in the current workspace, or refused the request" 2 ;;
+    *) die "network_error" "$2 failed (network/timeout)" 5 ;;
+  esac
+}
 
 record_managed_http_status() {
   if [ "${BEAM_MANAGED_CONTEXT:-}" = "1" ] && [ -n "${BEAM_MANAGED_HTTP_STATUS_FILE:-}" ]; then
@@ -646,11 +688,12 @@ record_managed_http_status() {
   fi
 }
 
+# Returns: 0 ok (body on stdout) - 3 auth - 4 not found - 5 network/other. Bounded retry+backoff.
 _http_get() {
   # $1 = full URL ; remaining args = extra curl args (e.g. -H "Name: value")
   url="$1"; shift
   stays_in_api "$url" || return 5
-  tmp=$(mktemp 2>/dev/null || printf '%s' "${TMPDIR:-/tmp}/beam.$$")
+  tmp=$(new_temp) || return 5
   attempt=1; max=3; delay=1
   while [ "$attempt" -le "$max" ]; do
     # Capture curl's status via an `if` so errexit stays untouched: toggling
@@ -670,7 +713,7 @@ _http_get() {
     fi
     record_managed_http_status "$code"
     case "$code" in
-      2*) cat "$tmp"; rm -f "$tmp"; return 0 ;;
+      2*) if from_api "$tmp"; then cat "$tmp"; rm -f "$tmp"; return 0; fi; rm -f "$tmp"; return 5 ;;
       401|403) rm -f "$tmp"; return 3 ;;
       404) cat "$tmp"; rm -f "$tmp"; return 4 ;;
       5*) if [ "$attempt" -lt "$max" ]; then sleep "$delay"; delay=$((delay * 2)); attempt=$((attempt + 1)); continue; fi
@@ -737,7 +780,7 @@ api_bearer_read() {
   # $1 = path. Some workspace read endpoints reject x-api-key but accept the
   # short-lived Bearer token minted from that same key. Keep this GET-only.
   path="$1"
-  tok="$(mint_bearer)" || return 3
+  tok="$(mint_bearer)" || case "$?" in 3|4|7) return 3 ;; *) return 5 ;; esac
   ws="$(read_workspace 2>/dev/null || true)"
   if [ -n "$ws" ]; then
     _http_get "$API_BASE$path" -H "Authorization: Bearer $tok" -H "current-workspace-id: $ws"
@@ -769,14 +812,31 @@ api_read() {
 }
 
 # --- write-capable HTTP (POST/PUT/PATCH/DELETE) --------------------------------
+# Every write returns: 0 ok (body on stdout), 3 key not accepted, 7 not allowed, 4 refused for another
+# reason, 6 never sent, 5 unknown: it was sent and no usable answer came back.
+sent_result() {
+  # $1 = curl's code, $2 = HTTP status, $3 = file with the answer, which this removes.
+  case "$1" in 0) ;; 1|3|5|6|7|35|60|77) rm -f "$3"; return 6 ;; *) rm -f "$3"; return 5 ;; esac
+  record_managed_http_status "$2"
+  case "$2" in
+    2*) if from_api "$3"; then sr=0; else sr=5; fi ;;
+    401) sr=3 ;;
+    403) sr=7 ;;
+    408|3*) sr=5 ;;
+    4*) sr=4 ;;
+    *) sr=5 ;;
+  esac
+  case "$sr" in 0|4|7) cat "$3" ;; esac
+  rm -f "$3"; return "$sr"
+}
+
 # Like _http_get but sends a method (+ optional JSON body). SINGLE attempt: a write
-# is not blindly retried (a 5xx may already have applied). Returns 0 ok (body on
-# stdout), 3 auth, 5 network/other.
+# is not blindly retried (a 5xx may already have applied).
 _http_send() {
   # $1 = method ; $2 = full URL ; $3 = body ('' for none) ; rest = extra curl args
   method="$1"; url="$2"; body="$3"; shift 3
-  stays_in_api "$url" || return 5
-  tmp=$(mktemp 2>/dev/null || printf '%s' "${TMPDIR:-/tmp}/beam.$$")
+  stays_in_api "$url" || return 6
+  tmp=$(new_temp) || return 6
   # As in _http_get: never toggle errexit here — it leaks to the caller.
   if [ -n "$body" ]; then
     if code=$(printf '%s' "$body" | beam_curl -sS --compressed --connect-timeout 5 --max-time 60 \
@@ -786,13 +846,7 @@ _http_send() {
     if code=$(beam_curl -sS --compressed --connect-timeout 5 --max-time 60 \
       -X "$method" -o "$tmp" -w '%{http_code}' "$@" "$url" 2>/dev/null); then cx=0; else cx=$?; fi
   fi
-  if [ "$cx" -ne 0 ]; then rm -f "$tmp"; return 5; fi
-  record_managed_http_status "$code"
-  case "$code" in
-    2*) cat "$tmp"; rm -f "$tmp"; return 0 ;;
-    401|403) rm -f "$tmp"; return 3 ;;
-    *) rm -f "$tmp"; return 5 ;;
-  esac
+  sent_result "$cx" "$code" "$tmp"
 }
 
 api_write() {
@@ -822,23 +876,18 @@ api_upload() {
   # $1 path, $2 multipart field name, $3 local file. Single attempt: uploads are writes.
   warn_if_loopback_was_ignored
   path="$1"; field="$2"; file="$3"
-  stays_in_api "$API_BASE$path" || return 5
+  stays_in_api "$API_BASE$path" || return 6
   key="$(read_key)" || return 3
   ws="$(read_workspace 2>/dev/null || true)"
-  tmp="$(mktemp 2>/dev/null || printf '%s' "${TMPDIR:-/tmp}/beam.$$")"
+  tmp="$(new_temp)" || return 6
   mime="$(file -b --mime-type "$file" 2>/dev/null || printf 'application/octet-stream')"
-  if [ -n "$ws" ]; then
-    if code="$(beam_curl -sS --compressed --connect-timeout 5 --max-time 120 -X POST \
-      -H "x-api-key: $key" -H "current-workspace-id: $ws" \
-      -F "$field=@$file;type=$mime" -o "$tmp" -w '%{http_code}' "$API_BASE$path" 2>/dev/null)"; then cx=0; else cx=$?; fi
-  else
-    if code="$(beam_curl -sS --compressed --connect-timeout 5 --max-time 120 -X POST \
-      -H "x-api-key: $key" -F "$field=@$file;type=$mime" \
-      -o "$tmp" -w '%{http_code}' "$API_BASE$path" 2>/dev/null)"; then cx=0; else cx=$?; fi
-  fi
-  if [ "$cx" -ne 0 ]; then rm -f "$tmp"; return 5; fi
-  record_managed_http_status "$code"
-  case "$code" in 2*) cat "$tmp"; rm -f "$tmp"; return 0 ;; 401|403) rm -f "$tmp"; return 3 ;; *) rm -f "$tmp"; return 5 ;; esac
+  # Without the quotes curl reads a ; or , in the name as the end of it, and would send another file.
+  part="$field=@\"$(printf '%s' "$file" | sed 's/\\/\\\\/g; s/"/\\"/g')\";type=$mime"
+  set -- -H "x-api-key: $key"
+  [ -z "$ws" ] || set -- "$@" -H "current-workspace-id: $ws"
+  if code="$(beam_curl -sS --compressed --connect-timeout 5 --max-time 120 -X POST "$@" \
+    -F "$part" -o "$tmp" -w '%{http_code}' "$API_BASE$path" 2>/dev/null)"; then cx=0; else cx=$?; fi
+  sent_result "$cx" "$code" "$tmp"
 }
 
 extract_id_token() {
@@ -875,7 +924,8 @@ mint_bearer() {
 api_bearer() {
   # $1 = method ; $2 = path ; $3 = body ('' for none). Uses a minted Bearer JWT.
   method="$1"; path="$2"; body="${3:-}"
-  tok="$(mint_bearer)" || return 3
+  # Without a token nothing is sent, whatever the reason.
+  tok="$(mint_bearer)" || case "$?" in 3|4|7) return 3 ;; *) return 6 ;; esac
   ws="$(read_workspace 2>/dev/null || true)"
   if [ -n "$ws" ]; then
     _http_send "$method" "$API_BASE$path" "$body" -H "Authorization: Bearer $tok" -H "current-workspace-id: $ws"
@@ -1150,7 +1200,8 @@ Usage:
   beam agents get <id>       inspect one agent
   beam agents deploy <spec>  build/update an agent from a spec (draft). To go live: --publish --confirm <agentId>,
                               or --publish --confirm publish for a new agent
-  beam agents publish <gid> --confirm <gid>  publish a draft graph (graphId from deploy output)
+  beam agents publish <graphId> --agent-id <agentId> --confirm <graphId>
+                              make a draft live (both ids come from deploy output)
   beam agents delete <id> --confirm <id>
                               delete an agent (irreversible; requires exact confirmation)
   beam tasks test <id> <q> [--confirm-live <token>]
@@ -1397,7 +1448,7 @@ login_probe() {
   # anything else is a network problem, said plainly.
   [ -n "$DETECTED_APP_URL" ] || return 1
   command -v python3 >/dev/null 2>&1 || return 1
-  probe_tmp="$(mktemp 2>/dev/null || printf '%s' "${TMPDIR:-/tmp}/beam.$$")"
+  probe_tmp="$(new_temp)" || exit 1
   if probe_code="$(beam_curl -sS --connect-timeout 5 --max-time 5 -o "$probe_tmp" -w '%{http_code}' "$DETECTED_APP_URL/api/cli/authorize" 2>/dev/null)"; then :; else probe_code=000; fi
   probe="$(cat "$probe_tmp")"; rm -f "${probe_tmp:?}"
   case "$probe_code" in
@@ -1508,7 +1559,7 @@ login_collect() {
   DETECTED_MCP_URL="$(file_value "$pending" MCP_URL)"; replace="$(file_value "$pending" REPLACE)"
   workspace_hint="$(file_value "$pending" WORKSPACE_HINT 2>/dev/null || true)"
   body="$(printf '{"code":"%s","code_verifier":"%s","redirect_uri":"%s","client_name":%s}' "$code" "$(file_value "$pending" VERIFIER)" "$(file_value "$pending" REDIRECT_URI)" "$(json_quote "$(connect_client_name)")")"
-  tmp="$(mktemp 2>/dev/null || printf '%s' "${TMPDIR:-/tmp}/beam.$$")"
+  tmp="$(new_temp)" || exit 1
   if http_code="$(printf '%s' "$body" | beam_curl -sS --connect-timeout 5 --max-time 30 -X POST -H "Content-Type: application/json" --data-binary @- -o "$tmp" -w '%{http_code}' "$DETECTED_API_URL/auth/cli/token" 2>/dev/null)"; then :; else http_code=000; fi
   token_body="$(cat "$tmp")"; rm -f "$tmp"
   case "$http_code" in
@@ -1545,8 +1596,9 @@ revoke_key() {
   # $1 = API origin, $2 = key. A key that is already gone counts as done.
   REVOKED=0
   if _http_send POST "$1/auth/cli/revoke" "" -H "x-api-key: $2" >/dev/null; then rc=0; else rc=$?; fi
+  # 401 = Beam doesn't know the key any more. Any other refusal leaves it working.
   if [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ]; then REVOKED=1
-  else printf "Beam could not be reached, so the key was removed only on this computer. Delete the key named 'Beam Run · …' under API keys in Beam.\n" >&2; fi
+  else printf "Beam did not confirm that it deleted the key, so it is gone only from this computer and may still work. Delete the key named 'Beam Run · …' under API keys in Beam.\n" >&2; fi
 }
 
 cmd_logout() {
@@ -1577,7 +1629,7 @@ cmd_whoami() {
   esac
   set +e; resp="$(api_read /v2/user/me)"; rc=$?; set -e
   if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in or key rejected — run: beam login" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "could not reach $API_BASE (network/timeout)" 5; fi
+  answered "$rc" "your Beam profile"
   ws="$(read_workspace 2>/dev/null || true)"
   if [ "$raw" = true ]; then
     printf '%s\n' "$resp"
@@ -1615,7 +1667,7 @@ cmd_workspace() {
     query="${2:-}"
     set +e; resp="$(api_read /v2/user/me)"; rc=$?; set -e
     if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in or key rejected — run: beam login" 3; fi
-    if [ "$rc" -eq 5 ]; then die "network_error" "could not reach $API_BASE (network/timeout)" 5; fi
+    answered "$rc" "your Beam profile"
     all="$(printf '%s' "$resp" | workspaces_tsv)"
     total=0; [ -n "$all" ] && total=$(printf '%s\n' "$all" | grep -c .)
     if [ -n "$query" ]; then
@@ -1684,8 +1736,7 @@ cmd_workspace_create() {
   body="$body}"
 
   set +e; resp="$(api_unscoped_write POST /v2/workspace "$body")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in or key rejected — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "workspace creation may have succeeded. Check with beam workspace list <name> before trying again." 5; fi
+  wrote "$rc" "creating the workspace" "beam workspace list" "$resp"
   printf '%s\n' "$resp"
 }
 
@@ -1693,8 +1744,7 @@ cmd_agents_list() {
   if ! read_workspace >/dev/null 2>&1; then die "workspace_required" "no workspace is checked out. Run: beam checkout <instance> <workspace>" 2; fi
   # NOTE: capped at pageSize=50 (no pagination yet — deferred, see specs).
   set +e; resp="$(api_read '/agent?pageNum=1&pageSize=50')"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "agents list failed (network/timeout)" 5; fi
+  answered "$rc" "agents list"
   printf '%s\n' "$resp"
   if printf '%s' "$resp" | json_collection_empty; then
     ws="$(read_workspace 2>/dev/null || true)"
@@ -1706,21 +1756,19 @@ cmd_agents_get() {
   id="${1:-}"
   [ -n "$id" ] || die "validation_error" "usage: beam agents get <agentId>" 2
   set +e; resp="$(api_read "/agent/$id")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
   if [ "$rc" -eq 4 ]; then
     ws="$(read_workspace 2>/dev/null || true)"
     die "agent_not_found" "agent $id was not found in workspace $ws. To check another workspace, start a new session." 2
   fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "agents get failed (network/timeout)" 5; fi
+  answered "$rc" "agent lookup"
   printf '%s\n' "$resp"
 }
 
 cmd_agents_related_get() {
   label="$1"; path="$2"; require_workspace
   set +e; resp="$(api_read "$path")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
   if [ "$rc" -eq 4 ]; then die "not_found" "$label was not found in the current workspace" 2; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "$label lookup failed" 5; fi
+  answered "$rc" "$label lookup"
   printf '%s\n' "$resp"
 }
 
@@ -1731,8 +1779,7 @@ cmd_agents_remove_tools() {
   [ "$confirm" = "$agent_id" ] || die "confirmation_required" "inspect the enabled tools and obtain explicit approval, then repeat the agent id with --confirm $agent_id" 2
   body="$(read_payload_file "$file")"; require_workspace
   set +e; resp="$(api_write DELETE '/agent-chat-tools/bulk-delete' "$body")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "tool removal result is ambiguous; re-read agent tools" 5; fi
+  wrote "$rc" "removing tools from agent $agent_id" "beam agents tools $agent_id" "$resp"
   printf '%s\n' "$resp"
 }
 
@@ -1741,8 +1788,7 @@ cmd_agents_external_files_add() {
   if [ -z "$agent_id" ] || [ -z "$file" ]; then die "validation_error" "usage: beam agents external-files-add <agentId> <payloadFile>" 2; fi
   body="$(read_payload_file "$file")"; require_workspace
   set +e; resp="$(api_write POST "/agent/$agent_id/context/integrations/external-file-url" "$body")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "external file upload result is ambiguous; re-read context files" 5; fi
+  wrote "$rc" "adding files to agent $agent_id" "beam agents files $agent_id" "$resp"
   printf '%s\n' "$resp"
 }
 
@@ -1752,8 +1798,7 @@ cmd_agents_context_file_delete() {
   shift 2; while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift; [ $# -eq 0 ] || shift ;; *) die "validation_error" "unknown flag for context file deletion: $1" 2 ;; esac; done
   [ "$confirm" = "$file_key" ] || die "confirmation_required" "obtain explicit approval, then repeat the file key with --confirm $file_key" 2
   require_workspace; set +e; resp="$(api_write DELETE "/context/agent/$agent_id/file/$file_key" '')"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "file deletion result is ambiguous; re-read context files" 5; fi
+  wrote "$rc" "deleting the file $file_key of agent $agent_id" "beam agents files $agent_id" "$resp"
   printf '%s\n' "$resp"
 }
 
@@ -1764,8 +1809,7 @@ cmd_agents_external_files_delete() {
   [ "$confirm" = "$agent_id" ] || die "confirmation_required" "obtain explicit approval, then repeat the agent id with --confirm $agent_id" 2
   body="$(read_payload_file "$file")"; require_workspace
   set +e; resp="$(api_write DELETE "/agent/$agent_id/context/integrations/external-file-url" "$body")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "external file deletion result is ambiguous; re-read context files" 5; fi
+  wrote "$rc" "deleting files of agent $agent_id" "beam agents files $agent_id" "$resp"
   printf '%s\n' "$resp"
 }
 
@@ -1774,8 +1818,7 @@ cmd_agents_change_file_agent() {
   if [ -z "$agent_id" ] || [ -z "$file" ]; then die "validation_error" "usage: beam agents change-file-agent <agentId> <payloadFile>" 2; fi
   body="$(read_payload_file "$file")"; require_workspace
   set +e; resp="$(api_write PATCH "/context/agent/$agent_id/file/change-agent" "$body")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "file reassignment result is ambiguous; inspect both agents" 5; fi
+  wrote "$rc" "moving files of agent $agent_id" "beam agents files $agent_id, and the same for the other agent" "$resp"
   printf '%s\n' "$resp"
 }
 
@@ -1783,16 +1826,14 @@ cmd_agents_upload_file() {
   agent_id="${1:-}"; file="${2:-}"
   if [ -z "$agent_id" ] || [ ! -f "$file" ]; then die "validation_error" "usage: beam agents upload-file <agentId> <localFile>" 2; fi
   require_workspace; set +e; resp="$(api_upload "/context/agent/$agent_id/file" contextFile "$file")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "context upload result is ambiguous; re-read context files before retrying" 5; fi
+  wrote "$rc" "uploading the file to agent $agent_id" "beam agents files $agent_id" "$resp"
   printf '%s\n' "$resp"
 }
 
 cmd_agents_transcribe() {
   file="${1:-}"; [ -f "$file" ] || die "validation_error" "usage: beam agents transcribe <localAudioFile>" 2
   require_workspace; set +e; resp="$(api_upload '/agent/transcribe-audio' audioFile "$file")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "audio transcription failed" 5; fi
+  answered "$rc" "audio transcription"
   printf '%s\n' "$resp"
 }
 
@@ -1843,25 +1884,6 @@ cmd_agent_builder() {
   exec python3 -I "$builder" "$@"
 }
 
-cmd_agents_publish() {
-  gid="${1:-}"
-  case "$gid" in
-    -h|--help)
-      printf 'Usage: beam agents publish <graphId> --confirm <graphId>\n'
-      printf 'This makes the draft live. Obtain explicit user approval first. The graphId comes from deploy output.\n'
-      return 0 ;;
-  esac
-  [ -n "$gid" ] || die "validation_error" "usage: beam agents publish <graphId> --confirm <graphId>  (graphId comes from deploy output)" 2
-  case "$gid" in *[!A-Za-z0-9_-]*) die "validation_error" "that is not a graph id" 2 ;; esac
-  shift; confirm=""
-  while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift; [ $# -eq 0 ] || shift ;; *) die "validation_error" "unknown flag for publishing: $1" 2 ;; esac; done
-  [ "$confirm" = "$gid" ] || die "confirmation_required" "publishing makes this draft live. Obtain explicit user approval, then repeat the graph id with --confirm $gid" 2
-  set +e; resp="$(api_write PATCH "/agent-graphs/$gid/publish" '')"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "publish failed (network/timeout) — graph NOT published" 5; fi
-  printf '{"ok":true,"published":"%s"}\n' "$gid"
-}
-
 cmd_agents_delete() {
   id="${1:-}"
   case "$id" in
@@ -1887,8 +1909,7 @@ cmd_agents_delete() {
   [ "$confirm" = "$id" ] || die "confirmation_required" "refusing to delete $id — first inspect the agent, obtain explicit user approval, then run: beam agents delete $id --confirm $id" 2
   # DELETE /agent/{id} is JWT-gated; mint a Bearer token from the API key first.
   set +e; resp="$(api_bearer DELETE "/agent/$id" '')"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "delete auth failed (JWT exchange rejected) — run beam login again" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "delete failed (network/timeout) — agent NOT deleted" 5; fi
+  wrote "$rc" "deleting agent $id" "beam agents get $id" "$resp"
   printf '{"ok":true,"deleted":"%s"}\n' "$id"
 }
 
@@ -1965,16 +1986,15 @@ cmd_tasks_list() {
   [ -z "$end_date" ] || path="$path&endDate=$end_date"
   [ -z "$grouping" ] || path="$path&grouping=$grouping"
   set +e; resp="$(api_read "$path")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "task list failed (network/timeout)" 5; fi
+  answered "$rc" "task list"
   printf '%s\n' "$resp"
 }
 
 cmd_tasks_statuses() {
   agent_ids="${1:-}"; require_workspace; path='/agent-tasks/statuses'; [ -z "$agent_ids" ] || path="$path?agentIds=$agent_ids"
   set +e; resp="$(api_read "$path")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "task status lookup failed" 5; fi; printf '%s\n' "$resp"
+  answered "$rc" "task status lookup"
+  printf '%s\n' "$resp"
 }
 
 cmd_tasks_agents() { cmd_agents_related_get "task agent list" '/agent-tasks/agents'; }
@@ -2017,8 +2037,7 @@ cmd_tasks_create() {
     die "validation_error" "--confirm-live is only for a draft test" 2
   fi
   set +e; resp="$(api_write POST "/agent-tasks" "$body")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "task could not be created; reconcile with beam tasks list before retrying" 5; fi
+  wrote "$rc" "starting a task of agent $agent_id" "beam tasks list --agent-id $agent_id" "$resp"
   printf '%s\n' "$resp"
 }
 
@@ -2054,8 +2073,7 @@ cmd_tasks_retry() {
     body="{\"taskId\":$tid_json,\"taskNodeId\":$node_json,\"taskNodeFeedbackAsText\":$feedback_json}"
   fi
   set +e; resp="$(api_write POST "/agent-tasks/retry" "$body")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "task retry response was not confirmed; inspect the task before retrying again" 5; fi
+  wrote "$rc" "starting task $task_id again" "beam tasks get $task_id" "$resp"
   printf '%s\n' "$resp"
 }
 
@@ -2075,8 +2093,7 @@ cmd_tasks_approve() {
   tid_json="$(json_quote "$task_id")"; node_json="$(json_quote "$task_node_id")"
   body="{\"taskNodeId\":$node_json,\"consent\":true,\"taskId\":$tid_json}"
   set +e; resp="$(api_write POST "/agent-tasks/execution/$task_id/user-consent" "$body")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "consent result is ambiguous; inspect the task before acting again" 5; fi
+  wrote "$rc" "approving step $task_node_id of task $task_id" "beam tasks get $task_id" "$resp"
   printf '%s\n' "$resp"
 }
 
@@ -2098,8 +2115,7 @@ cmd_tasks_reject() {
   if [ -n "$reason" ]; then feedback_json="$(json_quote "$reason")"; feedback="[$feedback_json]"; else feedback="[]"; fi
   body="{\"taskNodeId\":$node_json,\"taskId\":$tid_json,\"userFeedback\":$feedback}"
   set +e; resp="$(api_write POST "/agent-tasks/execution/$task_id/rejection" "$body")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "rejection result is ambiguous; inspect the task before acting again" 5; fi
+  wrote "$rc" "rejecting step $task_node_id of task $task_id" "beam tasks get $task_id" "$resp"
   printf '%s\n' "$resp"
 }
 
@@ -2118,8 +2134,7 @@ cmd_tasks_abort() {
   require_workspace
   reason_json="$(json_quote "$reason")"; body="{\"reason\":$reason_json}"
   set +e; resp="$(api_write POST "/agent-tasks/$task_id/abort" "$body")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "abort result is ambiguous; inspect the task before acting again" 5; fi
+  wrote "$rc" "stopping task $task_id" "beam tasks get $task_id" "$resp"
   printf '%s\n' "$resp"
 }
 
@@ -2136,8 +2151,7 @@ cmd_tasks_delete() {
   [ "$confirm" = "$task_id" ] || die "confirmation_required" "task deletion is irreversible. Obtain explicit user approval, then run with --confirm $task_id" 2
   require_workspace
   set +e; resp="$(api_write DELETE "/agent-tasks/$task_id" '')"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "delete result is ambiguous; inspect the task list before acting again" 5; fi
+  wrote "$rc" "deleting task $task_id" "beam tasks get $task_id" "$resp"
   if [ -n "$resp" ]; then printf '%s\n' "$resp"; else printf '{"ok":true,"deleted":"%s"}\n' "$task_id"; fi
 }
 
@@ -2149,8 +2163,7 @@ cmd_tasks_rate() {
   rating_json="$(json_quote "$rating")"; body="{\"rating\":$rating_json}"
   if [ -n "$feedback" ]; then feedback_json="$(json_quote "$feedback")"; body="{\"rating\":$rating_json,\"userFeedback\":$feedback_json}"; fi
   set +e; resp="$(api_write PATCH "/agent-tasks/execution/$task_id/output-rating" "$body")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "task rating could not be confirmed" 5; fi
+  wrote "$rc" "rating task $task_id" "beam tasks get $task_id" "$resp"
   printf '%s\n' "$resp"
 }
 
@@ -2160,25 +2173,24 @@ cmd_tasks_cancel_wait() {
   shift 2; while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift; [ $# -eq 0 ] || shift ;; *) die "validation_error" "unknown flag for cancel-wait: $1" 2 ;; esac; done
   [ "$confirm" = "$task_node_id" ] || die "confirmation_required" "obtain explicit approval, then repeat the waiting node id with --confirm $task_node_id" 2
   require_workspace; set +e; resp="$(api_write POST "/agent-tasks/$task_node_id/cancel-wait?agentId=$agent_id" '')"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "cancel-wait result is ambiguous; inspect the task" 5; fi; printf '%s\n' "$resp"
+  wrote "$rc" "ending the wait of step $task_node_id" "beam tasks list --agent-id $agent_id" "$resp"
+  printf '%s\n' "$resp"
 }
 
 cmd_tasks_update_tool() {
   tool_name="${1:-}"; file="${2:-}"
   if [ -z "$tool_name" ] || [ -z "$file" ]; then die "validation_error" "usage: beam tasks update-tool <toolFunctionName> <payloadFile>" 2; fi
   body="$(read_payload_file "$file")"; require_workspace; set +e; resp="$(api_write PATCH "/tool/$tool_name" "$body")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "tool update could not be confirmed" 5; fi; printf '%s\n' "$resp"
+  wrote "$rc" "changing the tool $tool_name" "beam agents tools <agentId>" "$resp"
+  printf '%s\n' "$resp"
 }
 
 cmd_tasks_get() {
   task_id="${1:-}"
   [ -n "$task_id" ] || die "validation_error" "usage: beam tasks get <taskId>" 2
   set +e; resp="$(api_read "/agent-tasks/$task_id")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
   if [ "$rc" -eq 4 ]; then die "task_not_found" "task $task_id was not found in the current workspace" 2; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "task lookup failed" 5; fi
+  answered "$rc" "task lookup"
   printf '%s\n' "$resp"
 }
 
@@ -2233,9 +2245,8 @@ cmd_tasks_wait() {
   waited=0
   while :; do
     set +e; resp="$(api_read "/agent-tasks/$task_id")"; rc=$?; set -e
-    if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
     if [ "$rc" -eq 4 ]; then die "task_not_found" "task $task_id was not found in the current workspace" 2; fi
-    if [ "$rc" -eq 5 ]; then die "network_error" "task lookup failed" 5; fi
+    answered "$rc" "task lookup"
     case "$(printf '%s' "$resp" | task_status)" in
       QUEUED|IN_PROGRESS|'') ;;
       *) printf '%s\n' "$resp"; return 0 ;;
@@ -2257,9 +2268,8 @@ cmd_tasks_submit_input() {
   # only a fallback for steps that ask no question text.
   require_workspace
   set +e; task_json="$(api_read "/agent-tasks/$task_id")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
   if [ "$rc" -eq 4 ]; then die "task_not_found" "task $task_id was not found in the current workspace" 2; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "task lookup failed" 5; fi
+  answered "$rc" "task lookup"
   question="$(printf '%s' "$task_json" | task_input_question "$task_node_id" "$parameter")"
   task_node_json="$(json_quote "$task_node_id")"
   parameter_json="$(json_quote "$parameter")"
@@ -2267,9 +2277,7 @@ cmd_tasks_submit_input() {
   answer_json="$(json_quote "$answer")"
   body="{\"taskNodeId\":$task_node_json,\"userInputs\":[{\"question\":$question_json,\"answer\":$answer_json,\"parameter\":$parameter_json}]}"
   set +e; resp="$(api_write PATCH "/agent-tasks/execution/$task_id/user-input" "$body")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 4 ]; then die "task_not_found" "task $task_id was not found in the current workspace" 2; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "task input could not be submitted" 5; fi
+  wrote "$rc" "answering step $task_node_id of task $task_id" "beam tasks get $task_id" "$resp"
   printf '%s\n' "$resp"
 }
 
@@ -2303,8 +2311,7 @@ cmd_inbox_list() {
   path="/agent-task-notification?type=$type&sortBy=createdAt&sortOrder=desc&pageNum=$page&pageSize=$page_size"
   [ -z "$agent_id" ] || path="$path&agentId=$agent_id"
   set +e; resp="$(api_bearer GET "$path" '')"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "inbox authentication failed — run beam login again" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "inbox list failed" 5; fi
+  answered "$rc" "inbox list"
   trace_read_transport "$path" "bearer-direct"
   printf '%s\n' "$resp"
 }
@@ -2312,8 +2319,7 @@ cmd_inbox_list() {
 cmd_inbox_unread_count() {
   require_workspace
   set +e; resp="$(api_bearer GET "/agent-task-notification/unread-counts" '')"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "inbox authentication failed — run beam login again" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "inbox unread count failed" 5; fi
+  answered "$rc" "inbox unread count"
   trace_read_transport "/agent-task-notification/unread-counts" "bearer-direct"
   printf '%s\n' "$resp"
 }
@@ -2323,8 +2329,7 @@ cmd_inbox_mark_read() {
   safe_query_value "$id" || die "validation_error" "invalid notification id" 2
   require_workspace
   set +e; resp="$(api_bearer PATCH "/agent-task-notification/mark-as-read?id=$id" '')"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "inbox authentication failed — run beam login again" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "notification could not be marked read" 5; fi
+  wrote "$rc" "marking notification $id as read" "beam inbox list" "$resp"
   printf '%s\n' "$resp"
 }
 
@@ -2336,32 +2341,28 @@ cmd_inbox_delete() {
   safe_query_value "$id" || die "validation_error" "invalid notification id" 2
   require_workspace
   set +e; resp="$(api_bearer DELETE "/agent-task-notification/mark-as-delete?id=$id" '')"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "inbox authentication failed — run beam login again" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "notification delete result is ambiguous; inspect the inbox before retrying" 5; fi
+  wrote "$rc" "deleting notification $id" "beam inbox list" "$resp"
   printf '%s\n' "$resp"
 }
 
 cmd_integrations_list() {
   require_workspace
   set +e; resp="$(api_read '/integration?pageNum=1&pageSize=50')"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "integration catalog lookup failed" 5; fi
+  answered "$rc" "integration catalog lookup"
   printf '%s\n' "$resp"
 }
 
 cmd_integrations_categories() {
   require_workspace
   set +e; resp="$(api_read '/integration/categories')"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "integration category lookup failed" 5; fi
+  answered "$rc" "integration category lookup"
   printf '%s\n' "$resp"
 }
 
 cmd_integrations_connected() {
   require_workspace
   set +e; resp="$(api_read '/integration-provider/connected-integrations')"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "connected integration lookup failed" 5; fi
+  answered "$rc" "connected integration lookup"
   printf '%s\n' "$resp"
 }
 
@@ -2370,8 +2371,7 @@ cmd_integrations_connections() {
   safe_query_value "$id" || die "validation_error" "invalid integration id" 2
   require_workspace
   set +e; resp="$(api_read "/integration-provider/get-connections/$id")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "integration connection lookup failed" 5; fi
+  answered "$rc" "integration connection lookup"
   printf '%s\n' "$resp"
 }
 
@@ -2384,8 +2384,7 @@ cmd_integrations_is_connected() {
 cmd_integrations_payload_write() {
   method="$1"; path="$2"; file="$3"; body="$(read_payload_file "$file")"; require_workspace
   set +e; resp="$(api_write "$method" "$path" "$body")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "integration write result is ambiguous; re-read connections before retrying" 5; fi
+  wrote "$rc" "saving the connection" "beam integrations connected" "$resp"
   printf '%s\n' "$resp"
 }
 
@@ -2396,8 +2395,7 @@ cmd_integrations_remove() {
   need_ids "$id"
   id_json="$(json_quote "$id")"; body="{\"providerId\":$id_json}"; require_workspace
   set +e; resp="$(api_write DELETE '/integration-provider/remove-connection' "$body")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "connection removal result is ambiguous; re-read connections" 5; fi
+  wrote "$rc" "removing connection $id" "beam integrations connected" "$resp"
   printf '%s\n' "$resp"
 }
 
@@ -2407,8 +2405,7 @@ cmd_integrations_set_default() {
   need_ids "$provider_id" "$integration_id"
   p_json="$(json_quote "$provider_id")"; i_json="$(json_quote "$integration_id")"; body="{\"providerId\":$p_json,\"integrationId\":$i_json}"; require_workspace
   set +e; resp="$(api_write PATCH '/integration-provider/set-default' "$body")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "default connection update could not be confirmed" 5; fi
+  wrote "$rc" "making connection $provider_id the default" "beam integrations connections $integration_id" "$resp"
   printf '%s\n' "$resp"
 }
 
@@ -2417,8 +2414,7 @@ cmd_integrations_custom_remove() {
   shift; while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift; [ $# -eq 0 ] || shift ;; *) die "validation_error" "unknown flag for custom integration removal: $1" 2 ;; esac; done
   [ "$confirm" = "$id" ] || die "confirmation_required" "obtain explicit approval, then repeat the custom integration id with --confirm $id" 2
   require_workspace; set +e; resp="$(api_write DELETE "/custom-integrations/$id" '')"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "custom integration delete result is ambiguous" 5; fi
+  wrote "$rc" "removing custom integration $id" "beam integrations list" "$resp"
   printf '%s\n' "$resp"
 }
 
@@ -2427,32 +2423,28 @@ cmd_templates_list() {
   while [ $# -gt 0 ]; do case "$1" in --category-id) category="${2:-}"; shift 2 ;; --page) page="${2:-}"; shift 2 ;; --page-size) page_size="${2:-}"; shift 2 ;; *) die "validation_error" "unknown flag for beam templates list: $1" 2 ;; esac; done
   path="/agent/templates?pageNum=$page&pageSize=$page_size"; [ -z "$category" ] || path="$path&agentCategoryId=$category"
   set +e; resp="$(api_read "$path")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "template list failed" 5; fi
+  answered "$rc" "template list"
   printf '%s\n' "$resp"
 }
 
 cmd_templates_categories() {
   require_workspace
   set +e; resp="$(api_read '/agent/categories')"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "template category lookup failed" 5; fi
+  answered "$rc" "template category lookup"
   printf '%s\n' "$resp"
 }
 
 cmd_templates_get() {
   id="${1:-}"; [ -n "$id" ] || die "validation_error" "usage: beam templates get <templateId>" 2; require_workspace
   set +e; resp="$(api_read "/agent/templates/$id")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "template lookup failed" 5; fi
+  answered "$rc" "template lookup"
   printf '%s\n' "$resp"
 }
 
 cmd_templates_recommend() {
   category="${1:-}"; require_workspace; path='/agent/recommendations'; [ -z "$category" ] || path="$path?agentCategoryId=$category"
   set +e; resp="$(api_read "$path")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "template recommendation lookup failed" 5; fi
+  answered "$rc" "template recommendation lookup"
   printf '%s\n' "$resp"
 }
 
@@ -2471,12 +2463,10 @@ cmd_templates_create_agent() {
   id="${1:-}"; name=""; [ -n "$id" ] || die "validation_error" "usage: beam templates create-agent <templateId> [--name name]" 2; shift
   while [ $# -gt 0 ]; do case "$1" in --name) name="${2:-}"; shift 2 ;; *) die "validation_error" "unknown flag for template agent creation: $1" 2 ;; esac; done
   require_workspace; set +e; template="$(api_read "/agent/templates/$id")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -ne 0 ]; then die "network_error" "template lookup failed; no agent was created" 5; fi
+  answered "$rc" "template lookup (no agent was created)"
   body="$(printf '%s' "$template" | template_agent_payload "$name")"
   set +e; resp="$(api_write POST '/agent/character' "$body")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "agent creation result is ambiguous; list agents before retrying" 5; fi
+  wrote "$rc" "creating the agent from template $id" "beam agents list" "$resp"
   printf '%s\n' "$resp"
 }
 
@@ -2489,7 +2479,7 @@ cmd_analytics_get() {
   if [ -z "$start" ]; then
     set +e; agent="$(api_read "/agent/$agent_id")"; agent_rc=$?; set -e
     if [ "$agent_rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-    if [ "$agent_rc" -ne 0 ]; then die "network_error" "could not resolve agent creation date for analytics" 5; fi
+    answered "$agent_rc" "lookup of the agent's creation date"
     if command -v jq >/dev/null 2>&1; then
       start="$(printf '%s' "$agent" | jq -r '(.createdAt // .agent.createdAt // "") | split("T")[0]' 2>/dev/null || true)"
     elif command -v python3 >/dev/null 2>&1; then
@@ -2500,8 +2490,7 @@ cmd_analytics_get() {
   fi
   path="/agent-tasks/analytics?agentId=$agent_id&startDate=$start&endDate=$end"
   set +e; resp="$(api_read "$path")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "analytics lookup failed" 5; fi
+  answered "$rc" "analytics lookup"
   printf '%s\n' "$resp"
 }
 
@@ -2510,23 +2499,22 @@ cmd_analytics_export() {
   if [ -z "$agent_id" ] || [ -z "$start" ] || [ -z "$end" ]; then die "validation_error" "usage: beam analytics export <agentId> <startDate> <endDate>" 2; fi
   need_ids "$agent_id"
   a="$(json_quote "$agent_id")"; s="$(json_quote "$start")"; e="$(json_quote "$end")"; body="{\"agentId\":$a,\"startDate\":$s,\"endDate\":$e}"; require_workspace
-  set +e; resp="$(api_write POST '/agent-tasks/analytics/export' "$body")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "analytics export failed" 5; fi
+  set +e; resp="$(ANY_ANSWER=1; api_write POST '/agent-tasks/analytics/export' "$body")"; rc=$?; set -e
+  answered "$rc" "analytics export"
   printf '%s\n' "$resp"
 }
 
 cmd_views_list() {
   require_workspace; set +e; resp="$(api_read '/agent-views?pageNum=1&pageSize=50')"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "view list failed" 5; fi; printf '%s\n' "$resp"
+  answered "$rc" "view list"
+  printf '%s\n' "$resp"
 }
 
 cmd_views_get() {
   id="${1:-}"; [ -n "$id" ] || die "validation_error" "usage: beam views get <viewId>" 2; require_workspace
   set +e; view="$(api_read "/agent-views/$id")"; r1=$?; columns="$(api_read "/agent-views/$id/columns")"; r2=$?; set -e
   if [ "$r1" -eq 3 ] || [ "$r2" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$r1" -ne 0 ] || [ "$r2" -ne 0 ]; then die "network_error" "view or column lookup failed" 5; fi
+  answered "$r1" "view lookup"; answered "$r2" "view column lookup"
   printf '{"view":%s,"columns":%s}\n' "$view" "$columns"
 }
 
@@ -2534,22 +2522,22 @@ cmd_views_records() {
   id="${1:-}"; [ -n "$id" ] || die "validation_error" "usage: beam views records <viewId> [--page N] [--page-size N]" 2; shift; page=1; page_size=50
   while [ $# -gt 0 ]; do case "$1" in --page) page="${2:-}"; shift 2 ;; --page-size) page_size="${2:-}"; shift 2 ;; *) die "validation_error" "unknown flag for view records: $1" 2 ;; esac; done
   require_workspace; set +e; resp="$(api_read "/agent-views/$id/records?pageNum=$page&pageSize=$page_size")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "view record lookup failed" 5; fi; printf '%s\n' "$resp"
+  answered "$rc" "view record lookup"
+  printf '%s\n' "$resp"
 }
 
 cmd_views_export() {
   id="${1:-}"; [ -n "$id" ] || die "validation_error" "usage: beam views export <viewId>" 2; require_workspace
-  set +e; resp="$(api_write POST "/agent-views/$id/export/csv" '{"filters":null}')"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "view export failed" 5; fi; printf '%s\n' "$resp"
+  set +e; resp="$(ANY_ANSWER=1; api_write POST "/agent-views/$id/export/csv" '{"filters":null}')"; rc=$?; set -e
+  answered "$rc" "view export"
+  printf '%s\n' "$resp"
 }
 
 cmd_views_payload_write() {
   method="$1"; path="$2"; file="$3"; body="$(read_payload_file "$file")"; require_workspace
   set +e; resp="$(api_write "$method" "$path" "$body")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "view write result is ambiguous; re-read the view before retrying" 5; fi; printf '%s\n' "$resp"
+  wrote "$rc" "saving the view" "beam views list" "$resp"
+  printf '%s\n' "$resp"
 }
 
 cmd_views_delete() {
@@ -2557,8 +2545,8 @@ cmd_views_delete() {
   while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift; [ $# -eq 0 ] || shift ;; *) die "validation_error" "unknown flag for view deletion: $1" 2 ;; esac; done
   [ "$confirm" = "$id" ] || die "confirmation_required" "obtain explicit approval, then repeat the view id with --confirm $id" 2
   require_workspace; set +e; resp="$(api_write DELETE "/agent-views/$id" '')"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "view delete result is ambiguous; re-read the view list" 5; fi; printf '%s\n' "$resp"
+  wrote "$rc" "deleting view $id" "beam views list" "$resp"
+  printf '%s\n' "$resp"
 }
 
 cmd_views_delete_column() {
@@ -2568,8 +2556,8 @@ cmd_views_delete_column() {
   while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift; [ $# -eq 0 ] || shift ;; *) die "validation_error" "unknown flag for column deletion: $1" 2 ;; esac; done
   [ "$confirm" = "$column_id" ] || die "confirmation_required" "obtain explicit approval, then repeat the column id with --confirm $column_id" 2
   require_workspace; set +e; resp="$(api_write DELETE "/agent-views/$view_id/columns/$column_id" '')"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "column delete result is ambiguous; re-read the view" 5; fi; printf '%s\n' "$resp"
+  wrote "$rc" "deleting column $column_id of view $view_id" "beam views get $view_id" "$resp"
+  printf '%s\n' "$resp"
 }
 
 cmd_views_linked_records() {
@@ -2582,7 +2570,8 @@ cmd_learning_issues() {
   agent_id="${1:-}"; tab="${2:-issues}"; [ -n "$agent_id" ] || die "validation_error" "usage: beam learning issues <agentId> [issues|review|archived]" 2; require_workspace
   set +e; resp="$(api_read "/tool/optimize/issues/rows?agentId=$agent_id&tab=$tab")"; rc=$?; set -e
   if [ "$rc" -eq 3 ]; then die "permission_denied" "Learning Hub access was denied for this workspace; verify its plan or permissions" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "Learning Hub issue list failed" 5; fi; printf '%s\n' "$resp"
+  answered "$rc" "Learning Hub issue list"
+  printf '%s\n' "$resp"
 }
 
 cmd_learning_issue() {
@@ -2591,14 +2580,16 @@ cmd_learning_issue() {
   require_workspace
   set +e; resp="$(api_read "/tool/optimize/issues/$issue_id?agentId=$agent_id")"; rc=$?; set -e
   if [ "$rc" -eq 3 ]; then die "permission_denied" "Learning Hub access was denied for this workspace; verify its plan or permissions" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "Learning Hub issue lookup failed" 5; fi; printf '%s\n' "$resp"
+  answered "$rc" "Learning Hub issue lookup"
+  printf '%s\n' "$resp"
 }
 
 cmd_learning_job() {
   id="${1:-}"; [ -n "$id" ] || die "validation_error" "usage: beam learning job <threadId>" 2; require_workspace
   set +e; resp="$(api_read "/tool/optimize/jobs/$id")"; rc=$?; set -e
   if [ "$rc" -eq 3 ]; then die "permission_denied" "Learning Hub access was denied for this workspace; verify its plan or permissions" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "Learning Hub job lookup failed" 5; fi; printf '%s\n' "$resp"
+  answered "$rc" "Learning Hub job lookup"
+  printf '%s\n' "$resp"
 }
 
 cmd_learning_feedbacks() {
@@ -2664,17 +2655,16 @@ cmd_learning_config() {
 }
 
 cmd_learning_payload_write() {
-  method="$1"; path="$2"; file="$3"; body="$(read_payload_file "$file")"; require_workspace
+  method="$1"; path="$2"; file="$3"; check="${4:-beam learning issues <agentId>}"; body="$(read_payload_file "$file")"; require_workspace
   set +e; resp="$(api_write "$method" "$path" "$body")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "Learning Hub write result is ambiguous; re-read the target before retrying" 5; fi
+  wrote "$rc" "saving it in Learning Hub" "$check" "$resp"
   printf '%s\n' "$resp"
 }
 
 cmd_learning_update_feedback() {
   feedback_id="${1:-}"; file="${2:-}"
   if [ -z "$feedback_id" ] || [ -z "$file" ]; then die "validation_error" "usage: beam learning update-feedback <feedbackId> <payloadFile>" 2; fi
-  cmd_learning_payload_write PUT "/tool/optimize/feedbacks/$feedback_id" "$file"
+  cmd_learning_payload_write PUT "/tool/optimize/feedbacks/$feedback_id" "$file" "beam learning feedbacks <agentId> <issueId>"
 }
 
 cmd_learning_confirmed_payload_write() {
@@ -2690,12 +2680,12 @@ cmd_learning_set_config() {
   shift 2
   while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift; [ $# -eq 0 ] || shift ;; *) die "validation_error" "unknown flag for tuner config: $1" 2 ;; esac; done
   [ "$confirm" = "$agent_id" ] || die "confirmation_required" "show the proposed tuner configuration, obtain approval, then repeat the agent id with --confirm $agent_id" 2
-  cmd_learning_payload_write POST "/tool/optimize/agents/$agent_id/config" "$file"
+  cmd_learning_payload_write POST "/tool/optimize/agents/$agent_id/config" "$file" "beam learning config $agent_id"
 }
 
 learning_identity_body() {
   require_workspace; ws="$(read_workspace)"; set +e; profile="$(api_read /v2/user/me)"; prc=$?; set -e
-  [ "$prc" -eq 0 ] || die "auth_missing" "could not resolve the current Beam user" 3
+  answered "$prc" "your Beam profile"
   user_id="$(printf '%s' "$profile" | extract_user_id)"; [ -n "$user_id" ] || die "internal_error" "current user response did not include an id" 1
   w="$(json_quote "$ws")"; u="$(json_quote "$user_id")"; printf '{"workspaceId":%s,"userId":%s}' "$w" "$u"
 }
@@ -2707,8 +2697,8 @@ cmd_learning_discard() {
   while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift; [ $# -eq 0 ] || shift ;; *) die "validation_error" "unknown flag for issue discard: $1" 2 ;; esac; done
   [ "$confirm" = "$issue_id" ] || die "confirmation_required" "discarding archives the issue. Obtain approval, then repeat the issue id with --confirm $issue_id" 2
   body="$(learning_identity_body)"; set +e; resp="$(api_write POST "/tool/optimize/issues/$issue_id/discard?agentId=$agent_id" "$body")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "issue discard result is ambiguous; re-read the issue" 5; fi; printf '%s\n' "$resp"
+  wrote "$rc" "discarding issue $issue_id" "beam learning issue $agent_id $issue_id" "$resp"
+  printf '%s\n' "$resp"
 }
 
 cmd_learning_job_action() {
@@ -2726,8 +2716,8 @@ cmd_learning_job_action() {
   if [ "$action" = "reject" ] && [ -z "$body" ]; then die "validation_error" "reject requires --keep-feedbacks true|false" 2; fi
   if [ "$action" = "re-optimize" ] && [ -z "$body" ]; then die "validation_error" "re-optimize requires --feedback text" 2; fi
   require_workspace; set +e; resp="$(api_write POST "/tool/optimize/jobs/$thread_id/$action" "$body")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "job action result is ambiguous; re-read the job" 5; fi; printf '%s\n' "$resp"
+  wrote "$rc" "the action $action on job $thread_id" "beam learning job $thread_id" "$resp"
+  printf '%s\n' "$resp"
 }
 
 cmd_learning_resume() {
@@ -2735,8 +2725,8 @@ cmd_learning_resume() {
   while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift; [ $# -eq 0 ] || shift ;; *) die "validation_error" "unknown flag for resume: $1" 2 ;; esac; done
   [ "$confirm" = "$agent_id" ] || die "confirmation_required" "resuming can consume credits. Obtain approval, then repeat the agent id with --confirm $agent_id" 2
   require_workspace; set +e; resp="$(api_write POST "/tool/optimize/agents/$agent_id/resume-on-hold-jobs" '')"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "resume result is ambiguous; re-read agent issues" 5; fi; printf '%s\n' "$resp"
+  wrote "$rc" "resuming the jobs of agent $agent_id" "beam learning issues $agent_id" "$resp"
+  printf '%s\n' "$resp"
 }
 
 extract_user_id() {
@@ -2753,8 +2743,8 @@ cmd_learning_optimize() {
   [ "$confirm" = "$issue_id" ] || die "confirmation_required" "this consumes tuner credits. Obtain explicit approval, then repeat the issue id with --confirm $issue_id" 2
   body="$(learning_identity_body)"
   set +e; resp="$(api_write POST "/tool/optimize/issues/$issue_id/optimize?agentId=$agent_id" "$body")"; rc=$?; set -e
-  if [ "$rc" -eq 3 ]; then die "auth_missing" "not signed in — run beam login first" 3; fi
-  if [ "$rc" -eq 5 ]; then die "network_error" "optimization dispatch is ambiguous; inspect the issue before retrying" 5; fi; printf '%s\n' "$resp"
+  wrote "$rc" "optimizing issue $issue_id" "beam learning issue-jobs $agent_id $issue_id" "$resp"
+  printf '%s\n' "$resp"
 }
 
 # --- the `beam` command ----------------------------------------------------------
@@ -3711,7 +3701,7 @@ main() {
         upload-file) cmd_agents_upload_file "$@" ;;
         transcribe) cmd_agents_transcribe "$@" ;;
         deploy) cmd_agents_deploy "$@" ;;
-        publish) cmd_agents_publish "$@" ;;
+        publish) cmd_agent_builder publish "$@" ;;
         delete) cmd_agents_delete "$@" ;;
         *) die "validation_error" "usage: beam agents <list|get|tools|sub-agents|files|history|remove-tools|upload-file|external-files-add|context-file-delete|external-files-delete|change-file-agent|transcribe|deploy|publish|delete>" 2 ;;
       esac ;;
@@ -3842,8 +3832,8 @@ main() {
         tool) cmd_learning_tool "$@" ;;
         config) cmd_learning_config "$@" ;;
         set-config) cmd_learning_set_config "$@" ;;
-        submit-feedback) cmd_learning_payload_write POST '/tool/optimize/feedbacks/submit' "${1:-}" ;;
-        submit-task-feedback) cmd_learning_payload_write POST '/tool/optimize/feedbacks/task-feedback' "${1:-}" ;;
+        submit-feedback) cmd_learning_payload_write POST '/tool/optimize/feedbacks/submit' "${1:-}" "beam learning feedbacks <agentId> <issueId>" ;;
+        submit-task-feedback) cmd_learning_payload_write POST '/tool/optimize/feedbacks/task-feedback' "${1:-}" "beam learning feedback-summary <agentId> <taskNodeId>" ;;
         merge)
           file="${1:-}"; shift || true; cmd_learning_confirmed_payload_write '/tool/optimize/issues/merge' merge "$file" "$@" ;;
         optimize) cmd_learning_optimize "$@" ;;

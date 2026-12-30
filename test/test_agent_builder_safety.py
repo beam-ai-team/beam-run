@@ -1,6 +1,5 @@
 """What a text an agent reads, a cloned repository or a wrong setting must not make Beam do with the key. Local servers, invented keys."""
 import contextlib
-import http.server
 import importlib.util
 import io
 import itertools
@@ -9,68 +8,14 @@ import os
 from pathlib import Path
 import re
 import shutil
-import socketserver
 import subprocess
 import sys
-import tempfile
-import threading
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
-KEY = "invented-key"
+from stand_in import KEY, ROOT, StandIn
 
 
-class Safety(unittest.TestCase):
-    def setUp(self):
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        self.home = Path(folder.name).resolve()
-        (self.home / "config/instances").mkdir(parents=True)
-        self.saved = self.home / "config/instances/app"
-        self.saved.write_text("BEAM_INSTANCE_ID=app\nBEAM_INSTANCE_NAME=App\nBEAM_API_KEY=%s\nBEAM_API_URL=https://api.beamstudio.ai\n" % KEY)
-
-    def serve(self, answer):
-        """answer(path) gives (status, headers, body). Returns the address and the requests it got. self.writes has what changes something."""
-        seen, writes = [], []
-        self.writes = writes
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                seen.append((self.path, dict(self.headers)))
-                try:
-                    status, headers, body = answer(self.path)
-                except ConnectionAbortedError:
-                    self.close_connection = True
-                    return
-                self.send_response(status)
-                for name, value in headers.items():
-                    self.send_header(name, value)
-                self.end_headers()
-                self.wfile.write(body.encode())
-
-            def write(self):
-                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-                if self.path != "/auth/access-token":
-                    writes.append((self.command, self.path, json.loads(body or "null")))
-                self.do_GET()
-
-            do_POST = do_PUT = do_PATCH = do_DELETE = write
-
-            def log_message(self, *args):
-                pass
-
-        # Not HTTPServer: it first looks up this computer's name, which takes seconds on some Macs.
-        server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        return "http://127.0.0.1:%s" % server.server_address[1], seen
-
-    def beam(self, *args, cwd=None, program="agent-builder", **env):
-        clean = {k: v for k, v in os.environ.items() if not k.startswith(("BEAM_", "CLAUDE", "CODEX", "PYTHON")) and not k.lower().endswith("_proxy")}
-        return subprocess.run(["sh", str(ROOT / "beam/bin/beam"), program, *args], cwd=cwd or self.home, text=True, capture_output=True, timeout=30,
-                              env={**clean, "HOME": str(self.home), "BEAM_CONFIG_DIR": str(self.home / "config"), "no_proxy": "*", **env})
-
+class Safety(StandIn):
     def docs(self, *args, link="guide.md", page=(200, {}, "the guide")):
         url, _ = self.serve(lambda path: (200, {}, "- [Loop](%s): loops\n- [Other](other.md): x" % link) if path == "/llms.txt" else page)
         return self.beam("docs", *args, BEAM_DOCS_URL=url)
@@ -128,24 +73,6 @@ class Safety(unittest.TestCase):
         run = self.beam("validate", BEAM_API_KEY=KEY, BEAM_WORKSPACE_ID="w", BEAM_API_URL="http://beam.invalid")
         self.assertEqual(run.returncode, 2, run.stdout)
         self.assertIn("https://", run.stdout)
-
-    def sign_in(self, *lines):
-        self.saved.write_text("\n".join(("BEAM_INSTANCE_ID=app", "BEAM_INSTANCE_NAME=App") + lines) + "\n")
-        (self.home / "config/sessions").mkdir(exist_ok=True)
-        (self.home / "config/sessions/s").write_text("BEAM_INSTANCE_ID=app\nBEAM_WORKSPACE_ID=w\n")
-
-    def path_without_python(self, **programs):
-        """A folder with this computer's own tools, no Python, and the given scripts in place of the real programs."""
-        tools = self.home / "tools"
-        tools.mkdir()
-        for name, script in programs.items():
-            (tools / name).write_text("#!/bin/sh\n" + script)
-            (tools / name).chmod(0o755)
-        for folder in ("/usr/bin", "/bin"):
-            for name in os.listdir(folder):
-                if not name.startswith(("python", "uvx", "npx")) and not os.path.lexists(tools / name):
-                    (tools / name).symlink_to(os.path.join(folder, name))
-        return str(tools)
 
     def test_another_key_does_not_replace_a_missing_one(self):
         self.sign_in("BEAM_API_URL=https://api.beamstudio.ai")
@@ -264,21 +191,6 @@ class Safety(unittest.TestCase):
         self.assertEqual(run.returncode, 2, run.stdout)
         self.assertIn("No Beam workspace selected", run.stdout)
 
-    def local(self, *args, answers=None, program="agent-builder"):
-        """Run a command signed in to a local server. Gives the run, its answer, and every request."""
-        self.saved.unlink(missing_ok=True)
-        def answer(path):
-            body = {"/auth/access-token": {"idToken": "t"}, **(answers or {})}.get(path.split("?")[0], {})
-            return 200, {}, json.dumps((body(path) if body.__code__.co_varnames[:1] == ("path",) else body()) if callable(body) else body)
-        url, seen = self.serve(answer)
-        run = self.beam(*args, BEAM_API_KEY=KEY, BEAM_WORKSPACE_ID="w", BEAM_API_URL=url, BEAM_LOCAL_DEV="1", program=program)
-        return run, seen
-
-    def file(self, content, name="input.json"):
-        path = self.home / name
-        path.write_text(json.dumps(content))
-        return str(path)
-
     def test_an_id_cannot_reach_another_operation(self):
         bad = "agent/a?x="
         commands = [["get-node", "agent", one] for one in ("a/b", "../agent/a", "a?b=c", "a#b", "..", "a b", "a%2fb", "", "a\nb")]
@@ -389,14 +301,18 @@ class Safety(unittest.TestCase):
                 self.assertEqual((run.returncode, [w[:2] for w in self.writes]), (0, [(method, path)]), run.stdout + run.stderr)
 
     def test_publishing_a_graph_needs_its_id_again(self):
-        for args in (["graph"], ["graph", "--confirm"], ["graph", "--confirm", "other"], ["a/b", "--confirm", "a/b"], ["graph", "--yes"]):
+        """beam agents publish is the builder's publish, so it has the same questions and the same checks."""
+        for args in (["graph"], ["graph", "--confirm", "graph"], ["graph", "--agent-id", "agent"], ["graph", "--agent-id", "agent", "--confirm"],
+                     ["graph", "--agent-id", "agent", "--confirm", "other"], ["a/b", "--agent-id", "agent", "--confirm", "a/b"], ["graph", "--yes"]):
             with self.subTest(args):
-                run, seen = self.local("publish", *args, program="agents")
-                self.assertEqual((run.returncode, seen), (2, []), run.stdout + run.stderr)
-        run, seen = self.local("publish", "--help", program="agents")
-        self.assertEqual((run.returncode, seen), (0, []), run.stderr)
-        self.assertIn("--confirm <graphId>", run.stdout)
-        run, _ = self.local("publish", "graph", "--confirm", "graph", program="agents")
+                run, _ = self.local("publish", *args, program="agents")
+                self.assertEqual((run.returncode, self.writes), (2, []), run.stdout + run.stderr)
+
+        run, _ = self.local("publish", "graph", "--agent-id", "agent", "--confirm", "graph", answers=self.graphs([], []), program="agents")
+        self.assertEqual((run.returncode, self.writes), (2, []), run.stdout)
+        self.assertIn("readiness", run.stdout)
+        ready = self.graphs([], [{"id": "e", "objective": "Start", "isEntryNode": True, "childEdges": [{"id": "x", "targetAgentGraphNodeId": "n"}]}, {**self.STEP, "toolConfiguration": {"id": "t", "toolFunctionName": "Mail_Send"}, "parentEdges": [{"id": "x", "sourceAgentGraphNodeId": "e"}]}])
+        run, _ = self.local("publish", "graph", "--agent-id", "agent", "--confirm", "graph", answers=ready, program="agents")
         self.assertEqual((run.returncode, [w[:2] for w in self.writes]), (0, [("PATCH", "/agent-graphs/graph/publish")]), run.stdout + run.stderr)
 
     def update(self, steps, integrations, stops=False, command="deploy"):
@@ -869,24 +785,6 @@ class Safety(unittest.TestCase):
                     result = json.loads(run.stdout)
                     self.assertIs((result["payload"]["nodes"][1].get("toolConfiguration") or {}).get("requiresConsent"), tool and True)
                     self.assertEqual("Still ask a person first" in json.dumps(result["steps"]), bool(tool))
-
-    def answering(self, drop=(), status=(), answers=None):
-        """A server that carries out a request in drop and then closes the connection, and answers one in status with (code, body)."""
-        self.saved.unlink(missing_ok=True)
-        counts = {}
-        def answer(path):
-            one = path.split("?")[0]
-            counts[one] = counts.get(one, 0) + 1
-            wrote = bool(self.writes) and self.writes[-1][1] == path
-            for where, code, body, first in status:
-                if where == one and counts[one] >= first:
-                    return code, {}, body
-            if one in drop and wrote:
-                raise ConnectionAbortedError
-            body = {"/auth/access-token": {"idToken": "t"}, **(answers or {})}.get(one, {})
-            return 200, {}, json.dumps((body(path) if body.__code__.co_varnames[:1] == ("path",) else body()) if callable(body) else body)
-        url, _ = self.serve(answer)
-        return lambda *args, program="agent-builder": self.beam(*args, BEAM_API_KEY=KEY, BEAM_WORKSPACE_ID="w", BEAM_API_URL=url, BEAM_LOCAL_DEV="1", program=program)
 
     STEP = {"id": "n", "objective": "Send it", "nodeType": "executionNode",
             "toolConfiguration": {"id": "t", "toolFunctionName": "GPTAction_Custom_Send", "requiresConsent": False, "inputParams": [], "outputParams": []}}
