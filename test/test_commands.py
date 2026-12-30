@@ -225,6 +225,18 @@ class Commands(StandIn):
         self.assertIs(json.loads(done.stdout)["revoked"], False)
         self.assertIn("may still work", done.stderr)
 
+    def test_an_id_with_a_slash_calls_nothing(self):
+        for line in ("agents get a/b", "agents tools a/tools", "tasks get a/b", "tasks delete a/b --confirm a/b", "tasks approve t a/b --confirm a/b", "views export a/b",
+                     "learning discard a i/x --confirm i/x", "agents context-file-delete a/b k --confirm k", "agents upload-file a/b f", "templates get a&b=c"):
+            with self.subTest(line):
+                self.assertIn("is not an id", self.said(self.nothing_happens(line.split(), 2))["message"])
+
+    def test_the_file_that_was_confirmed_is_the_one_deleted(self):
+        for key, sent in (("x?..", "x%3F.."), ("folder/x.pdf", "folder/x.pdf"), ("a b#c", "a%20b%23c"), ("plain.pdf", "plain.pdf"), ("a%2Fb", "a%2Fb")):
+            with self.subTest(key):
+                run = self.answering()("context-file-delete", "a1", key, "--confirm", key, program="agents")
+                self.assertEqual((run.returncode, [w[1] for w in self.writes]), (0, ["/context/agent/a1/file/" + sent]), run.stderr)
+
     def test_a_text_can_start_with_dashes(self):
         for text in ("--- Forwarded message ---", "- one\n- two", "-5", "--urgent please", "-"):
             with self.subTest(text):

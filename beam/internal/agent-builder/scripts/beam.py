@@ -2075,18 +2075,20 @@ def do_verify(api, agent_id, node_list=None, *, consent=None, graph_id=None):
             _check_consent(agent_id, graph_id, node_id, expected, saved.get(node_id, {}))
     all_ok = True
     links = []
+    outputs = {op.get("id") for detail in details for op in (detail.get("toolConfiguration") or {}).get("outputParams") or []}
     for detail in details:
         tc = detail.get("toolConfiguration") or {}
         for ip in tc.get("inputParams", []) or []:
             ft = ip.get("fillType")
             if ft == "linked":
                 link_id = ip.get("linkParamOutputId")
-                ok = bool(link_id)
+                ok = bool(link_id) and link_id in outputs
                 links.append({
                     "status": "OK" if ok else "BROKEN", "fillType": "linked",
                     "nodeName": detail.get("objective", "?"),
                     "paramName": ip.get("paramName"),
-                    "detail": link_id or "linked param has no source (linkParamOutputId is null)",
+                    "detail": link_id if ok else f"linked param leads to {link_id}, and no step of this graph has that output" if link_id
+                    else "linked param has no source (linkParamOutputId is null)",
                 })
             elif ft == "static":
                 val = ip.get("staticValue")

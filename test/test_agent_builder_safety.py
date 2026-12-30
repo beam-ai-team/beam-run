@@ -222,7 +222,7 @@ class Safety(StandIn):
                 with self.subTest(program=program, command=command):
                     run, seen = self.local(*command, program=program)
                     self.assertEqual((run.returncode, run.stdout, seen), (2, "", []), run.stderr)
-                    self.assertRegex(run.stderr, "no id has|not an agent id")
+                    self.assertRegex(run.stderr, "no id has|not an agent id|is not an id")
                     self.assertNotIn("network_error", run.stderr)
         run, seen = self.local("delete", "one", "--confirm", "one", program="tasks")
         self.assertEqual((run.returncode, self.writes), (0, [("DELETE", "/agent-tasks/one", None)]), run.stdout + run.stderr)
@@ -254,7 +254,7 @@ class Safety(StandIn):
             with self.subTest(key):
                 run, _ = self.local("context-file-delete", "agent", key, "--confirm", key, program="agents")
                 self.assertEqual((run.returncode, self.writes), (0, [("DELETE", "/context/agent/agent/file/" + key, None)]), run.stdout + run.stderr)
-        for key in ("%2e%2E/x", "a/.%2e/x", "a%2F..%2fx", "a/%2e", "a b.pdf"):
+        for key in ("%2e%2E/x", "a/.%2e/x", "a%2F..%2fx", "a/%2e"):
             with self.subTest(key):
                 run, seen = self.local("context-file-delete", "agent", key, "--confirm", key, program="agents")
                 self.assertEqual((run.returncode, seen), (2, []), run.stdout + run.stderr)

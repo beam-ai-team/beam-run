@@ -103,7 +103,9 @@ APP_URL=""
 APP_URL_FLAG=""
 
 session_id() {
-  raw="${BEAM_SESSION_ID:-${CODEX_THREAD_ID:-${CODEX_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-${CLAUDE_SESSION_ID:-${CURSOR_SESSION_ID:-shell-$PPID}}}}}}"
+  # A process number is used again later. With the time it started, a new terminal can't take over an old one's workspace.
+  shell_id="shell-$PPID-$(LC_ALL=C TZ=UTC ps -o lstart= -p "$PPID" 2>/dev/null)"
+  raw="${BEAM_SESSION_ID:-${CODEX_THREAD_ID:-${CODEX_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-${CLAUDE_SESSION_ID:-${CURSOR_SESSION_ID:-$shell_id}}}}}}"
   printf '%s' "$raw" | tr -c 'A-Za-z0-9._-' '_'
 }
 
@@ -1277,32 +1279,40 @@ EOF
 known_words() {
   # $1 = a command. Sets most (ids and texts it takes), valued (flags with a value), plain (flags alone).
   # 1 = the builder or Discovery reads its own words, or there is no such command.
-  most=0; valued=""; plain=""
+  most=0; ids=0; valued=""; plain=""
   case "$1" in
     manifest|setup|doctor|register|uninstall|mcp|"agents list"|"tasks agents"|"inbox unread-count"|"integrations list"|"integrations categories"|"integrations connected"|"templates categories"|"views list") ;;
     whoami) plain="--raw" ;;
     login) most=1; valued="--workspace-id --workspace-url --url --api-url --app-url --callback --api-key"; plain="--replace --paste --wait" ;;
     "mcp check") valued="--tool" ;;
-    logout|instance|workspace|"workspace list"|"agents get"|"agents tools"|"agents sub-agents"|"agents files"|"agents history"|"agents transcribe"|"tasks statuses"|"tasks get"|"inbox mark-read"|"integrations connections"|"integrations is-connected"|"integrations connect"|"integrations update"|"integrations custom-create"|"templates get"|"templates recommend"|"views get"|"views create"|"views export"|"learning job"|"learning config"|"learning submit-feedback"|"learning submit-task-feedback") most=1 ;;
+    logout|instance|workspace|"workspace list"|"agents transcribe"|"tasks statuses"|"integrations connect"|"integrations update"|"integrations custom-create"|"views create"|"learning submit-feedback"|"learning submit-task-feedback") most=1 ;;
+    "agents get"|"agents tools"|"agents sub-agents"|"agents files"|"agents history"|"tasks get"|"inbox mark-read"|"integrations connections"|"integrations is-connected"|"templates get"|"templates recommend"|"views get"|"views export"|"learning job"|"learning config") most=1; ids=1 ;;
     "workspace create") most=1; valued="--domain --icon-src" ;;
-    "agents delete"|"tasks delete"|"inbox delete"|"integrations remove"|"integrations custom-remove"|"views delete"|"learning merge"|"learning approve-job"|"learning cancel-job"|"learning run-job"|"learning resume") most=1; valued="--confirm" ;;
-    "tasks wait") most=1; valued="--timeout" ;;
-    "tasks retry") most=1; valued="--task-node-id --feedback" ;;
-    "tasks abort") most=1; valued="--confirm --reason" ;;
-    "templates create-agent") most=1; valued="--name" ;;
-    "views records") most=1; valued="--page --page-size" ;;
-    "learning reject-job") most=1; valued="--confirm --keep-feedbacks" ;;
-    "learning reoptimize-job") most=1; valued="--confirm --feedback" ;;
+    "agents delete"|"tasks delete"|"inbox delete"|"integrations remove"|"integrations custom-remove"|"views delete"|"learning approve-job"|"learning cancel-job"|"learning run-job"|"learning resume") most=1; ids=1; valued="--confirm" ;;
+    "learning merge") most=1; valued="--confirm" ;;
+    "tasks wait") most=1; ids=1; valued="--timeout" ;;
+    "tasks retry") most=1; ids=1; valued="--task-node-id --feedback" ;;
+    "tasks abort") most=1; ids=1; valued="--confirm --reason" ;;
+    "templates create-agent") most=1; ids=1; valued="--name" ;;
+    "views records") most=1; ids=1; valued="--page --page-size" ;;
+    "learning reject-job") most=1; ids=1; valued="--confirm --keep-feedbacks" ;;
+    "learning reoptimize-job") most=1; ids=1; valued="--confirm --feedback" ;;
     "tasks list") valued="--agent-id --statuses --status --ordering --start-date --end-date --grouping --page --page-size"; plain="--draft --live" ;;
     "inbox list") valued="--agent-id --type --page --page-size" ;;
     "templates list") valued="--category-id --page --page-size" ;;
-    checkout|"agents external-files-add"|"agents change-file-agent"|"agents upload-file"|"tasks latest"|"tasks update-tool"|"integrations set-default"|"integrations custom-update"|"views add-column"|"learning issues"|"learning issue"|"learning feedbacks"|"learning feedback-summary"|"learning update-feedback"|"learning issue-jobs"|"learning job-activity") most=2 ;;
-    "agents remove-tools"|"agents context-file-delete"|"agents external-files-delete"|"tasks approve"|"tasks cancel-wait"|"views delete-column"|"learning set-config"|"learning optimize"|"learning discard") most=2; valued="--confirm" ;;
-    "tasks reject") most=2; valued="--confirm --reason" ;;
-    "tasks create"|"tasks test") most=2; valued="--confirm-live"; plain="--draft" ;;
-    "tasks rate"|"analytics get"|"analytics export"|"views linked-records"|"views update-column"|"learning list-issues"|"learning trend") most=3 ;;
-    "tasks submit-input"|"learning tools") most=4 ;;
-    "learning tool") most=5 ;;
+    checkout) most=2 ;;
+    "agents external-files-add"|"agents change-file-agent"|"agents upload-file"|"tasks latest"|"tasks update-tool"|"integrations custom-update"|"views add-column"|"learning update-feedback") most=2; ids=1 ;;
+    "integrations set-default"|"learning issues"|"learning issue"|"learning feedbacks"|"learning feedback-summary"|"learning issue-jobs"|"learning job-activity") most=2; ids=2 ;;
+    "agents remove-tools"|"agents context-file-delete"|"agents external-files-delete"|"learning set-config") most=2; ids=1; valued="--confirm" ;;
+    "tasks approve"|"tasks cancel-wait"|"views delete-column"|"learning optimize"|"learning discard") most=2; ids=2; valued="--confirm" ;;
+    "tasks reject") most=2; ids=2; valued="--confirm --reason" ;;
+    "tasks create"|"tasks test") most=2; ids=1; valued="--confirm-live"; plain="--draft" ;;
+    "tasks rate"|"analytics get"|"analytics export"|"learning trend") most=3; ids=1 ;;
+    "views update-column") most=3; ids=2 ;;
+    "views linked-records"|"learning list-issues") most=3; ids=3 ;;
+    "tasks submit-input") most=4; ids=2 ;;
+    "learning tools") most=4; ids=1 ;;
+    "learning tool") most=5; ids=2 ;;
     *) return 1 ;;
   esac
 }
@@ -1322,7 +1332,9 @@ check_words() {
   see="Nothing was done. See: beam $name --help"; words=0; flags=0
   while [ $# -gt 0 ]; do
     if ! is_flag "$1"; then
-      words=$((words + 1)); shift
+      words=$((words + 1))
+      if [ "$words" -le "$ids" ] && [ -n "$1" ]; then need_ids "$1"; fi
+      shift
       [ "$words" -le "$most" ] || die "validation_error" "too many words for beam $name. Put a text with spaces in quotes. $see" 2
       [ "$flags" = 0 ] || [ "$name" = login ] || die "validation_error" "ids and texts of beam $name go before its flags. $see" 2
     elif one_of "$1" "$plain"; then flags=1; shift
@@ -1881,7 +1893,7 @@ cmd_agents_context_file_delete() {
   if [ -z "$agent_id" ] || [ -z "$file_key" ]; then die "validation_error" "usage: beam agents context-file-delete <agentId> <fileKey> --confirm <fileKey>" 2; fi
   shift 2; while [ $# -gt 0 ]; do case "$1" in --confirm) confirm="${2:-}"; shift; [ $# -eq 0 ] || shift ;; *) die "validation_error" "unknown flag for context file deletion: $1" 2 ;; esac; done
   [ "$confirm" = "$file_key" ] || die "confirmation_required" "obtain explicit approval, then repeat the file key with --confirm $file_key" 2
-  require_workspace; set +e; resp="$(api_write DELETE "/context/agent/$agent_id/file/$file_key" '')"; rc=$?; set -e
+  require_workspace; set +e; resp="$(api_write DELETE "/context/agent/$agent_id/file/$(printf '%s' "$file_key" | sed 's/[?]/%3F/g; s/#/%23/g; s/ /%20/g')" '')"; rc=$?; set -e
   wrote "$rc" "deleting the file $file_key of agent $agent_id" "beam agents files $agent_id" "$resp"
   printf '%s\n' "$resp"
 }
@@ -2015,6 +2027,7 @@ safe_query_value() {
   # Task ids, UUIDs, statuses, ISO dates, ordering and pagination values use this
   # conservative alphabet. Free-text search is intentionally not accepted here;
   # it would need a real URL encoder rather than shell interpolation.
+  if ! read_key >/dev/null 2>&1; then die "auth_missing" "not signed in — run beam login first" 3; fi
   value="$1"
   case "$value" in
     *[!A-Za-z0-9_.,:@+-]*) return 1 ;;
