@@ -3162,14 +3162,7 @@ def cmd_update_node(api, args):
 
 
 def cmd_update_node_prompt(api, args):
-    """Update a node's prompt via the full-node update path, then verify it stuck.
-
-    The dedicated /nodes/:id/prompt endpoint only updates the tool *template*
-    (originalTool.prompt), not toolConfiguration.prompt - the per-graph prompt
-    the node actually runs - so it appears to succeed while changing nothing.
-    This fetches the node, sets the prompt on the tool configuration, PATCHes
-    via update-node, and re-reads to confirm the change persisted.
-    """
+    """Set the prompt the step runs with, which is the one in its toolConfiguration, and read it back."""
     prompt = _read_text_file(args.prompt_file, "Prompt file")
     _check_is_draft(api, args.agent_id, node_id=args.node_id)
     node = api.get(f"/agent-graphs/{args.agent_id}/nodes/{args.node_id}")

@@ -39,8 +39,8 @@ Check the returned task with `task.get`. For batches, follow the steps below.
 2. Read `connection.missing` with mode test. For each missing row show its step, the
    integration and its non-live candidates and ask which to use; when its `nextStep`
    is a workspace URL, give that exact link. For draft authorization and automatic
-   resume, follow `connect-or-fix-an-integration.md`. LLM-step tools without a test
-   connection fall back to live for now (`usesLiveInTest`). For every live
+   resume, follow `connect-or-fix-an-integration.md`. A tool of an LLM step without
+   a test connection uses the live one in a test run (`usesLiveInTest`). For every live
    and test connection, not only the missing ones, read `connection.summary`.
 3. Set each chosen step or LLM-step tool with `connection.set`, mode test, or pass it
    as a tool override on `testmode.start`. List choices with `connection.options`.

@@ -10,7 +10,7 @@ Load when drafting a new agent or reviewing an existing one. This is the readine
 - Use nodes for meaningful workflow boundaries: extraction, lookup, validation, routing, review, action, notification, handoff.
 - Use condition nodes for routing only — not for doing work. A condition node asks one routing question with business-readable outcomes.
 - End on real action nodes with no outgoing edge. Do not add synthetic exit nodes or `is_exit` markers.
-- **Avoid graphs above ~15 nodes** unless the demo genuinely needs that complexity. If you are approaching 15, ask: can this workflow be narrowed to a tighter slice?
+- **Avoid graphs above ~15 nodes** unless the process genuinely needs that complexity. If you are approaching 15, ask: can this workflow be narrowed to a tighter slice?
 
 ---
 
@@ -42,8 +42,8 @@ Load when drafting a new agent or reviewing an existing one. This is the readine
 
 - GPT-backed nodes must never ask the user for input during task execution.
 - GPT-backed nodes must never return an empty result (`[]`, `{}`, or blank string). Add a fallback rule: "If you cannot extract X, return `'unknown'`."
-- Demo-safe does not mean generic. Preserve concrete source facts from inputs: names, IDs, amounts, dates, flags, policy numbers. Do not replace real values with `demo_policy_123`, `Spring Sale`, or fake dates.
-- Reasoning nodes must not claim external side effects. Mock integration nodes must explicitly state no live API call was made.
+- Preserve concrete source facts from inputs: names, IDs, amounts, dates, flags. Never replace real values with invented ones.
+- Reasoning nodes must not claim external side effects. A step without a connected integration is named as a placeholder, and the user is told so.
 
 ---
 

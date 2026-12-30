@@ -163,4 +163,4 @@ When fully connected and a tool call has succeeded, **celebrate** — 🎉 — a
   hosts with conversation-scoped MCP processes share that context with the CLI.
 - Codex Beam work stays on the CLI after checkout because that path is scoped to
   the current task. Do not mix it with the shared Beam MCP process.
-- A few Beam MCP tools are temporarily broken server-side (`getCurrentUser`, `getTaskDetails`, `getToolOutputSchema`, `getToolOptimizationStatus`) — use the matching Beam Run CLI fallback after setup completes.
+- If a Beam MCP tool returns an error, use the matching `beam` command.

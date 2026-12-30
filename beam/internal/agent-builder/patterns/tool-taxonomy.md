@@ -2,7 +2,7 @@
 
 Load when picking a tool type for a node, naming a node, or auditing whether a graph reads clearly on the Beam canvas.
 
-The five categories drive naming, icon style, and the `requiresConsent` / `onError` defaults. **`requiresConsent` only applies to integration entries** — it is a property of that node's `toolConfiguration`, not a separate graph node, edge, branch, or approval step. The builder writes `requiresConsent: false` on every custom-GPT node, so consent on a Custom GPT node is not deployable (and is not meaningful: a pure reasoning step has no external side effect). When enabled, task execution requests consent immediately before the integration runs while preserving the graph topology. Get the category right and the graph becomes scannable for a reviewer or a buyer.
+The five categories drive naming, icon style, and the `requiresConsent` / `onError` defaults. **`requiresConsent` only applies to integration entries** — it is a property of that node's `toolConfiguration`, not a separate graph node, edge, branch, or approval step. The builder writes `requiresConsent: false` on every custom-GPT node, so consent on a Custom GPT node is not deployable (and is not meaningful: a pure reasoning step has no external side effect). When enabled, task execution requests consent immediately before the integration runs while preserving the graph topology. Get the category right and the graph becomes scannable for a reviewer.
 
 **Color discipline: colorful = external system touchpoint; monochrome = internal reasoning or system primitive.** This makes the canvas instantly readable.
 
@@ -13,8 +13,8 @@ The five categories drive naming, icon style, and the `requiresConsent` / `onErr
 | Category | What it does | Naming convention | `requiresConsent` / `onError` |
 |---|---|---|---|
 | **1. Custom GPT — reasoning** | Parses, classifies, validates, decides, scores, drafts, summarises, maps — over inputs already in the graph | Provider-free, named for the cognitive job: `Invoice Exception Classifier`, `Compliance Decision Maker`, `Craft Marketing Ops Alert` | false / STOP |
-| **2. Custom GPT — mock integration** | Pretends to call an external system inside a demo; produces a provider-shaped request + mock result + audit note | Provider-prefixed: `Slack Post Channel Message`, `Monday.com Update Item Status`, `Braze Schedule Content Card` | false / STOP |
-| **3. Real integration** | Calls an actual installed connector — sends email, updates Salesforce, posts to Slack, etc. | Same provider-prefixed pattern as mocks; `toolFunctionName` is the real Beam action (`GmailAction_SendEmail`, `SalesforceAction_UpdateRecord`) | **true for writes** / STOP; false / CONTINUE for best-effort tagging |
+| **2. Placeholder** | Holds the place of a step whose integration isn't connected yet | Named as a placeholder: `Placeholder: Send Confirmation` | false / STOP |
+| **3. Real integration** | Calls an actual installed connector — sends email, updates Salesforce, posts to Slack, etc. | Provider-prefixed: `Slack Post Channel Message`, `Monday.com Update Item Status`; `toolFunctionName` is the real Beam action (`GmailAction_SendEmail`, `SalesforceAction_UpdateRecord`) | **true for writes** / STOP; false / CONTINUE for best-effort tagging |
 | **4. System actions** | Beam primitives: trigger another agent, run deterministic code | Fixed names: `BeamSystemAction_TriggerAgent`, `StandAloneAction_CodeExecutor` | false / CONTINUE (TriggerAgent — fire-and-forget); false / STOP (CodeExecutor — fail loudly) |
 | **5. Condition node** | Routes between branches — no tool, no prompt | n/a — `nodeType: conditionNode` | n/a |
 
@@ -26,8 +26,8 @@ Never bundle "draft a message + send it" into one node. Split into two:
 
 | Wrong (bundled) | Right (split) |
 |---|---|
-| `Slack Create Message` | `Craft Slack Message` (Cat 1) → `Slack Post Channel Message` (Cat 2/3) |
-| `Braze Content Card Payload Mapper` | `Content Card Payload Mapper` (Cat 1) → `Braze Schedule Content Card` (Cat 2/3) |
+| `Slack Create Message` | `Craft Slack Message` (Cat 1) → `Slack Post Channel Message` (Cat 3) |
+| `Braze Content Card Payload Mapper` | `Content Card Payload Mapper` (Cat 1) → `Braze Schedule Content Card` (Cat 3) |
 | `Salesforce Decide Owner Reassignment` | `Owner Reassignment Decision Maker` (Cat 1) → `Salesforce Update Record Owner` (Cat 3) |
 
 Why this matters:
@@ -49,14 +49,9 @@ Why this matters:
 
 ---
 
-## Category 2 — Custom GPT mock integration
+## Category 2 — Placeholder
 
-**Use when** the connector is not installed, credentials are unavailable, or the demo should not touch a production system.
-
-Required prompt guardrail on every mock node:
-> Do not call `<provider>`. Set `mode="mock"`. Include an `audit_note` saying no external API call was made. Preserve all concrete source facts (IDs, amounts, dates, flags) from `task_context` and `previous_node_output`.
-
-**Anti-pattern:** using a mock when a real connector exists and the customer signed off. Mocks in production hide consent gates and produce no auditable trail.
+A step without a connected integration is named as a placeholder, and the user is told so. It never reports that something was sent or changed.
 
 ---
 
