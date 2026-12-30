@@ -343,11 +343,16 @@ activate_profile_file() {
   APP_URL="$(file_value "$profile" BEAM_APP_URL 2>/dev/null || app_url_from_api "$API_BASE")"
 }
 
+sign_in_gone=0; asks_help=0
 load_session_context() {
   # Hosted callers own their credentials and immutable conversation target.
   if [ "${BEAM_MANAGED_CONTEXT:-}" = "1" ]; then
     if [ -z "${BEAM_API_KEY:-}" ] || [ -z "${BEAM_API_URL:-}" ] || [ -z "${BEAM_SESSION_ID:-}" ]; then
       die "managed_context_missing" "the host must supply credentials, API origin and session identity" 3
+    fi
+    # Elsewhere a localhost address left over in a shell means production. A host's key is not for production.
+    if is_loopback_url "$BEAM_API_URL" && [ "${BEAM_LOCAL_DEV:-}" != 1 ] && [ "$asks_help" = 0 ]; then
+      die "validation_error" "BEAM_API_URL is a localhost address, which needs BEAM_LOCAL_DEV=1" 2
     fi
     ACTIVE_INSTANCE_ID=""
     ACTIVE_INSTANCE_NAME="${BEAM_INSTANCE_NAME:-Beam}"
@@ -357,6 +362,7 @@ load_session_context() {
   instance="$(file_value "$SESSION_FILE" BEAM_INSTANCE_ID 2>/dev/null || true)"
   if [ -n "$instance" ]; then
     if activate_profile_file "$(profile_file "$instance")"; then return; fi
+    sign_in_gone=1  # a key in the environment is for something else than what this session chose
     CREDS_FILE="$CONFIG_DIR/no-checkout"
     return
   fi
@@ -372,7 +378,7 @@ load_session_context() {
 
 read_key() {
   if [ -n "$ACTIVE_INSTANCE_ID" ]; then creds_value BEAM_API_KEY; return; fi
-  if [ -n "${BEAM_API_KEY:-}" ]; then printf '%s' "$BEAM_API_KEY"; return 0; fi
+  if [ -n "${BEAM_API_KEY:-}" ] && [ "$sign_in_gone" = 0 ]; then printf '%s' "$BEAM_API_KEY"; return 0; fi
   creds_value BEAM_API_KEY
 }
 
@@ -383,7 +389,7 @@ read_workspace() {
     printf '%s' "$value"
     return 0
   fi
-  if [ -n "${BEAM_WORKSPACE_ID:-}" ]; then printf '%s' "$BEAM_WORKSPACE_ID"; return 0; fi
+  if [ -n "${BEAM_WORKSPACE_ID:-}" ] && [ "$sign_in_gone" = 0 ]; then printf '%s' "$BEAM_WORKSPACE_ID"; return 0; fi
   creds_value BEAM_WORKSPACE_ID
 }
 
@@ -595,7 +601,7 @@ beam_curl() {
   # curl with every -H value moved into a private config file, so keys never appear in `ps`.
   # A value with a line break could add curl options to that file, so it is refused.
   # The address is the last argument. main names one without https in a clear message; this stops
-  # it in the commands main lets through.
+  # it in the commands main lets through. 1 is curl's own code for an address it can't use.
   for _bc_a in "$@"; do :; done
   key_may_go_to "$_bc_a" || return 1
   _bc_cfg="$(umask 077; mktemp 2>/dev/null || { _bc_f="${TMPDIR:-/tmp}/beam.cfg.$$"; : > "$_bc_f"; printf '%s' "$_bc_f"; })"
@@ -642,7 +648,7 @@ _http_get() {
       cx=$?
     fi
     if [ "$cx" -ne 0 ]; then
-      if [ "$attempt" -lt "$max" ]; then sleep "$delay"; delay=$((delay * 2)); attempt=$((attempt + 1)); continue; fi
+      if [ "$cx" -ne 1 ] && [ "$attempt" -lt "$max" ]; then sleep "$delay"; delay=$((delay * 2)); attempt=$((attempt + 1)); continue; fi
       rm -f "$tmp"; return 5
     fi
     record_managed_http_status "$code"
@@ -1061,6 +1067,8 @@ cmd_checkout() {
 
   activate_profile_file "$profile"
   key="$(read_key)" || die "auth_missing" "the saved key for $ACTIVE_INSTANCE_NAME is missing — run: beam login --replace" 3
+  # beam logout would remove the sign-in this session uses, which can be another one.
+  key_may_go_to "$API_BASE" || die "validation_error" "the saved address of $ACTIVE_INSTANCE_NAME must start with https://, or the API key would travel unencrypted — sign in again with your workspace's address: beam login https://…" 2
   if user_profile="$(verify_key "$key")"; then :; else
     rc=$?; [ "$rc" -eq 3 ] && die "auth_invalid" "the saved key for $ACTIVE_INSTANCE_NAME was rejected — run: beam login --replace" 3
     die "network_error" "could not reach $ACTIVE_INSTANCE_NAME; this session was not changed" 5
@@ -1244,6 +1252,7 @@ cmd_login() {
     if [ "$url_kind" = "workspace" ] && derive_instance_from_url "$workspace_url" origin; then url_kind="origin"
     else die "workspace_url_invalid" "use a Beam instance (app, staging, enterprise, or a region such as anz) or a workspace URL such as https://app.us.beam.ai/<workspace>" 2; fi
   fi
+  key_may_go_to "$DETECTED_API_URL" || die "validation_error" "BEAM_LOCAL_API_URL must start with https:// or be a localhost address, or the API key would travel unencrypted" 2
   existing_profile="$(profile_for_api "$DETECTED_API_URL" 2>/dev/null || true)"
   [ -z "$existing_profile" ] || [ -n "$DETECTED_APP_URL" ] || DETECTED_APP_URL="$(file_value "$existing_profile" BEAM_APP_URL 2>/dev/null || true)"
   if [ -n "$existing_profile" ] && [ "$replace" -ne 1 ]; then
@@ -2889,9 +2898,10 @@ cmd_mcp() {
   # These bridges take the key from the environment and send it as the Authorization header.
   # An agent starts them in the project it works on. npx runs a package of the same name and version
   # that it finds there, and Python takes modules from PYTHONPATH, so they start in Beam's own folder.
+  # Agents start several at once, so a package.json that is there is not emptied and written again.
   vendored="$(script_dir)/mcp-proxy"
   unset PYTHONPATH PYTHONHOME
-  start_in() { CDPATH='' cd "$1" && printf '{"private":true}\n' > package.json; }
+  start_in() { CDPATH='' cd "$1" && { [ -s package.json ] || printf '{"private":true}\n' > package.json; }; }
   { ensure_config_dir && mkdir -p "$CONFIG_DIR/bridge" && start_in "$CONFIG_DIR/bridge"; } 2>/dev/null \
     || { own="$(mktemp -d)" && start_in "$own"; } || die "internal_error" "could not make a temporary folder for the MCP bridge" 1
   if [ -x "$vendored" ]; then API_ACCESS_TOKEN="$key" exec "$vendored" "$MCP_URL" --transport streamablehttp; fi
@@ -2959,7 +2969,6 @@ mcp_tools_list() {
 
 cmd_mcp_check() {
   require_instance_checkout
-  require_https "$MCP_URL" BEAM_MCP_URL
   requested_tool=""
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -2968,6 +2977,7 @@ cmd_mcp_check() {
       *) die "validation_error" "unknown flag for beam mcp check: $1" 2 ;;
     esac
   done
+  require_https "$MCP_URL" BEAM_MCP_URL
   key="$(read_key 2>/dev/null || true)"
   [ -n "$key" ] || die "auth_missing" "not signed in — run beam login first" 3
   set +e; mcp_handshake "$key"; auth_rc=$?; set -e
@@ -3045,7 +3055,9 @@ cmd_doctor() {
   outdated="$(outdated_entries)" || :
   if [ -n "$outdated" ]; then printf '%s\n' "$outdated" | sed 's/^/  [XX] /'; fail=1; fi
 
-  if [ -n "$key" ]; then
+  if [ -n "$key" ] && ! key_may_go_to "$MCP_URL"; then
+    printf '  [XX] the MCP address must start with https:// (%s) — correct BEAM_MCP_URL where it is set\n' "$MCP_URL"; fail=1
+  elif [ -n "$key" ]; then
     set +e; mcp_handshake "$key"; mh=$?; set -e
     case "$mh" in
       0) printf '  [ok] MCP endpoint accepted your key\n' ;;
@@ -3612,12 +3624,15 @@ main() {
       fi ;;
     esac
   fi
+  # The commands that have help of their own. It sends nothing, so no address stops it. Only with
+  # nothing after it: elsewhere the same text can be a name, and the command would go on.
+  case "$#:$cmd:${1:-}:${2:-}" in 1:whoami:-h:|1:whoami:--help:|2:workspace:create:-h|2:workspace:create:--help|2:agents:delete:-h|2:agents:delete:--help|2:tasks:list:-h|2:tasks:list:--help) asks_help=1 ;; esac
   # Discovery signs in on its own, so it needs no Beam session.
   case "$cmd" in -h|--help|help|--version|version|discovery) ;; *) load_session_context ;; esac
   # What repairs or removes a sign-in has to run. The bridge and the builder check for themselves.
   case "$cmd" in
     -h|--help|help|--version|version|discovery|manifest|setup|login|logout|instance|checkout|register|uninstall|mcp|docs|agent-builder) ;;
-    *) require_https "$API_BASE" BEAM_API_URL ;;
+    *) [ "$asks_help" = 1 ] || require_https "$API_BASE" BEAM_API_URL ;;
   esac
   case "$cmd" in
     -h|--help|help) cmd_help ;;
