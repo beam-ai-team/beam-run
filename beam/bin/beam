@@ -622,6 +622,19 @@ beam_curl() {
   return "$_bc_rc"
 }
 
+# Commands read an answer through $(...), where die ends only that part. So a refused address ends
+# the command itself with this signal, or the command would call it a network problem.
+trap 'exit 2' USR1
+stays_in_api() {
+  # $1 = address. An id becomes part of it. With .., ? or a list such as {a,b} in one, curl would
+  # call another operation than the command names.
+  case "/${1#*://*/}" in
+    *'#'*|*\\*|*[{}[]*|*]*|*%2[eE]*|*/..|*/.|*/../*|*/./*|*/..[?]*|*/.[?]*|*[?]*[/?]*)
+      (die "validation_error" "an id in this request has characters that no id has. This request was not sent." 2) || kill -s USR1 $$
+      return 1 ;;
+  esac
+}
+
 # Returns: 0 ok (body on stdout) - 3 auth - 5 network/other. Bounded retry+backoff.
 
 record_managed_http_status() {
@@ -633,6 +646,7 @@ record_managed_http_status() {
 _http_get() {
   # $1 = full URL ; remaining args = extra curl args (e.g. -H "Name: value")
   url="$1"; shift
+  stays_in_api "$url" || return 5
   tmp=$(mktemp 2>/dev/null || printf '%s' "${TMPDIR:-/tmp}/beam.$$")
   attempt=1; max=3; delay=1
   while [ "$attempt" -le "$max" ]; do
@@ -758,6 +772,7 @@ api_read() {
 _http_send() {
   # $1 = method ; $2 = full URL ; $3 = body ('' for none) ; rest = extra curl args
   method="$1"; url="$2"; body="$3"; shift 3
+  stays_in_api "$url" || return 5
   tmp=$(mktemp 2>/dev/null || printf '%s' "${TMPDIR:-/tmp}/beam.$$")
   # As in _http_get: never toggle errexit here — it leaks to the caller.
   if [ -n "$body" ]; then
@@ -804,6 +819,7 @@ api_upload() {
   # $1 path, $2 multipart field name, $3 local file. Single attempt: uploads are writes.
   warn_if_loopback_was_ignored
   path="$1"; field="$2"; file="$3"
+  stays_in_api "$API_BASE$path" || return 5
   key="$(read_key)" || return 3
   ws="$(read_workspace 2>/dev/null || true)"
   tmp="$(mktemp 2>/dev/null || printf '%s' "${TMPDIR:-/tmp}/beam.$$")"
@@ -1845,6 +1861,7 @@ cmd_agents_delete() {
       return 0 ;;
   esac
   [ -n "$id" ] || die "validation_error" "usage: beam agents delete <agentId> --confirm <agentId>" 2
+  case "$id" in *[!A-Za-z0-9_-]*) die "validation_error" "that is not an agent id" 2 ;; esac
   shift || true
   confirm=""
   while [ $# -gt 0 ]; do

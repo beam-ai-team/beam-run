@@ -137,9 +137,12 @@ a draft** unless `--publish` is given. `--publish` runs `readiness` after all
 nodes and integrations are saved, and blocks publication if any required field
 or graph contract is incomplete. Every `--publish` needs the user's yes and then
 `--confirm` with the agent's ID, or `--confirm publish` for a new agent.
+`remove-node --publish` takes the node's ID. A `--dry-run` needs no `--confirm`.
 
 An update keeps the approval a step has when the spec leaves out
 `requires_consent`. Only an explicit `false` turns it off, and `steps` says so.
+A step is recognised by its objective, or by its tool when only the objective
+changed. When both changed, `steps` warns: set `requires_consent` on the new step.
 ```bash
 beam agent-builder deploy spec.json                  # create, draft
 beam agent-builder deploy spec.json --agent-id ID    # update existing
