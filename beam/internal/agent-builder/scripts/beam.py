@@ -83,9 +83,12 @@ import copy
 import datetime as dt
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import re
+import socket
+import ssl
 import sys
 import tempfile
 import time
@@ -275,8 +278,32 @@ def _check_ids(args):
                                 next_step="Ids have only letters, digits, - and _. Copy it from the command that lists it.")
 
 
+# What this command has changed in Beam so far. An error that comes later has to say so: to run the command again would do it twice.
+_DONE = {"saved": False, "published": False, "sending": False, "ids": {}}
+_NEVER_SENT = (ConnectionRefusedError, socket.gaierror, ssl.SSLCertVerificationError)
+
+
+def _unknown(method, path, why):
+    """A change whose answer is lost. Beam may have made it, so this never says that it didn't."""
+    _DONE["sending"] = False
+    return BeamError(f"{method} {path}: {why}. It is unknown if Beam made this change.", code="network_error", extra={"outcome": "unknown"})
+
+
+def _note_change(path, answer):
+    _DONE["saved"] = True
+    answer = answer if isinstance(answer, dict) else {}
+    found = {"agentId": answer.get("agentId"), "graphId": answer.get("draftGraphId")}
+    if path == "/agent-trigger":
+        found["triggerId"] = answer.get("id")
+    if re.fullmatch(r"/agent-graphs/[^/]+/publish", path):
+        _DONE["published"] = True
+        found["graphId"] = path.split("/")[2]
+    _DONE["ids"].update({k: v for k, v in found.items() if v})
+
+
 def _http(method, url, headers, body=None, params=None, timeout=HTTP_TIMEOUT):
     """Perform an HTTP request; return parsed JSON (or {} when the body is empty)."""
+    changes = method != "GET"
     path = urllib.parse.urlsplit(url)
     if path.query or path.fragment or re.search(r"[^A-Za-z0-9_/.~-]|/\.{1,2}(/|$)", path.path):
         raise BeamError("An id in this request has characters that no id has. This request was not sent.", code="validation_error")
@@ -292,18 +319,28 @@ def _http(method, url, headers, body=None, params=None, timeout=HTTP_TIMEOUT):
     for name, value in headers.items():
         # urllib repeats ordinary headers, the key among them, at the address a redirect names.
         req.add_unredirected_header(name, value)
+    path = path.path
     try:
+        _DONE["sending"] = changes
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             _record_managed_http_status(resp.status)
             text = resp.read().decode("utf-8", errors="replace")
+        answer = json.loads(text) if text.strip() else {}
+    except json.JSONDecodeError:
+        if changes:
+            raise _unknown(method, path, "the answer is not from Beam's API") from None
+        raise BeamError(f"{method} {path}: the answer is not from Beam's API.", code="network_error",
+                        next_step="A proxy or a sign-in page of your network may have answered. Run `beam doctor`.") from None
     except urllib.error.HTTPError as exc:
+        _DONE["sending"] = False
         _record_managed_http_status(exc.code)
         detail = ""
         try:
             detail = exc.read().decode("utf-8", errors="replace")
         except Exception:
             pass
-        path = urllib.parse.urlparse(url).path
+        if changes and (exc.code >= 500 or exc.code == 408):
+            raise _unknown(method, path, f"the server failed ({exc.code}) {detail[:300]}".rstrip()) from exc
         api_message = _api_error_message(detail)
         if exc.code in (401, 403):
             raise BeamError(
@@ -320,21 +357,20 @@ def _http(method, url, headers, body=None, params=None, timeout=HTTP_TIMEOUT):
                       "if it looks right, run `beam doctor`.",
             status=exc.code, api_message=api_message,
         )
-    except urllib.error.URLError as exc:
+    except (OSError, http.client.HTTPException) as exc:
+        reason = getattr(exc, "reason", None) or str(exc) or type(exc).__name__
+        if changes and not isinstance(reason, _NEVER_SENT):
+            raise _unknown(method, path, f"no answer came back ({reason})") from exc
+        _DONE["sending"] = False
         raise BeamError(
-            f"{method} {url} failed: cannot reach the Beam API ({exc.reason}).",
+            f"{method} {url} failed: cannot reach the Beam API ({reason})." + (" This change was not sent." if changes else ""),
             code="network_error",
             next_step="Check your connection and BEAM_API_URL, then run `beam doctor`.",
-        )
-    except (TimeoutError, OSError) as exc:
-        raise BeamError(f"{method} {url} failed: {exc}", code="network_error",
-                        next_step="Retry; if it persists, run `beam doctor`.")
-    if not text.strip():
-        return {}
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        return {"raw": text}
+        ) from exc
+    _DONE["sending"] = False
+    if changes:
+        _note_change(path, answer)
+    return answer
 
 
 def _api_error_message(detail):
@@ -417,12 +453,16 @@ class Api:
                 detail = exc.read().decode("utf-8", errors="replace")
             except Exception:
                 pass
-            raise BeamError(f"Could not obtain a Bearer token ({exc.code}): {detail}")
-        except urllib.error.URLError as exc:
-            raise BeamError(f"Could not reach {self.base}/auth/access-token: {exc.reason}")
-        token = data.get("idToken")
+            refused = exc.code in (400, 401, 403)
+            raise BeamError(f"Beam did not accept the saved sign-in ({exc.code}): {detail[:300]}" if refused else f"Beam's sign-in service failed ({exc.code}): {detail[:300]}",
+                            code="auth_error" if refused else "network_error", status=exc.code,
+                            next_step="Run `beam login --replace` and approve in the browser." if refused else "Run `beam doctor`.")
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            raise BeamError(f"Could not reach {self.base}/auth/access-token: {getattr(exc, 'reason', None) or exc}", code="network_error",
+                            next_step="Check your connection and BEAM_API_URL, then run `beam doctor`.")
+        token = data.get("idToken") if isinstance(data, dict) else None
         if not token:
-            raise BeamError("auth/access-token did not return an idToken.")
+            raise BeamError("Beam's sign-in service gave no token.", code="network_error", next_step="Run `beam doctor`.")
         self._bearer = token
         self._bearer_expires = time.time() + 55 * 60
         return token
@@ -2421,12 +2461,23 @@ def cmd_readiness(api, args):
 # Commands - create / deploy
 # ===========================================================================
 
+def _whole_graph(api, agent_id):
+    """The agent's draft. An update sends all steps back, so an answer without them must not count as an agent without steps."""
+    data = api.get(f"/agent-graphs/{agent_id}")
+    graph = data.get("graph") if isinstance(data, dict) else None
+    nodes = graph.get("nodes") if isinstance(graph, dict) else None
+    if not isinstance(nodes, list) or any(not isinstance(n, dict) or not n.get("id") for n in nodes):
+        raise BeamError("Beam's answer doesn't have the steps of this agent. Nothing was changed.", code="api_error",
+                        next_step=f"Check the agent with beam agent-builder get-graph {agent_id}")
+    return data
+
+
 def cmd_create(api, args):
     spec = _read_json_file(args.spec_file, "Spec file")
     _validate_spec(spec)
     _prepare_models(api, spec)
     if args.agent_id:
-        existing = api.get(f"/agent-graphs/{args.agent_id}")
+        existing = _whole_graph(api, args.agent_id)
         payload = build_payload_update(spec, existing)
         integrations = _integrations(spec)
         steps = _approval_steps(_keep_approvals(integrations, spec, existing, payload))
@@ -2475,7 +2526,7 @@ def cmd_deploy(api, args):
 
     # Step 1 - create or update --------------------------------------------
     if args.agent_id:
-        existing = api.get(f"/agent-graphs/{args.agent_id}")
+        existing = _whole_graph(api, args.agent_id)
         payload = build_payload_update(spec_no_integ, existing, integ_outputs)
         steps += _approval_steps(_keep_approvals(integrations, spec, existing, payload))
         _write_approvals(spec, integrations, payload)
@@ -2498,9 +2549,9 @@ def cmd_deploy(api, args):
         return {"dryRun": True, "nodeCount": len(payload["nodes"]),
                 "integrationCount": len(integrations), "payload": payload,
                 "integrationsToAttach": integrations, "steps": steps,
-                "note": ("'payload' is POSTed to create the agent. Integration "
+                "note": (f"'payload' is {'PUT to update' if args.agent_id else 'POSTed to create'} the agent. Integration "
                          "tool configs are NOT inside it by design - after "
-                         "creation each 'integrationsToAttach' entry is PATCHed "
+                         f"the {'update' if args.agent_id else 'creation'} each 'integrationsToAttach' entry is PATCHed "
                          "onto its node_key and links are re-resolved.")}
 
     if args.agent_id:
@@ -2510,7 +2561,8 @@ def cmd_deploy(api, args):
     agent_id = result.get("agentId")
     graph_id = result.get("draftGraphId")
     if not agent_id or not graph_id:
-        raise BeamError(f"Create/update did not return agentId/draftGraphId. Response: {result}")
+        raise BeamError(f"Beam's answer to the {'update' if args.agent_id else 'new agent'} has no agentId or draftGraphId, so the rest was not done. Answer: {json.dumps(result)[:300]}",
+                        code="network_error", extra={"outcome": "unknown"})
     verb = "Updated" if args.agent_id else "Created"
     progress(f"{verb} agent {agent_id} ({len(payload['nodes'])} nodes), draft graph {graph_id}")
     steps.append({"step": "create_or_update", "status": "ok",
@@ -2880,8 +2932,7 @@ def cmd_update_node_prompt(api, args):
     saved = (check.get("toolConfiguration") or {}).get("prompt")
     if saved != prompt:
         raise BeamError(
-            "Prompt update did not persist - toolConfiguration.prompt still "
-            "differs after the update. No change was made."
+            "The prompt in Beam is not the one that was sent, so check it before anything else."
         )
     published = False
     if args.publish:
@@ -2950,7 +3001,7 @@ def cmd_update_edge(api, args):
 
 
 def cmd_update_metadata(api, args):
-    data = api.get(f"/agent-graphs/{args.agent_id}")
+    data = _whole_graph(api, args.agent_id)
     graph = data.get("graph") or {}
     agent = graph.get("agent") or {}
     # Only send the metadata fields being changed; nodes are required by the
@@ -3003,7 +3054,7 @@ def cmd_add_node(api, args):
         _validate_tool_file(integration, "tool_function_name", "tool_name")
     if integration and "requires_consent" in ns:
         integration.setdefault("requires_consent", ns["requires_consent"])
-    existing = api.get(f"/agent-graphs/{args.agent_id}")
+    existing = _whole_graph(api, args.agent_id)
     existing_nodes = (existing.get("graph") or {}).get("nodes", []) or []
     if not isinstance(ns, dict) or not _objective(ns):
         raise BeamError("The new step needs an objective. Nothing was changed.", code="validation_error")
@@ -3166,7 +3217,7 @@ def cmd_add_node(api, args):
 
 
 def cmd_remove_node(api, args):
-    existing = api.get(f"/agent-graphs/{args.agent_id}")
+    existing = _whole_graph(api, args.agent_id)
     existing_nodes = (existing.get("graph") or {}).get("nodes", []) or []
     removed = next((n for n in existing_nodes if n["id"] == args.node_id), None)
     if not removed:
@@ -4606,9 +4657,9 @@ def cmd_agent_first_test(api, args):
         task = api.post("/agent-tasks", {"agentId": agent, "taskQuery": {"query": query}, "isTestTask": True})
     except (BeamError, OSError) as exc:
         raise BeamError("Could not verify submission. The test may already have started.",
-                        code=getattr(exc, "code", "network_error"), next_step=reconcile) from exc
+                        code=getattr(exc, "code", "network_error"), next_step=reconcile, extra=getattr(exc, "extra", None)) from exc
     if not isinstance(task, dict) or not task.get("id"):
-        raise BeamError("Could not verify task creation.", code="api_error", next_step=reconcile)
+        raise BeamError("Could not verify task creation.", code="api_error", next_step=reconcile, extra={"outcome": "unknown"})
     return {"agentId": agent, "graphId": draft["id"], "status": "started", "taskId": task["id"],
             "taskStatus": task.get("status"), "nextStep": f"beam tasks get {task['id']}"}
 
@@ -4883,10 +4934,10 @@ def _set_trigger_connection(api, args, draft, live_triggers, connections):
     try:
         api.t_post(f"/agents/{agent_id}/test-mode/start", body)
     except BeamError as exc:
-        raise BeamError(f"Test mode was stopped but could not be started again: {exc}",
-                        code=_translate_api_error(exc, agent_id).code, extra={"restartBody": body},
-                        next_step=f"Test mode is now off. Start it again with `beam test-mode start {agent_id}` "
-                                  "and the same --trigger-connection values.") from exc
+        raise BeamError(f"Test mode was stopped, and starting it again failed: {exc}",
+                        code=_translate_api_error(exc, agent_id).code, extra={**exc.extra, "restartBody": body},
+                        next_step=f"See if it is on with `beam test-mode status {agent_id}`. If it is off, start it with "
+                                  f"`beam test-mode start {agent_id}` and the same --trigger-connection values.") from exc
     after = _test_mode_status(api, agent_id)
     return {"updated": True, "restarted": True, "agentId": agent_id, "triggerId": args.trigger, "mode": "test",
             "connection": {"id": connection["id"], "name": connection["name"]},
@@ -5018,11 +5069,12 @@ def _start_test_tasks(api, agent_id, task_queries, row, started_key, pending):
                                              "isTestTask": True})
         except BeamError as exc:
             translated = _translate_api_error(exc, agent_id)
-            translated.extra = {**translated.extra, started_key: started, "notStarted": pending[index:]}
+            lost = "outcome" in translated.extra
+            translated.extra = {**translated.extra, started_key: started, "notStarted": pending[index + lost:], **({"unknown": pending[index]} if lost else {})}
             raise translated from exc
         if not isinstance(task, dict) or not task.get("id"):
-            raise BeamError("Beam did not create the test task; the agent may have no draft graph.",
-                            code="api_error", extra={started_key: started, "notStarted": pending[index:]},
+            raise BeamError("Beam's answer has no task id, so it is unknown if this test run started. The agent may have no draft graph.",
+                            code="api_error", extra={"outcome": "unknown", started_key: started, "unknown": pending[index], "notStarted": pending[index + 1:]},
                             next_step=f"Check the draft with `beam agents get {agent_id}`.")
         started.append(row(index, task))
     return started
@@ -5665,6 +5717,42 @@ def _check_confirmed(args):
                                   f"Then repeat the command with --confirm {expected}")
 
 
+def _how_to_check(command, agent_id, publishes):
+    if "trigger" in command:
+        return f"beam agent-builder get-triggers {agent_id or '<agentId>'} <entryNodeId>"
+    if not agent_id:
+        return "beam agents list"
+    if command.startswith("test-mode") and command not in ("test-mode-run", "test-mode-replay"):
+        return f"beam test-mode status {agent_id}"
+    if command in ("test-mode-run", "test-mode-replay", "agent-first-test", "test-node"):
+        return f"beam tasks list --agent-id {agent_id}"
+    if command == "connections-set":
+        return f"beam connections summary {agent_id}"
+    if "webhook" in command:
+        return f"beam agent-builder get-webhook {agent_id}"
+    return f"beam agents history {agent_id}" if publishes else f"beam agent-builder get-graph {agent_id}"
+
+
+def _tell_what_was_done(payload, args):
+    """Add to an error what this command changed before it. Then the way on is to look, and never to run the same command again."""
+    unknown = payload.get("outcome") == "unknown"
+    if not unknown and not _DONE["saved"]:
+        return
+    known = {name: getattr(args, field, None) for name, field in (("agentId", "agent_id"), ("graphId", "graph_id"), ("nodeId", "node_id"), ("triggerId", "trigger_id"))}
+    for name, value in {**known, **_DONE["ids"]}.items():
+        if isinstance(value, str) and value:
+            payload.setdefault(name, value)
+    if _DONE["saved"]:
+        payload["saved"] = True
+        payload["published"] = _DONE["published"]
+        payload["error"] += f" What this command did before that is saved{' and live' if _DONE['published'] else ''}."
+    if not payload.get("next") or payload.get("code") in ("network_error", "auth_error", "api_error") and args.command not in ("agent-first-test", "connections-set"):
+        agent = payload.get("agentId")
+        payload["next"] = f"Look at what Beam has now, before anything else: {_how_to_check(args.command, agent, args.command == 'publish' or getattr(args, 'publish', False))}"
+        if args.command in ("deploy", "create") and agent and not getattr(args, "agent_id", None):
+            payload["next"] += f". The agent exists, so go on with it: --agent-id {agent}. The same command without it makes a second agent"
+
+
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -5710,7 +5798,10 @@ def main(argv=None):
         if args.command in graph_mutations and not getattr(args, "dry_run", False):
             agent_id = result.get("agentId") or getattr(args, "agent_id", None)
             if agent_id:
-                result["readiness"] = _draft_readiness(api, agent_id)
+                try:
+                    result["readiness"] = _draft_readiness(api, agent_id)
+                except BeamError as exc:  # the change itself is made
+                    result["readiness"] = {"ready": False, "unverified": True, "error": str(exc), "next": f"beam agent-builder readiness {agent_id}"}
         print(json.dumps({"ok": True, "command": args.command, **result}, indent=2))
         return 0
     except BeamError as exc:
@@ -5719,6 +5810,7 @@ def main(argv=None):
         payload.update(getattr(exc, "extra", None) or {})
         if getattr(exc, "next_step", None):
             payload["next"] = exc.next_step
+        _tell_what_was_done(payload, args)
         print(json.dumps(payload, indent=2))
         # stderr stays human; note that stdout carries the machine-readable copy,
         # so callers must not merge the streams with 2>&1 before parsing JSON.
@@ -5727,11 +5819,14 @@ def main(argv=None):
             print(f"[beam.py] NEXT: {payload['next']}", file=sys.stderr)
         return EXIT_CODES.get(payload["code"], 1)
     except KeyboardInterrupt:
-        print(json.dumps({"ok": False, "command": args.command, "error": "interrupted"}))
+        payload = {"ok": False, "command": args.command, "error": "interrupted", **({"outcome": "unknown"} if _DONE["sending"] else {})}
+        _tell_what_was_done(payload, args)
+        print(json.dumps(payload))
         return 130
     except Exception as exc:  # noqa: BLE001 - surface unexpected errors as JSON too
-        print(json.dumps({"ok": False, "command": args.command,
-                          "error": f"Unexpected {type(exc).__name__}: {exc}"}, indent=2))
+        payload = {"ok": False, "command": args.command, "error": f"Unexpected {type(exc).__name__}: {exc}", **({"outcome": "unknown"} if _DONE["sending"] else {})}
+        _tell_what_was_done(payload, args)
+        print(json.dumps(payload, indent=2))
         print(f"[beam.py] UNEXPECTED ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
 

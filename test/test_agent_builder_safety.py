@@ -37,7 +37,11 @@ class Safety(unittest.TestCase):
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 seen.append((self.path, dict(self.headers)))
-                status, headers, body = answer(self.path)
+                try:
+                    status, headers, body = answer(self.path)
+                except ConnectionAbortedError:
+                    self.close_connection = True
+                    return
                 self.send_response(status)
                 for name, value in headers.items():
                     self.send_header(name, value)
@@ -865,6 +869,112 @@ class Safety(unittest.TestCase):
                     result = json.loads(run.stdout)
                     self.assertIs((result["payload"]["nodes"][1].get("toolConfiguration") or {}).get("requiresConsent"), tool and True)
                     self.assertEqual("Still ask a person first" in json.dumps(result["steps"]), bool(tool))
+
+    def answering(self, drop=(), status=(), answers=None):
+        """A server that carries out a request in drop and then closes the connection, and answers one in status with (code, body)."""
+        self.saved.unlink(missing_ok=True)
+        counts = {}
+        def answer(path):
+            one = path.split("?")[0]
+            counts[one] = counts.get(one, 0) + 1
+            wrote = bool(self.writes) and self.writes[-1][1] == path
+            for where, code, body, first in status:
+                if where == one and counts[one] >= first:
+                    return code, {}, body
+            if one in drop and wrote:
+                raise ConnectionAbortedError
+            body = {"/auth/access-token": {"idToken": "t"}, **(answers or {})}.get(one, {})
+            return 200, {}, json.dumps(body() if callable(body) else body)
+        url, _ = self.serve(answer)
+        return lambda *args, program="agent-builder": self.beam(*args, BEAM_API_KEY=KEY, BEAM_WORKSPACE_ID="w", BEAM_API_URL=url, BEAM_LOCAL_DEV="1", program=program)
+
+    STEP = {"id": "n", "objective": "Send it", "nodeType": "executionNode",
+            "toolConfiguration": {"id": "t", "toolFunctionName": "GPTAction_Custom_Send", "requiresConsent": False, "inputParams": [], "outputParams": []}}
+
+    def saved_agent(self, **more):
+        step = self.STEP
+        return {"/agent-graphs/agent": {"agentId": "agent", "draftGraphId": "graph", "graph": {"id": "graph", "nodes": [step]}},
+                "/agent-graphs/complete": {"agentId": "agent", "draftGraphId": "graph"}, "/agent-graphs/agent/nodes/lite": {"graphId": "graph", "nodes": [step]},
+                "/agent-graphs/agent/nodes/n": step, **more}
+
+    def test_a_change_without_an_answer_is_unknown(self):
+        """Beam can have made it. So no command may say that it wasn't, or ask to try again."""
+        prompt = self.home / "prompt.md"
+        prompt.write_text("Do it.")
+        spec, params = self.file(self.spec(("k", "Send", "Send it", {})), "spec.json"), self.file([], "params.json")
+        tool = self.file({"toolFunctionName": "Mail_Send", "toolName": "T"}, "tool.json")
+        for path, command in (("/agent-graphs/complete", ["deploy", spec]), ("/agent-graphs/complete", ["create", spec]), ("/agent-graphs/agent", ["deploy", spec, "--agent-id", "agent"]),
+                              ("/agent-graphs/update-node", ["attach-tool", "agent", "graph", "n", tool]), ("/agent-graphs/update-node", ["update-node-prompt", "agent", "n", str(prompt)]),
+                              ("/agent-graphs/agent/nodes/n/input-output-params", ["update-node-params", "agent", "n", "--input-params-file", params]),
+                              ("/agent-trigger/one", ["delete-trigger", "one", "--confirm", "one"]), ("/agent-trigger/one/toggle-deactivation", ["toggle-trigger", "one", "--confirm", "one"]),
+                              ("/agent/webhook", ["delete-webhook", "agent", "--confirm", "agent"]), ("/agents/agent/test-mode/stop", ["test-mode-stop", "agent"])):
+            for name, kind in (("dropped", {"drop": [path]}), ("gateway", {"status": [(path, 502, "bad gateway", 2 if path == "/agent-graphs/agent" else 1)]}),
+                               ("a page", {"status": [(path, 200, "<html>Sign in</html>", 2 if path == "/agent-graphs/agent" else 1)]})):
+                with self.subTest(command=command[0], name=name):
+                    run = self.answering(answers=self.saved_agent(**{"/agents/agent/test-mode/status": {"isTestModeEnabled": True, "currentTestRuns": 0, "maxTestRuns": 2}}), **kind)(*command)
+                    answer = json.loads(run.stdout)
+                    self.assertEqual((run.returncode, answer.get("outcome"), len(self.writes)), (5, "unknown", 1), run.stdout + run.stderr)
+                    self.assertIn("beam ", answer["next"])
+                    self.assertNotRegex(run.stdout + run.stderr, r"(?i)\bretry\b|try again|nothing was|not published|not deleted")
+                    if "trigger" not in command[0] and command[-1] != spec:
+                        self.assertEqual(answer["agentId"], "agent")
+
+    def test_a_failure_after_a_change_keeps_what_was_saved(self):
+        """Without the ids and that it is live, the same command again makes a second agent."""
+        spec = self.file(self.spec(("k", "Send", "Send it", {})), "spec.json")
+        lite = "/agent-graphs/agent/nodes/lite"
+        run = self.answering(status=[(lite, 400, "{}", 1)], answers=self.saved_agent())("deploy", spec)
+        answer = json.loads(run.stdout)
+        self.assertEqual((run.returncode, answer["saved"], answer["published"], answer["agentId"], answer["graphId"]), (5, True, False, "agent", "graph"))
+        self.assertIn("--agent-id agent", answer["next"])
+        self.assertNotRegex(run.stdout, r"(?i)\bretry\b")
+        for command in (["deploy", spec], ["update-node-consent", "agent", "n", "false"]):
+            with self.subTest(command):  # the last read only: the change itself went well
+                counts = {"deploy": 2, "update-node-consent": 2}
+                run = self.answering(status=[(lite, 400, "{}", counts[command[0]])], answers=self.saved_agent())(*command)
+                answer = json.loads(run.stdout)
+                self.assertEqual((run.returncode, answer["agentId"], answer["graphId"], answer["readiness"]["ready"]), (0, "agent", "graph", False), run.stdout)
+                self.assertIn("readiness agent", answer["readiness"]["next"])
+        trigger = self.file({"agentId": "11111111-1111-4111-8111-111111111111", "agentGraphNodeId": "22222222-2222-4222-8222-222222222222", "title": "t", "prompt": "p",
+                             "userDefinedFrequency": "week", "userDefinedFrequencyValue": 1, "userDefinedFrequencyDateTime": "2027-01-01T00:00:00Z", "timezone": "UTC",
+                             "configuration": {"beamAction": "Timer", "integrationIdentifier": "timer", "hasAttachment": False, "shouldTriggerOnReply": False}}, "trigger.json")
+        run = self.answering(status=[("/agent-trigger/11111111-1111-4111-8111-111111111111", 500, "{}", 1)], answers={"/agent-trigger": {"id": "tr"}})(
+            "create-trigger", trigger)
+        answer = json.loads(run.stdout)
+        self.assertEqual((run.returncode, answer["saved"], answer["triggerId"]), (5, True, "tr"), run.stdout + run.stderr)
+
+    def test_a_change_that_beam_refuses_or_never_got_was_not_made(self):
+        run = self.answering(status=[("/agent-trigger/one", 400, '{"message":"It is locked"}', 1)])("delete-trigger", "one", "--confirm", "one")
+        answer = json.loads(run.stdout)
+        self.assertEqual((run.returncode, "outcome" in answer, "saved" in answer), (5, False, False))
+        self.assertIn("It is locked", answer["error"])
+        run = self.beam("test-mode-stop", "agent", BEAM_API_KEY=KEY, BEAM_WORKSPACE_ID="w", BEAM_API_URL="http://127.0.0.1:9", BEAM_LOCAL_DEV="1")
+        self.assertEqual((run.returncode, "outcome" in json.loads(run.stdout)), (5, False), run.stdout)
+
+    def test_an_answer_without_steps_is_not_an_empty_agent(self):
+        """The whole graph is sent back with the change in it, so without its steps they would all be gone."""
+        new, spec = self.file({"name": "Post", "objective": "Post it"}), self.file(self.spec(("k", "Send", "Send it", {})), "spec.json")
+        for body in ("", "{}", "<html></html>", '{"graph":{}}', '{"graph":{"nodes":{}}}', "[]"):
+            for command in (["add-node", "agent", new], ["remove-node", "agent", "n", "--confirm", "n"], ["update-metadata", "agent", "--description", "x"],
+                            ["deploy", spec, "--agent-id", "agent"], ["create", spec, "--agent-id", "agent"]):
+                with self.subTest(body=body, command=command[0]):
+                    run = self.answering(status=[("/agent-graphs/agent", 200, body, 1)])(*command)
+                    self.assertEqual(self.writes, [], run.stdout)
+                    self.assertEqual((run.returncode, json.loads(run.stdout)["ok"]), (5, False), run.stdout)
+
+    def test_a_test_run_without_an_answer_is_not_called_not_started(self):
+        path = ROOT / "beam/internal/agent-builder/scripts/beam.py"
+        module = importlib.util.spec_from_file_location("beam_runs", path)
+        beam = importlib.util.module_from_spec(module)
+        module.loader.exec_module(beam)
+        beam._connection_context, beam._require_test_connections = (lambda *a: ({"test": {}}, None, {})), lambda *a: None
+        def post(path, body):
+            if body["taskQuery"] == "two":
+                raise beam.BeamError("lost", code="network_error", extra={"outcome": "unknown"})
+            return {"id": body["taskQuery"]}
+        with self.assertRaises(beam.BeamError) as stopped:
+            beam._start_test_tasks(type("A", (), {"post": staticmethod(post)}), "agent", ["one", "two", "three"], lambda i, t: t["id"], "started", ["one", "two", "three"])
+        self.assertEqual({k: stopped.exception.extra[k] for k in ("started", "unknown", "notStarted")}, {"started": ["one"], "unknown": "two", "notStarted": ["three"]})
 
 
 if __name__ == "__main__":
