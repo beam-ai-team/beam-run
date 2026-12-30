@@ -80,6 +80,10 @@ jobs:
         run: python3 test/test_agent_builder_safety.py
       - name: what each command does with its words and with a lost answer
         run: python3 test/test_commands.py
+      - name: MCP bridge
+        run: python3 test/test_bridge.py
+      - name: uninstall and a repeated install
+        run: python3 test/test_uninstall.py
 
       # No suite may edit a developer's real host configuration.
       - name: no real config touched

@@ -46,6 +46,7 @@ sh "$new/beam-run-main/beam/install.sh"
 ```
 
 To update later, run the same lines again. If the download fails, what you had keeps working.
+Files you changed or added in that copy are kept in a folder beside it, and the update says where.
 
 ### Codex
 

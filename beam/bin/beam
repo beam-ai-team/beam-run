@@ -122,11 +122,12 @@ SESSION_FILE="$SESSIONS_DIR/$SESSION_ID"
 #   - npx: `mcp-remote` (geelen) — the npm equivalent. NOT npm `mcp-proxy`, which is a
 #     DIFFERENT tool (stdio -> HTTP server) with incompatible args that silently fails.
 
+in_json() { printf '%s' "$1" | tr '[:cntrl:]' ' ' | sed 's/\\/\\\\/g; s/"/\\"/g'; }  # $1 as the inside of a JSON text
+
 die() {
   # Categorical exit codes agents can branch on:
   # 1 internal, 2 validation, 3 auth, 5 network, 6 still running
-  msg=$(printf '%s' "$2" | tr '[:cntrl:]' ' ' | sed 's/\\/\\\\/g; s/"/\\"/g')
-  printf '{"error":{"code":"%s","message":"%s"}}\n' "$1" "$msg" >&2
+  printf '{"error":{"code":"%s","message":"%s"}}\n' "$1" "$(in_json "$2")" >&2
   exit "$3"
 }
 
@@ -3289,7 +3290,7 @@ mcp_host_json() {
   #   has     succeed when the user has one
   #   add     write one for the user that starts $BEAM_REG_COMMAND, unless there is one
   #   point   change the old ones whose command is in $BEAM_REG_OLD, one per line, to $BEAM_REG_COMMAND
-  #   remove  take out the user's
+  #   remove  take out the user's, if it starts $BEAM_REG_COMMAND or is an old one whose command is in $BEAM_REG_OLD
   command -v python3 >/dev/null 2>&1 || return 1
   BEAM_REG_COMMAND="${BEAM_REG_COMMAND:-}" BEAM_REG_OLD="${BEAM_REG_OLD:-}" python3 -I - "$1" "$2" "$CONFIG_DIR/settings-backup" <<'PY'
 import hashlib, json, os, shlex, stat, sys, tempfile, time
@@ -3366,7 +3367,7 @@ def change(data):
         servers["beam"] = {"command": command, "args": ["mcp"]}
         data["mcpServers"] = servers
         changed = True
-    elif action == "remove" and "beam" in servers:
+    elif action == "remove" and (form(servers.get("beam")) == "current" or form(servers.get("beam")) == "old" and servers["beam"]["command"] in old):
         del servers["beam"]
         changed = True
     elif action == "point":
@@ -3689,23 +3690,58 @@ cmd_discovery() {
   exec "$discovery_bin" "$@"
 }
 
+own_command() {
+  # Whether ~/.local/bin/beam is Beam's: its launcher, or a link to a copy of Beam, also to one that is gone.
+  if is_launcher "$HOME/.local/bin/beam"; then return 0; fi
+  target="$(command_link_target)" || return 1
+  if installed_copy "$target"; then return 0; fi
+  case "$target" in */beam/bin/beam) [ ! -e "$target" ] || [ -f "$(dirname "$target")/mcp_proxy.py" ] ;; *) return 1 ;; esac
+}
+
+uninstall_entry() {
+  # $1 = a host's settings file. Takes out the entry Beam wrote there, and says which "beam" entries stay.
+  grep -q '"beam"' "$1" 2>/dev/null || return 0
+  if ! command -v python3 >/dev/null 2>&1; then
+    kept="$kept $1"; printf 'Reading %s needs Python 3. If it has a "beam" entry that starts Beam, take it out.\n' "$1" >&2; return 0
+  fi
+  BEAM_REG_COMMAND="$HOME/.config/beam-plugin/beam/bin/beam"
+  if [ ! -e "$HOME/.local/bin/beam" ] || own_command; then BEAM_REG_COMMAND="$HOME/.local/bin/beam"; fi
+  BEAM_REG_OLD="$(own_old_entries "$1"; printf '%s\n' "$(script_dir)/beam" "$HOME/.config/beam-plugin/beam/bin/beam")"
+  if mcp_host_json remove "$1"; then removed="$removed $1"; fi
+  left="$(mcp_host_json look "$1")" || left="user${TAB}unreadable${TAB}-${TAB}-"
+  while IFS="$TAB" read -r place kind _ folder; do
+    case "$place $kind" in
+      "user none") ;;
+      "user "*) kept="$kept $1"; printf 'Left as it is: the "beam" entry in %s. Beam did not write it.\n' "$1" >&2 ;;
+      *) printf 'Left as it is: the "beam" entry of the project %s in %s.\n' "$folder" "$1" >&2 ;;
+    esac
+  done <<EOF
+$left
+EOF
+}
+
 cmd_uninstall() {
-  removed=""; npm_left=""; own_link=""
+  # Takes away what Beam can recognise as its own, and says what it leaves.
+  removed=""; kept=""; npm_left=""; own_link=""
   # npm keeps its copy until npm removes it. With ~/.local as npm's own folder the link there is npm's.
   if target="$(command_link_target)" && [ -e "$target" ] && npm_copy "$target"; then own_link=1; fi
   if [ -n "$own_link" ] || npm_copy "$(script_dir)/beam" ||
     { [ -f "$(script_dir)/beam-launcher" ] && [ -n "$(sh "$(script_dir)/beam-launcher" --older-npm-copy 2>/dev/null)" ]; }; then npm_left=1; fi
-  # Undo the MCP registration we created, rather than leaving it to the user.
-  for cfg in "$HOME/.claude.json" "$HOME/.cursor/mcp.json"; do
-    if [ -f "$cfg" ] && mcp_host_json remove "$cfg" 2>/dev/null; then removed="$removed $cfg"; fi
-  done
-  if command -v claude >/dev/null 2>&1; then claude mcp remove beam >/dev/null 2>&1 || true; fi
+  uninstall_entry "$HOME/.claude.json"
+  [ "$(claude_settings)" = "$HOME/.claude.json" ] || uninstall_entry "$(claude_settings)"
+  uninstall_entry "$HOME/.cursor/mcp.json"
   rm -f "$HOME/.config/beam/plugin-caches"
-  if [ -z "$own_link" ] && { [ -L "$HOME/.local/bin/beam" ] || is_launcher "$HOME/.local/bin/beam"; }; then rm -f "$HOME/.local/bin/beam"; removed="$removed ~/.local/bin/beam"; fi
-  if [ -d "$HOME/.config/beam-plugin/beam" ]; then rm -rf "$HOME/.config/beam-plugin/beam"; removed="$removed ~/.config/beam-plugin/beam"; fi
-  printf '{"ok":true,"removed":"%s"}\n' "${removed# }"
+  if [ -n "$own_link" ]; then :
+  elif own_command; then rm -f "$HOME/.local/bin/beam"; removed="$removed ~/.local/bin/beam"
+  elif [ -e "$HOME/.local/bin/beam" ] || [ -L "$HOME/.local/bin/beam" ]; then
+    kept="$kept $HOME/.local/bin/beam"; printf 'Left as it is: %s. Beam did not make it.\n' "$HOME/.local/bin/beam" >&2
+  fi
+  if [ -e "$HOME/.config/beam-plugin/beam" ] || [ -L "$HOME/.config/beam-plugin/beam" ]; then
+    if sh "$(script_dir)/../install.sh" --remove; then removed="$removed ~/.config/beam-plugin/beam"; else kept="$kept $HOME/.config/beam-plugin/beam"; fi
+  fi
+  printf '{"ok":true,"removed":"%s","kept":"%s"}\n' "$(in_json "${removed# }")" "$(in_json "${kept# }")"
   if [ -n "$npm_left" ]; then printf 'The copy from npm is still there. Remove it with: npm uninstall -g @beam-ai/cli\n' >&2; fi
-  printf 'Credentials kept in %s (to remove one: beam logout <instance>).\n' "$CONFIG_DIR" >&2
+  if [ "$(profile_count)" -gt 0 ]; then printf 'Your sign-ins are still in %s, and their keys still work.%s\n' "$CONFIG_DIR" "$([ -z "$npm_left" ] || printf ' To end one, run beam logout <instance> before you remove the copy from npm.')" >&2; fi
   if [ -d "$CONFIG_DIR/settings-backup" ]; then
     printf 'Copies of your agents'"'"' settings files kept in %s. They can hold credentials of other servers. You can delete that folder.\n' "$CONFIG_DIR/settings-backup" >&2
   fi
