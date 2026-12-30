@@ -183,11 +183,16 @@ def _config_dir():
 
 def _base_url():
     candidate = os.environ.get("BEAM_API_URL", "").strip()
+    if (os.environ.get("BEAM_MANAGED_CONTEXT") == "1"
+            and (not candidate or _is_loopback_url(candidate) and not _local_development_enabled())):
+        # A host's key is for the address it came with, so production never takes its place.
+        raise BeamError("BEAM_API_URL is empty, or a localhost address without BEAM_LOCAL_DEV=1.",
+                        code="validation_error", next_step="Correct BEAM_API_URL in the host.")
     if _is_loopback_url(candidate) and not _local_development_enabled():
         return DEFAULT_API_URL
-    if candidate and not candidate.startswith("https://") and not _is_loopback_url(candidate):
+    if candidate and not candidate.lower().startswith("https://") and not _is_loopback_url(candidate):
         raise BeamError("BEAM_API_URL must start with https://, or the API key would travel unencrypted.",
-                        code="validation_error", next_step="Correct BEAM_API_URL where it is set, or unset it.")
+                        code="validation_error", next_step="Run `beam login` with your workspace's https:// address, or correct BEAM_API_URL where it is set.")
     return candidate or DEFAULT_API_URL
 
 

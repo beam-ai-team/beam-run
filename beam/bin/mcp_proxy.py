@@ -169,6 +169,18 @@ class KeepCredentialsAtSameAddress(urllib.request.HTTPRedirectHandler):
 urllib.request.install_opener(urllib.request.build_opener(KeepCredentialsAtSameAddress))
 
 
+class AddressIsNotHttps(Exception):
+    def __str__(self):
+        return ("The Beam address must start with https://, or the API key would travel unencrypted. Nothing was sent. "
+                "Run `beam login` with your workspace's https:// address, or correct BEAM_API_URL and BEAM_MCP_URL where they are set.")
+
+
+def check_address(url):
+    # Before urllib reads it: an address without a scheme is only "ValueError" there.
+    if not url.lower().startswith("https://") and not _is_loopback_url(url):
+        raise AddressIsNotHttps(url)
+
+
 def add_credentials(req, headers):
     # urllib repeats ordinary headers at the address a redirect names, also on another host.
     for name, value in headers.items():
@@ -176,6 +188,7 @@ def add_credentials(req, headers):
 
 
 def request_json(url, key):
+    check_address(url)
     req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
     add_credentials(req, {"x-api-key": key, "Authorization": "Bearer " + key})
     with urllib.request.urlopen(req, timeout=TIMEOUT) as response:
@@ -183,6 +196,7 @@ def request_json(url, key):
 
 
 def forward(msg, context):
+    check_address(context["mcp"])
     headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
     if context.get("workspace_id"):
         headers["current-workspace-id"] = context["workspace_id"]
@@ -309,6 +323,8 @@ def choose_checkout(arguments):
     except urllib.error.HTTPError as exc:
         problem = "The saved key for %s was rejected. Run `beam login --replace`." % name
         return None, problem if exc.code in (401, 403) else "Beam API error (HTTP %s)." % exc.code
+    except AddressIsNotHttps as exc:
+        return None, str(exc)
     except Exception as exc:
         return None, "Could not reach %s (%s). Nothing changed." % (name, type(exc).__name__)
     workspaces = user.get("workspaces") or ([user["workspace"]] if user.get("workspace") else [])
@@ -438,6 +454,9 @@ def main():
         except urllib.error.HTTPError as exc:
             message = "Beam rejected the saved key; run `beam login --replace`." if exc.code in (401, 403) else "Beam API error (HTTP %s)." % exc.code
             write(error(msg.get("id"), -32001, message))
+            continue
+        except AddressIsNotHttps as exc:
+            write(error(msg.get("id"), -32002, str(exc)))
             continue
         except Exception as exc:
             write(error(msg.get("id"), -32002, "Could not reach %s (%s)." % (context["instance_name"], type(exc).__name__)))
