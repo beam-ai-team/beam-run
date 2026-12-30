@@ -488,9 +488,15 @@ class Safety(StandIn):
         self.assertEqual(self.asks, [False])
 
     def test_an_approval_does_not_spread(self):
+        """Two steps of one name, one with an approval: deploy doesn't choose. With names of their own, each keeps its own."""
         now = [("Send it", "Mail_Send", False), ("Send it ", "Sms_Send", True)]
         for order in (now, now[::-1]):
-            self.assertEqual(self.update(order, [("Send it", "Mail_Send", {})])[0], [None])
+            self.update(order, [("Send it", "Mail_Send", {})], stops=True)
+        now = [("Send it", "Mail_Send", False), ("Text it", "Sms_Send", True)]
+        for order in (now, now[::-1]):
+            kept, steps = self.update(order, [("Send it", "Mail_Send", {})])
+            self.assertEqual(kept, [None])
+            self.assertIn('not in the spec: \\"Text it\\"', steps)
 
     def test_a_step_without_an_integration_can_ask(self):
         spec = {"agentName": "A", "agentDescription": "d", "nodes": [
@@ -609,10 +615,8 @@ class Safety(StandIn):
     def test_two_steps_of_one_name(self):
         now = [("Send it", "Mail_Send", True), ("Send it ", "Sms_Send", True)]
         for order in (now, now[::-1]):
-            kept, steps = self.update(order, [("Send it", "Mail_Send", {})])
-            self.assertEqual(kept, [True])
-            self.assertIn('not in the spec: \\"Send it\\"', steps)
-            self.assertEqual(self.update(order, [("Send it", "Slack_Send", {}), ("Mail it", "Mail_Send", {})])[0], [True, True])
+            for steps in ([("Send it", "Mail_Send", {})], [("Send it", "Slack_Send", {}), ("Mail it", "Mail_Send", {})]):
+                self.update(order, steps, stops=True)
         spec = {"agentName": "A", "agentDescription": "d", "integrations": [{"node_key": "b", "tool_function_name": "Mail_Send", "tool_name": "T"}], "nodes": [
             {"key": "entry", "name": "Entry", "objective": "Start", "is_entry": True, "edges": [{"target": "a"}, {"target": "b"}]},
             {"key": "a", "name": "First", "objective": "", "edges": []}, {"key": "b", "name": "Send", "objective": " ", "edges": []}]}
@@ -1275,30 +1279,96 @@ class Safety(StandIn):
                          integrations=[{"node_key": key, "tool_function_name": tool, "tool_name": "Mail"} for key, tool in (("small", tools[0]), ("large", tools[-1]))] if tools else [])
         return {**spec, **more}
 
-    def test_two_saved_steps_of_one_name_never_swap(self):
-        """Which of them Beam lists first says nothing about which one is meant."""
-        for turn, (small, large) in itertools.product((1, -1), (("Send email", "Send email to finance"), ("Send email to customer", "Send email"))):
-            with self.subTest("one tool", turn=turn, small=small):
-                spec = self.twins_spec(small, large, "Mail_Send")
-                for step, asks in zip(spec["integrations"], (False, True)):
-                    step["requires_consent"] = asks
-                run = self.playing(self.twins("Mail_Send", turn=turn))("deploy", self.file(spec), "--agent-id", "agent")
-                answer = json.loads(run.stdout)
-                self.assertEqual((run.returncode, self.writes, answer["code"]), (2, [], "validation_error"), run.stdout)
-                self.assertIn("2 steps with the objective 'Send email'", answer["error"])
-                self.assertIn("different objectives", answer["next"])
-            with self.subTest("two tools", turn=turn, small=small):
-                run = self.playing(self.twins("Mail_Send", "Chat_Post", turn=turn))("deploy", self.file(self.twins_spec(small, large, "Mail_Send", "Chat_Post")), "--agent-id", "agent")
+    def refuses_twins(self, saved, spec, *groups):
+        """Deploy stops before anything is written, names every group and says what to do."""
+        for turn in (1, -1):
+            run = self.playing([saved[0], *saved[1:][::turn]])("deploy", self.file(spec), "--agent-id", "agent")
+            answer = json.loads(run.stdout)
+            self.assertEqual((run.returncode, self.writes, answer["code"]), (2, [], "validation_error"), run.stdout)
+            self.assertEqual(answer["error"], "The agent has " + " and ".join(f"{n} steps with the objective {name!r}" for n, name in groups) + ", so it isn't clear which one this is. Nothing was changed.")
+            self.assertIn("different objectives in Beam", answer["next"])
+            self.assertRegex(answer["next"], "which step is which.*get-node --full.*the whole step with beam agent-builder update-node")
+
+    def test_two_saved_steps_of_one_name_are_never_told_apart(self):
+        """Neither the tool nor the order Beam lists them in says which one is meant."""
+        mail, chat = "Mail_Send", "Chat_Post"
+        two = (2, "Send email")
+        names = (("Send email", "Send email to finance"), ("Send email to customer", "Send email"))
+        for small, large in names:
+            for name, has, wants in (("one tool", (mail,), (mail,)), ("two tools", (mail, chat), (mail, chat)), ("swapped tools", (mail, chat), (chat, mail)),
+                                     ("both get the tool of one", (mail, chat), (chat,)), ("a tool neither has", (mail, chat), ("Text_Send",)), ("no tool", (mail, chat), ())):
+                with self.subTest(name, small=small):
+                    self.refuses_twins(self.twins(*has), self.twins_spec(small, large, *wants), two)
+        with self.subTest("both renamed in the spec, swapped tools"):
+            self.refuses_twins(self.twins(mail, chat), self.twins_spec("Send to customer", "Send to finance", chat, mail), two)
+        with self.subTest("three"):
+            saved = self.twins(mail, chat)
+            third = {**saved[-1], "id": "third", "toolConfiguration": {**saved[-1]["toolConfiguration"], "id": "tthird", "toolFunctionName": "Text_Send"}}
+            self.refuses_twins([*saved, third], self.twins_spec("Send email", "Send email to finance", mail, chat), (3, "Send email"))
+        with self.subTest("one is known by its name"):
+            self.refuses_twins(self.twins("GPTAction_Custom_Small", mail), self.twins_spec("Send email to customer", "Send email", "GPTAction_Custom_Small", mail), two)
+        for small, large in (*names, ("Send to customer", "Send to finance")):
+            with self.subTest("both have one function name", small=small):
+                self.refuses_twins(self.twins("GPTAction_Custom_Small"), self.twins_spec(small, large), two)
+
+    def test_every_group_of_equal_names_is_in_one_refusal(self):
+        entry = {"id": "e", "objective": "Start", "nodeType": "entryNode", "isEntryNode": True}
+        def saved(one, objective, kind, tool=None):
+            return {"id": one, "objective": objective, "nodeType": kind, **({"toolConfiguration": {"id": "t" + one, "toolFunctionName": tool}} if tool else {"isExitNode": True})}
+        mails = [saved("m1", "Send email", "executionNode", "Mail_Send"), saved("m2", "Send email", "executionNode", "Chat_Post")]
+        waits = [saved("w1", "Wait a day", "waitingNode", "GPTAction_Custom_W1"), saved("w2", "Wait a day", "waitingNode", "GPTAction_Custom_W2")]
+        ends = [saved("x1", "Done", "exitNode"), saved("x2", "Done", "exitNode")]
+        mail, wait, end = ("m", "Mail", "Send email", {}), ("w", "Pause", "Wait a day", {"node_type": "waitingNode"}), ("x", "End", "Done", {"node_type": "exitNode"})
+        for name, nodes, steps, groups in (("waiting", waits, [wait], [(2, "Wait a day")]), ("exit", ends, [end], [(2, "Done")]),
+                                           ("a group the spec leaves out", [*mails, *ends], [end], [(2, "Done")])):
+            with self.subTest(name):
+                self.refuses_twins([entry, *nodes], self.spec(*steps), *groups)
+        with self.subTest("all"):
+            run = self.playing([entry, *mails, *waits, *ends])("deploy", self.file(self.spec(mail, wait, end)), "--agent-id", "agent")
+            self.assertEqual((run.returncode, self.writes), (2, []), run.stdout)
+            self.assertIn("2 steps with the objective 'Send email' and 2 steps with the objective 'Wait a day' and 2 steps with the objective 'Done'", json.loads(run.stdout)["error"])
+
+    def rename(self, saved, one, objective):
+        """What the refusal says to do: read the whole step, change its objective, send the whole step back."""
+        answer = json.loads(self.playing(saved)("get-node", "agent", one, "--full").stdout)
+        answer["node"]["objective"] = objective
+        run = self.playing(saved)("update-node", "agent", "graph", self.file(answer, "node.json"))
+        node = next(n for n in saved if n["id"] == one)
+        self.assertEqual((run.returncode, [(w[1], w[2]["node"]) for w in self.writes]), (0, [("/agent-graphs/update-node", {**node, "objective": objective})]), run.stdout)
+        node["objective"] = objective
+
+    def test_renaming_steps_of_one_name_in_beam_lets_deploy_go_on(self):
+        """After that the same spec keeps each step as it is."""
+        for turn, tools in itertools.product((1, -1), (("Mail_Send",), ("Mail_Send", "Chat_Post"))):
+            with self.subTest(tools, turn=turn):
+                saved = self.twins(*tools, turn=turn)
+                new = {"small": "Send email to customer", "large": "Send email to finance"}
+                for one, objective in new.items():
+                    self.rename(saved, one, objective)
+                run = self.playing(saved)("deploy", self.file(self.twins_spec(new["small"], new["large"], *tools)), "--agent-id", "agent")
                 self.assertEqual(run.returncode, 0, run.stdout)
                 sent = {n["id"]: n for n in self.writes[0][2]["nodes"]}
                 self.assertEqual({e["targetAgentGraphNodeId"]: e["conditionGroups"][0]["rules"][0]["comparisonValue"] for e in sent["r"]["childEdges"]}, {"small": "100", "large": "1000"})
-                self.assertEqual({one: sent[one]["objective"] for one in ("small", "large")}, {"small": small, "large": large})
-                tools = {w[2]["node"]["id"]: w[2]["node"]["toolConfiguration"] for w in self.writes if w[1] == "/agent-graphs/update-node"}
-                self.assertEqual({one: (t["toolFunctionName"], t["requiresConsent"], t["integrationProviderId"], t["inputParams"][0]["staticValue"]) for one, t in tools.items()},
-                                 {"small": ("Mail_Send", False, "account of small", "small@example.com"), "large": ("Chat_Post", True, "account of large", "large@example.com")})
+                tools_sent = {w[2]["node"]["id"]: w[2]["node"]["toolConfiguration"] for w in self.writes if w[1] == "/agent-graphs/update-node"}
+                self.assertEqual({one: (sent[one]["objective"], t["toolFunctionName"], t["requiresConsent"], t["integrationProviderId"], t["inputParams"][0]["staticValue"]) for one, t in tools_sent.items()},
+                                 {"small": (new["small"], tools[0], False, "account of small", "small@example.com"), "large": (new["large"], tools[-1], True, "account of large", "large@example.com")})
+        for turn in (1, -1):
+            with self.subTest("exit steps", turn=turn):
+                new = {"small": "Paid", "large": "Refused"}
+                ends = [{"id": one, "objective": "Exit Node", "nodeType": "exitNode", "isExitNode": True, "xCoordinate": x} for one, x in (("small", 11), ("large", 22))][::turn]
+                saved = [*self.twins("Mail_Send")[:2], *ends]
+                spec = self.spec(("route", "Route", "Route by amount", {"node_type": "conditionNode", "edges": [{"target": "small"}, {"target": "large"}]}),
+                                 ("small", "Small", new["small"], {"node_type": "exitNode", "edges": []}), ("large", "Large", new["large"], {"node_type": "exitNode"}))
+                for one, objective in new.items():
+                    self.rename(saved, one, objective)
+                run = self.playing(saved)("deploy", self.file(spec), "--agent-id", "agent")
+                self.assertEqual(run.returncode, 0, run.stdout)
+                sent = {n["id"]: n for n in self.writes[0][2]["nodes"]}
+                self.assertEqual({one: sent[one]["objective"] for one in new}, new)
+                self.assertEqual({e["targetAgentGraphNodeId"]: e["conditionGroups"][0]["rules"][0]["comparisonValue"] for e in sent["r"]["childEdges"]}, {"small": "100", "large": "1000"})
 
     def test_two_steps_of_one_name_do_not_stop_other_changes(self):
-        """A spec can't have one objective twice, so deploy reaches such steps only when it knows them by their names."""
+        """Deploy goes on when it knows each of them by its own function name. A command for something else doesn't look at them."""
         mails, texts = ("Mail_Send",), ("GPTAction_Custom_Small", "GPTAction_Custom_Large")
         for turn, (name, tools, asks, command) in itertools.product((1, -1), (
                 ("another field", mails, True, ["update-metadata", "agent", "--name", "x"]),

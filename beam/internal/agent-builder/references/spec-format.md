@@ -663,9 +663,12 @@ the agent has now:
 Run it with `--dry-run` first. Under `changes` it lists what each step gets, which
 steps go, and what the spec says but an update doesn't use. The command stops,
 and names the steps, when two of them could be the same saved step, or when it
-can't tell which one a saved approval belongs to. If two saved steps have the
-same objective and the same tool, the user gives one of them another objective in
-Beam. Then run the command again, with the new objective in the spec.
+can't tell which one a saved approval belongs to. It also stops when the spec
+means one of several saved steps with the same objective: the tool doesn't say
+which one it is. The user gives these steps different objectives in Beam. Once
+the user has said which step is which, you can do it: read each step with
+`get-node --full`, change only its objective and save the whole step with
+`update-node`. Then run the command again, with the new objectives in the spec.
 
 Therefore: a full redeploy must include **every node you want to keep**, and
 node `name`/`tool_name` values must stay stable across updates so matching

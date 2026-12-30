@@ -1476,12 +1476,11 @@ def build_payload_update(spec, existing_graph_resp, integ_outputs=None, integrat
     # GmailAction_SendEmail, which never matches the derived
     # GPTAction_Custom_<Name>. Without this fallback every integration node is
     # dropped and recreated on each re-deploy (new UUIDs, triggers cascade off).
-    existing_by_objective = {
-        (n.get("objective") or "").strip(): n
-        for n in existing_nodes
-        if not n.get("isEntryNode") and n.get("nodeType") not in ("conditionNode", "loopingNode")
-        and (n.get("objective") or "").strip()
-    }
+    steps = [n for n in existing_nodes if not n.get("isEntryNode") and n.get("nodeType") not in ("conditionNode", "loopingNode")]
+    by_objective = {}
+    for n in steps:
+        by_objective.setdefault(_objective(n), []).append(n)
+    by_objective.pop("", None)
 
     spec_fn = {
         ns["key"]: _tool_function_name(ns.get("tool_name") or ns.get("name") or "")
@@ -1506,24 +1505,33 @@ def build_payload_update(spec, existing_graph_resp, integ_outputs=None, integrat
             match(ns, existing_entry)
         elif ns["key"] in spec_fn:
             match(ns, existing_by_fn.get(spec_fn[ns["key"]]))
+    # Steps that share an objective are told apart only by a function name of their own. A tool or the order would be a guess
+    # that can give a step the account, inputs or approval of another one.
+    tools, unclear = {i.get("node_key"): i.get("tool_function_name") for i in integrations or []}, {}
+    for ns in nodes_spec:
+        key, fn = ns["key"], spec_fn.get(ns["key"])
+        if ns.get("is_entry") or not fn and ns.get("node_type") != "exitNode" or fn and [get_fn(n) for n in steps].count(fn) == 1:
+            continue
+        for objective, same in by_objective.items():
+            meant = objective == _objective(ns) or _objective(ns) not in by_objective and any(
+                n["id"] not in owner and get_fn(n) and (get_fn(n) == tools.get(key) or fn and (get_fn(n) + "_").startswith(fn + "_")) for n in same)
+            if len(same) > 1 and meant:
+                unclear[objective] = len(same)
+    if unclear:
+        raise BeamError(
+            "The agent has " + " and ".join(f"{count} steps with the objective {objective!r}" for objective, count in unclear.items())
+            + ", so it isn't clear which one this is. Nothing was changed.", code="validation_error",
+            next_step="Ask the user to give these steps different objectives in Beam first. Once they have said which step is which, "
+                      "you can do it for them: read each step with beam agent-builder get-node --full, change only its objective and save the whole step "
+                      "with beam agent-builder update-node. Then use the new objectives in the spec.")
     for ns in nodes_spec:
         if ns["key"] in spec_fn:
             match(ns, next((n for fn, n in existing_by_fn.items() if fn.startswith(spec_fn[ns["key"]] + "_") and n["id"] not in owner), None))
     for ns in nodes_spec:
         if ns["key"] in spec_fn or ns.get("node_type") == "exitNode" and not ns.get("is_entry"):
-            saved = existing_by_objective.get(_objective(ns))
-            twins = [n for n in existing_nodes if _objective(ns) and _objective(n) == _objective(ns) and n["id"] not in owner
-                     and not n.get("isEntryNode") and n.get("nodeType") not in ("conditionNode", "loopingNode")]
-            if ns["key"] not in matched and len(twins) > 1:
-                tool = next((i.get("tool_function_name") for i in integrations or [] if i.get("node_key") == ns["key"]), None)
-                same = [n for n in twins if get_fn(n) == tool] if tool else twins
-                if len(same) > 1:
-                    raise BeamError(f"The agent has {len(same)} steps with the objective {_objective(ns)!r}, so it isn't clear which one this is. Nothing was changed.",
-                                    code="validation_error", next_step="Ask the user to give these steps different objectives in Beam first.")
-                saved = same[0] if same else saved
-            match(ns, saved)
+            match(ns, by_objective.get(_objective(ns), [None])[0])
     # A step with a new name and the same tool as before, if only one can be meant.
-    tools, new_names = {i.get("node_key"): i.get("tool_function_name") for i in integrations or []}, set()
+    new_names = set()
     for tool in dict.fromkeys(tools.values()):
         renamed = [ns for ns in nodes_spec if ns["key"] in spec_fn and ns["key"] not in matched and tools.get(ns["key"]) == tool]
         left = [n for n in existing_nodes if tool and get_fn(n) == tool and n["id"] not in owner and not n.get("isEntryNode") and n.get("nodeType") not in ("conditionNode", "loopingNode", "exitNode")]
