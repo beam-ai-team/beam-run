@@ -1380,14 +1380,18 @@ class Safety(StandIn):
         def saved(one, objective, tool):
             return {"id": one, "objective": objective, "nodeType": "executionNode", "toolConfiguration": {"id": "t" + one, "toolFunctionName": "GPTAction_Custom_" + tool, "requiresConsent": False}}
         by_name = r'By its name, step \'r\' can be any of these: "Check", "Draft"'
+        two_say = "Step 'r' has the name of %s but the objective of \"Draft for support\""
         for name, steps, objective, expected in (
                 ("endings, the objective says which", [("a", "Draft", "Review_a1"), ("b", "Check", "Review_b2"), ("c", "Draft for support", "Review_c3")], "Draft for support", "c"),
                 ("endings, equal objectives beside it", [("a", "Draft", "Review_a1"), ("b", "Draft", "Review_b2"), ("c", "Draft for support", "Review_c3")], "Draft for support", "c"),
-                ("one ending, the objective is another step's", [("a", "Draft", "Review_a1"), ("c", "Draft for support", "Mail")], "Draft for support", "c"),
+                ("one ending, the objective is another step's", [("a", "Draft", "Review_a1"), ("c", "Draft for support", "Mail")], "Draft for support", two_say % '"Draft"'),
+                ("endings, the objective is another step's", [("a", "Draft", "Review_a1"), ("b", "Check", "Review_b2"), ("c", "Draft for support", "Mail")], "Draft for support", two_say % '"Check", "Draft"'),
+                ("the exact name, the objective is another step's", [("a", "Draft", "Review"), ("c", "Draft for support", "Mail")], "Draft for support", "a"),
+                ("one name twice, the objective is an ending's", [("a", "Draft", "Review"), ("b", "Draft", "Review"), ("c", "Draft for support", "Review_c3")], "Draft for support", "c"),
                 ("one ending, a new objective", [("a", "Draft", "Review_a1"), ("c", "Other", "Mail")], "New", "a"),
                 ("endings, a new objective", [("a", "Draft", "Review_a1"), ("b", "Check", "Review_b2")], "New", by_name),
                 ("one name twice, the objective says which", [("a", "Draft", "Review"), ("b", "Check", "Review")], "Check", "b"),
-                ("one name twice, the objective is a third step's", [("a", "Draft", "Review"), ("b", "Check", "Review"), ("c", "Draft for support", "Mail")], "Draft for support", "c"),
+                ("one name twice, the objective is a third step's", [("a", "Draft", "Review"), ("b", "Check", "Review"), ("c", "Draft for support", "Mail")], "Draft for support", two_say % '"Check", "Draft"'),
                 ("one name twice, a new objective", [("a", "Draft", "Review"), ("b", "Check", "Review")], "New", by_name),
                 ("one name twice, equal objectives", [("a", "Draft", "Review"), ("b", "Draft", "Review")], "New", "2 steps with the objective 'Draft'"),
                 ("the exact name beside an ending", [("a", "Draft", "Review"), ("b", "Check", "Review_b2")], "New", "a")):
@@ -1412,6 +1416,35 @@ class Safety(StandIn):
             self.assertEqual((run.returncode, self.writes), (2, []), run.stdout)
             for reason in (by_name, "2 steps with the objective 'Send'", "Steps 'k' and 'l' both look like the step 'Log'"):
                 self.assertRegex(json.loads(run.stdout)["error"], reason)
+
+    def test_a_prompt_never_takes_over_the_step_whose_objective_it_has(self):
+        """A prompt that only drafts, and a step that sends. The spec has the name of one and the objective of the other."""
+        entry = {"id": "e", "objective": "Start", "nodeType": "entryNode", "isEntryNode": True}
+        def saved(one, objective, tool, to, **more):
+            return {"id": one, "objective": objective, "nodeType": "executionNode", "toolConfiguration": {"id": "t" + one, "toolFunctionName": tool, "requiresConsent": False, "outputParams": [],
+                    "inputParams": [{"id": "i" + one, "paramName": "to", "fillType": "static", "staticValue": to, "dataType": "string"}], **more}}
+        sends = saved("send", "Reply to the customer", "Mail_Send", "customer@example.com", integrationProviderId="support")
+        for name, tool in (("an ending", "GPTAction_Custom_Review_c3"), ("the exact name", "GPTAction_Custom_Review")):
+            steps = [entry, saved("draft", "Draft reply", tool, "reviewer@example.com"), sends]
+            for saved_turned, spec_turned in itertools.product((1, -1), repeat=2):
+                def deploy(name, objective, *more):
+                    spec = self.spec(("r", name, objective, {}))
+                    return self.playing(steps[::saved_turned])("deploy", self.file({**spec, "nodes": spec["nodes"][::spec_turned]}), "--agent-id", "agent", *more)
+                def kept():
+                    return [(n["id"], n["toolConfiguration"]["toolFunctionName"], n["toolConfiguration"]["inputParams"][0]["staticValue"]) for n in self.writes[0][2]["nodes"] if n["id"] != "e"]
+                with self.subTest(name, saved=saved_turned, spec=spec_turned):
+                    run = deploy("Review", "Reply to the customer", *([] if tool.endswith("Review") else ["--publish", "--confirm", "agent"]))
+                    if tool.endswith("Review"):
+                        self.assertEqual((run.returncode, kept()), (0, [("draft", tool, "reviewer@example.com")]), run.stdout)
+                        continue
+                    answer = json.loads(run.stdout)
+                    self.assertEqual((run.returncode, self.writes, answer["code"]), (2, [], "validation_error"), run.stdout)
+                    self.assertIn("""has the name of "Draft reply" but the objective of "Reply to the customer\"""", answer["error"])
+                    self.assertRegex(answer["next"], "Ask the user.*the objective in the spec that this step has in Beam.*a name in the spec that no other saved step has")
+                    run = deploy("Review", "Draft reply")
+                    self.assertEqual((run.returncode, kept()), (0, [("draft", tool, "reviewer@example.com")]), run.stdout)
+                    run = deploy("Answer", "Reply to the customer")
+                    self.assertEqual((run.returncode, kept()), (0, [("send", "Mail_Send", "customer@example.com")]), run.stdout)
 
     def test_every_group_of_equal_names_is_in_one_refusal(self):
         entry = {"id": "e", "objective": "Start", "nodeType": "entryNode", "isEntryNode": True}

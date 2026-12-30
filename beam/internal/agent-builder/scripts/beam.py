@@ -1510,13 +1510,19 @@ def build_payload_update(spec, existing_graph_resp, integ_outputs=None, integrat
         named = [n for n in working if fn and get_fn(n) == fn]
         if len(named) == 1:
             return named
-        return by_objective.get(_objective(ns)) or named or [n for n in working if fn and get_fn(n).startswith(fn + "_")]
+        ending = [n for n in working if fn and get_fn(n).startswith(fn + "_")]
+        aim = by_objective.get(_objective(ns), [])
+        # The name and the objective have to agree. If they say different steps, either can be the one.
+        if len(aim) == 1 and (named or ending) and not any(n["id"] == aim[0]["id"] for n in named + ending):
+            return aim + named + ending
+        return aim or named or ending
 
     # All candidates first, then what they say together. Nothing is matched until every step is clear.
     found = {ns["key"]: meant(ns) for ns in nodes_spec if not ns.get("is_entry") and (ns["key"] in spec_fn or ns.get("node_type") == "exitNode")}
     known = {n["id"] for some in found.values() for n in some}
     left = [n for n in working if n["id"] not in known]
     by_tool = {ns["key"]: meant(ns, left) for ns in nodes_spec if found.get(ns["key"]) == []}
+    objectives = {ns["key"]: _objective(ns) for ns in nodes_spec}
     same_objective, unclear, next_steps = {}, [], []
 
     def share_objective(some):
@@ -1525,7 +1531,12 @@ def build_payload_update(spec, existing_graph_resp, integ_outputs=None, integrat
         return groups
 
     for key, some in sorted(found.items()):
-        if len(some) > 1 and (not share_objective(some) or len({_objective(n) for n in some}) > 1):
+        aim = [n for n in some if len(some) > 1 and _objective(n) == objectives[key]]
+        if len(aim) == 1:
+            unclear.append(f"Step {key!r} has the name of {_quoted(sorted((n for n in some if n not in aim), key=_objective))} but the objective of {_quoted(aim)}, so it isn't clear which one it is.")
+            next_steps.append("Ask the user which one it is. If it is the one with the name, give it the objective in the spec that this step has in Beam. "
+                              "If it is the one with the objective, give it a name in the spec that no other saved step has.")
+        elif len(some) > 1 and (not share_objective(some) or len({_objective(n) for n in some}) > 1):
             unclear.append(f"By its name, step {key!r} can be any of these: {_quoted(sorted(some, key=_objective))}.")
             next_steps.append("Ask the user which one it is, and give it the objective in the spec that this step has in Beam.")
         rivals = [other for other, others in found.items() if len(some) == len(others) == 1 and some[0]["id"] == others[0]["id"]]
