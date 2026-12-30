@@ -145,6 +145,35 @@ class Safety(unittest.TestCase):
         run = self.beam("validate", BEAM_SESSION_ID="s", BEAM_API_KEY="another-key", BEAM_API_URL=url, BEAM_LOCAL_DEV="1")
         self.assertEqual((run.returncode, seen), (3, []), run.stdout)
 
+    def test_another_key_does_not_replace_a_removed_sign_in(self):
+        self.sign_in("BEAM_API_KEY=" + KEY)
+        self.saved.unlink()
+        url, seen = self.serve(lambda path: (200, {}, "{}"))
+        env = dict(BEAM_SESSION_ID="s", BEAM_API_KEY="another-key", BEAM_WORKSPACE_ID="other", BEAM_API_URL=url, BEAM_LOCAL_DEV="1")
+        for program, args in (("agent-builder", ["validate"]), ("agents", ["list"]), ("whoami", [])):
+            with self.subTest(program):
+                run = self.beam(*args, program=program, **env)
+                self.assertNotEqual(run.returncode, 0, run.stdout)
+                self.assertEqual(seen, [])
+
+    def test_a_host_s_local_address_is_not_replaced(self):
+        sent = self.home / "sent"
+        tools = self.path_without_python(curl='echo "$*" >> "%s"\nexit 7\n' % sent)
+        (Path(tools) / "python3").symlink_to(sys.executable)
+        proxy, seen = self.serve(lambda path: (200, {}, "{}"))
+        env = {"PATH": tools, "https_proxy": proxy, "LC_ALL": "C", "HOME": str(self.home), "BEAM_MANAGED_CONTEXT": "1", "BEAM_SESSION_ID": "s",
+               "BEAM_API_KEY": KEY, "BEAM_WORKSPACE_ID": "w", "BEAM_API_URL": "http://localhost:4000"}
+        for address, args, code, said in (("http://localhost:4000", ["agents", "list"], 2, "BEAM_LOCAL_DEV=1"), ("http://localhost:4000", ["agent-builder", "models"], 2, "BEAM_LOCAL_DEV=1"),
+                                          ("http://localhost ", ["agent-builder", "models"], 2, "BEAM_LOCAL_DEV=1"), (" ", ["agent-builder", "models"], 2, "BEAM_LOCAL_DEV=1"),
+                                          ("http://localhost\u00a0", ["agent-builder", "models"], 2, "BEAM_LOCAL_DEV=1"),
+                                          ("http://localhost:4000", ["workspace", "create", "Team --help Demo"], 2, "BEAM_LOCAL_DEV=1"),
+                                          ("http://localhost:4000", ["workspace", "create", "--help"], 0, "Usage"),
+                                          ("http://localhost:4000", ["whoami", "--help"], 0, "Usage")):
+            with self.subTest(address=address, args=args):
+                run = subprocess.run(["sh", str(ROOT / "beam/bin/beam"), *args], text=True, capture_output=True, timeout=30, env={**env, "BEAM_API_URL": address})
+                self.assertEqual((run.returncode, sent.exists(), seen), (code, False, []), run.stderr)
+                self.assertIn(said, run.stdout + run.stderr)
+
     def test_a_local_key_stays_local(self):
         url, seen = self.serve(lambda path: (200, {}, "{}"))
         self.sign_in("BEAM_API_KEY=" + KEY, "BEAM_API_URL=" + url)
@@ -171,19 +200,35 @@ class Safety(unittest.TestCase):
                 self.sign_in("BEAM_API_KEY=" + KEY, "BEAM_API_URL=" + address, "BEAM_CONNECT=1")
                 beam(*args, BEAM_CONFIG_DIR=str(self.home / "config"), BEAM_SESSION_ID="other")
                 self.assertNotIn("beam.invalid", sent.read_text() if sent.exists() else "")
+        for args, code in ((["whoami", "--help"], 0), (["agents", "delete", "--help"], 0), (["tasks", "list", "--help"], 0), (["mcp", "check", "--help"], 0), (["agents", "list", "--help"], 2)):
+            with self.subTest(args=args):
+                self.assertEqual(beam(*args, BEAM_API_URL="http://beam.invalid", BEAM_MCP_URL="http://beam.invalid").returncode, code)
+        run = beam("login", "local", BEAM_LOCAL_DEV="1", BEAM_LOCAL_API_URL="http://beam.invalid")
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertIn("BEAM_LOCAL_API_URL", run.stderr)
+        self.assertIn("correct BEAM_MCP_URL", beam("doctor", BEAM_MCP_URL="http://beam.invalid").stdout)
+        self.assertNotIn("beam.invalid", sent.read_text())
+        # Two sign-ins, and the session uses the good one: checkout names the fault and what repairs it.
+        self.sign_in("BEAM_API_KEY=" + KEY, "BEAM_API_URL=http://beam.invalid")
+        (self.saved.parent / "anz").write_text("BEAM_INSTANCE_ID=anz\nBEAM_INSTANCE_NAME=Beam ANZ\nBEAM_API_KEY=other\nBEAM_API_URL=https://api.anz.beamstudio.ai\n")
+        run = beam("checkout", "app", "w", BEAM_CONFIG_DIR=str(self.home / "config"), BEAM_SESSION_ID="other")
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertIn("beam login https://", run.stderr)
         for address in ("https://beam.invalid", "HTTPS://beam.invalid"):
             sent.write_text("")
             beam("agents", "list", BEAM_API_URL=address)
             self.assertIn(address, sent.read_text())
 
     def test_bridge_needs_https(self):
-        self.sign_in("BEAM_API_KEY=" + KEY, "BEAM_API_URL=http://beam.invalid")
         proxy, seen = self.serve(lambda path: (200, {}, "{}"))
-        run = subprocess.run([sys.executable, "-I", str(ROOT / "beam/bin/mcp_proxy.py")], text=True, capture_output=True, timeout=30,
-                             input='{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n',
-                             env={"PATH": os.environ["PATH"], "HOME": str(self.home), "BEAM_CONFIG_DIR": str(self.home / "config"), "BEAM_SESSION_ID": "s", "http_proxy": proxy})
-        self.assertIn("AddressIsNotHttps", run.stdout)
-        self.assertEqual(seen, [])
+        checkout = '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"beam_checkout","arguments":{"instance":"app","workspace":"w"}}}\n'
+        for address, (session, message) in itertools.product(("http://beam.invalid", "beam.invalid"), (("s", '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n'), ("new", checkout))):
+            with self.subTest(address=address, session=session):
+                self.sign_in("BEAM_API_KEY=" + KEY, "BEAM_API_URL=" + address)
+                run = subprocess.run([sys.executable, "-I", str(ROOT / "beam/bin/mcp_proxy.py")], text=True, capture_output=True, timeout=30, input=message,
+                                     env={"PATH": os.environ["PATH"], "HOME": str(self.home), "BEAM_CONFIG_DIR": str(self.home / "config"), "BEAM_SESSION_ID": session, "http_proxy": proxy})
+                self.assertIn("must start with https://", run.stdout)
+                self.assertEqual(seen, [])
 
     def test_a_repository_cannot_replace_the_bridge(self):
         repo = self.home / "repo"
