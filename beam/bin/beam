@@ -1350,6 +1350,10 @@ check_words() {
   known_words "$name" || return 0
   see="Nothing was done. See: beam $name --help"; words=0; flags=0
   while [ $# -gt 0 ]; do
+    # A command that has flags needs all its words, so the first flag comes after them. Else it would be taken for a missing one.
+    if is_flag "$1" && one_of "$1" "$plain $valued" && [ "$words" -lt "$most" ] && [ "$name" != login ]; then
+      die "validation_error" "beam $name needs $most $([ "$most" = 1 ] && printf 'id or text' || printf 'ids or texts') before its flags, and got $words. $see" 2
+    fi
     if ! is_flag "$1"; then
       words=$((words + 1))
       if [ "$words" -le "$ids" ] && [ -n "$1" ]; then need_ids "$1"; fi
@@ -1358,7 +1362,7 @@ check_words() {
       [ "$flags" = 0 ] || [ "$name" = login ] || die "validation_error" "ids and texts of beam $name go before its flags. $see" 2
     elif one_of "$1" "$plain"; then flags=1; shift
     elif ! one_of "$1" "$valued"; then die "validation_error" "beam $name has no ${1%%=*}. A value goes behind a space, not =. $see" 2
-    elif [ $# -gt 1 ] && ! { is_flag "$2" && one_of "$2" "$valued $plain"; }; then flags=1; shift 2
+    elif [ $# -gt 1 ] && ! is_flag "$2"; then flags=1; shift 2
     # Without a value the first asks for the key, and the second is answered by the command, with what to confirm.
     elif [ "$1" = --api-key ] || { [ "$1" = --confirm ] && [ $# -eq 1 ]; }; then flags=1; shift
     else die "validation_error" "$1 needs a value. $see" 2; fi

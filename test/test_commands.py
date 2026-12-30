@@ -204,6 +204,35 @@ class Commands(StandIn):
         run = self.nothing_happens(["login", "app", "secret-key"], 2)
         self.assertNotIn("secret-key", run.stdout + run.stderr)
 
+    def misses_a_word(self, half):
+        """A text or id that is missing is never taken from a flag behind it. This has every command that changes something."""
+        checked = 0
+        changing = [self.words(a["cli"]) for a in ACTIONS if a["safety"] != "read"] + [["tasks", "test", "a1", "q"]]
+        for words in changing[half::2]:
+            own = words[2:next((i for i, word in enumerate(words) if word.startswith("--")), len(words))]
+            flags = words[2 + len(own):]
+            for n in range(len(own)):
+                python = words[0] in ("agent-builder", "agent", "test-mode", "connections")  # its own parser, so once is enough
+                for more in ([], *([] if python else [["--draft"], ["--dry-run"]]), *([flags] if flags else [])):
+                    with self.subTest(words, given=n, more=more):
+                        run = self.nothing_happens(words[:2] + own[:n] + more, 2)
+                        self.assertTrue(run.stderr.strip(), run.stdout)
+                        checked += 1
+        self.assertGreater(checked, 60)
+
+    def test_a_missing_word_stops_every_change(self):
+        self.misses_a_word(0)
+
+    def test_a_missing_word_stops_every_change_too(self):
+        self.misses_a_word(1)
+
+    def test_a_flag_is_not_a_text(self):
+        for line in ("tasks create a1 --draft", "tasks create a1 --draft --confirm-live x", "tasks test a1 --confirm-live x", "tasks create --draft a1 q", "tasks submit-input t1 n1 p --draft",
+                     "tasks reject t1 n1 --confirm n1 --reason --dry-run", "tasks abort t1 --confirm t1 --reason -x", "tasks retry t1 --task-node-id n1 --feedback --dry-run", "tasks rate t1 --draft",
+                     "tasks delete --confirm t1", "workspace create --domain x", "templates create-agent --name x", "learning reject-job j1 --confirm j1 --keep-feedbacks --dry-run"):
+            with self.subTest(line):
+                self.assertTrue(self.said(self.nothing_happens(line.split(), 2))["message"])
+
     def test_logout_signs_out_the_instance_it_names(self):
         url, seen = self.serve(lambda path: (403, {}, "{}") if self.refuses_to_delete else (200, {}, "{}"))
         folder = self.home / "config/instances"
