@@ -1,5 +1,6 @@
 """What a text an agent reads, a cloned repository or a wrong setting must not make Beam do with the key. Local servers, invented keys."""
 import contextlib
+import functools
 import importlib.util
 import io
 import itertools
@@ -11,11 +12,70 @@ import shutil
 import subprocess
 import sys
 import unittest
+import urllib.parse
 
 from stand_in import KEY, ROOT, StandIn
 
 
+@functools.lru_cache()
+def load(path):
+    module = importlib.util.spec_from_file_location("beam_" + path.stem, path)
+    beam = importlib.util.module_from_spec(module)
+    module.loader.exec_module(beam)
+    return beam
+
+
 class Safety(StandIn):
+    def local(self, *args, answers=None, **more):
+        def answer(path):
+            body = (answers or {}).get(path.split("?")[0], {})
+            return (body(path) if body.__code__.co_varnames[:1] == ("path",) else body()) if callable(body) else body
+        self.same_in_every_order(args, answer)
+        return super().local(*args, answers=answers, **more)
+
+    def same_in_every_order(self, args, answer):
+        """Every deploy to an agent in this file goes through here. The order of the saved steps and of the spec says nothing,
+        so turning either around must give the same update, or the same refusal."""
+        if args[0] != "deploy" or "--agent-id" not in args:
+            return
+        beam, spec = load(ROOT / "beam/internal/agent-builder/scripts/beam.py"), json.loads(Path(args[1]).read_text())
+        beam.Api._bearer_token, beam.resolve_creds = lambda api: "t", lambda: (KEY, "w", "http://127.0.0.1:1")
+        def outcome(saved_turned, spec_turned):
+            def http(method, url, *_, params=None, **__):
+                self.assertEqual(method, "GET", url)
+                found = json.loads(json.dumps(answer(url.split(":1", 1)[1] + ("?" + urllib.parse.urlencode(params) if params else ""))))
+                for part in (found, found.get("graph")) if isinstance(found, dict) and saved_turned else ():
+                    if isinstance(part, dict) and isinstance(part.get("nodes"), list):
+                        part["nodes"].reverse()
+                return found
+            beam._http = http
+            path = self.file({**spec, "nodes": spec["nodes"][::-1]} if spec_turned else spec, "turned.json")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = beam.main(["deploy", path, "--agent-id", args[args.index("--agent-id") + 1], "--dry-run"])
+            said = json.loads(out.getvalue())
+            if code:
+                return code, said.get("code"), sorted(re.findall(r"\w+", said["error"]))
+            return code, self.without_new_ids(said["payload"], json.dumps(answer("/agent-graphs/agent"))), said["integrationsToAttach"]
+        first = outcome(False, False)
+        for turned in ((True, False), (False, True), (True, True)):
+            self.assertEqual(outcome(*turned), first, f"turned around: saved steps {turned[0]}, spec {turned[1]}")
+
+    @staticmethod
+    def without_new_ids(payload, before):
+        """The steps by id. A new id is random, so a new step goes by its objective. Where a step is drawn doesn't count."""
+        names = {n["id"]: n["id"] if json.dumps(n["id"]) in before else "new " + n["objective"] for n in payload["nodes"]}
+        def plain(value, key=None):
+            if isinstance(value, dict):
+                return {k: plain(v, k) for k, v in value.items() if k not in ("xCoordinate", "yCoordinate")}
+            if isinstance(value, list):
+                one = [plain(v) for v in value]
+                return sorted(one, key=json.dumps) if key == "parentEdges" else one
+            if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", value) and json.dumps(value) not in before:
+                return names.get(value, "new")
+            return names.get(value, value) if isinstance(value, str) else value
+        return {**plain({k: v for k, v in payload.items() if k != "nodes"}), "nodes": {names[n["id"]]: plain(n) for n in payload["nodes"]}}
+
     def docs(self, *args, link="guide.md", page=(200, {}, "the guide")):
         url, _ = self.serve(lambda path: (200, {}, "- [Loop](%s): loops\n- [Other](other.md): x" % link) if path == "/llms.txt" else page)
         return self.beam("docs", *args, BEAM_DOCS_URL=url)
@@ -1030,6 +1090,8 @@ class Safety(StandIn):
     def playing(self, saved, live=()):
         """A server that keeps what it is sent, so that what a command reads back is what it wrote."""
         draft, applied = [list(saved)], []
+        def now(path):
+            return {k: v(path) if callable(v) else v for k, v in self.graphs(list(live), draft[0]).items()}.get(path.split("?")[0], {})
         def answer(path):
             for method, where, body in self.writes[len(applied):]:
                 applied.append(where)
@@ -1037,12 +1099,13 @@ class Safety(StandIn):
                     draft[0] = body["nodes"]
                 elif where == "/agent-graphs/update-node":
                     draft[0] = [{**n, **body["node"]} if n["id"] == body["node"]["id"] else n for n in draft[0]]
-            one = path.split("?")[0]
-            answers = {"/auth/access-token": {"idToken": "t"}, **{k: v(path) if callable(v) else v for k, v in self.graphs(list(live), draft[0]).items()}}
-            return 200, {}, json.dumps(answers.get(one, {}))
+            return 200, {}, json.dumps({"idToken": "t"} if path == "/auth/access-token" else now(path))
         self.saved.unlink(missing_ok=True)
         url, _ = self.serve(answer)
-        return lambda *args: self.beam(*args, BEAM_API_KEY=KEY, BEAM_WORKSPACE_ID="w", BEAM_API_URL=url, BEAM_LOCAL_DEV="1")
+        def run(*args):
+            self.same_in_every_order(args, now)
+            return self.beam(*args, BEAM_API_KEY=KEY, BEAM_WORKSPACE_ID="w", BEAM_API_URL=url, BEAM_LOCAL_DEV="1")
+        return run
 
     def test_a_yes_covers_every_field_that_differs(self):
         """Also on the step the command is about. A field that nobody here knows is named by its own name."""
@@ -1311,6 +1374,45 @@ class Safety(StandIn):
             with self.subTest("both have one function name", small=small):
                 self.refuses_twins(self.twins("GPTAction_Custom_Small"), self.twins_spec(small, large), two)
 
+    def test_a_name_counts_only_if_one_saved_step_has_it(self):
+        """The same goes for a name with an ending of its own. Otherwise the objective decides, and if that doesn't, deploy stops."""
+        entry = {"id": "e", "objective": "Start", "nodeType": "entryNode", "isEntryNode": True}
+        def saved(one, objective, tool):
+            return {"id": one, "objective": objective, "nodeType": "executionNode", "toolConfiguration": {"id": "t" + one, "toolFunctionName": "GPTAction_Custom_" + tool, "requiresConsent": False}}
+        by_name = r'By its name, step \'r\' can be any of these: "Check", "Draft"'
+        for name, steps, objective, expected in (
+                ("endings, the objective says which", [("a", "Draft", "Review_a1"), ("b", "Check", "Review_b2"), ("c", "Draft for support", "Review_c3")], "Draft for support", "c"),
+                ("endings, equal objectives beside it", [("a", "Draft", "Review_a1"), ("b", "Draft", "Review_b2"), ("c", "Draft for support", "Review_c3")], "Draft for support", "c"),
+                ("one ending, the objective is another step's", [("a", "Draft", "Review_a1"), ("c", "Draft for support", "Mail")], "Draft for support", "c"),
+                ("one ending, a new objective", [("a", "Draft", "Review_a1"), ("c", "Other", "Mail")], "New", "a"),
+                ("endings, a new objective", [("a", "Draft", "Review_a1"), ("b", "Check", "Review_b2")], "New", by_name),
+                ("one name twice, the objective says which", [("a", "Draft", "Review"), ("b", "Check", "Review")], "Check", "b"),
+                ("one name twice, the objective is a third step's", [("a", "Draft", "Review"), ("b", "Check", "Review"), ("c", "Draft for support", "Mail")], "Draft for support", "c"),
+                ("one name twice, a new objective", [("a", "Draft", "Review"), ("b", "Check", "Review")], "New", by_name),
+                ("one name twice, equal objectives", [("a", "Draft", "Review"), ("b", "Draft", "Review")], "New", "2 steps with the objective 'Draft'"),
+                ("the exact name beside an ending", [("a", "Draft", "Review"), ("b", "Check", "Review_b2")], "New", "a")):
+            with self.subTest(name):
+                run = self.playing([entry, *[saved(*step) for step in steps]])("deploy", self.file(self.spec(("r", "Review", objective, {}))), "--agent-id", "agent")
+                if len(expected) == 1:
+                    self.assertEqual(run.returncode, 0, run.stdout)
+                    self.assertEqual([n["id"] for n in self.writes[0][2]["nodes"]], ["e", expected])
+                else:
+                    self.assertEqual((run.returncode, self.writes), (2, []), run.stdout)
+                    self.assertRegex(json.loads(run.stdout)["error"], expected)
+        with self.subTest("the way out it names"):
+            steps = [entry, saved("a", "Draft", "Review_a1"), saved("b", "Check", "Review_b2")]
+            answer = json.loads(self.playing(steps)("deploy", self.file(self.spec(("r", "Review", "New", {}))), "--agent-id", "agent").stdout)
+            self.assertIn("give it the objective in the spec that this step has in Beam", answer["next"])
+            self.playing(steps)("deploy", self.file(self.spec(("r", "Review", "Check", {}))), "--agent-id", "agent")
+            self.assertEqual([n["id"] for n in self.writes[0][2]["nodes"]], ["e", "b"])
+        with self.subTest("every reason in one answer"):
+            steps = [entry, saved("a", "Draft", "Review_a1"), saved("b", "Check", "Review_b2"), saved("m", "Send", "M1"), saved("n", "Send", "M2"), saved("z", "Log", "Log")]
+            spec = self.spec(("r", "Review", "New", {}), ("s", "Mail", "Send", {}), ("l", "Log", "Log it", {}), ("k", "Keep", "Log", {}))
+            run = self.playing(steps)("deploy", self.file(spec), "--agent-id", "agent")
+            self.assertEqual((run.returncode, self.writes), (2, []), run.stdout)
+            for reason in (by_name, "2 steps with the objective 'Send'", "Steps 'k' and 'l' both look like the step 'Log'"):
+                self.assertRegex(json.loads(run.stdout)["error"], reason)
+
     def test_every_group_of_equal_names_is_in_one_refusal(self):
         entry = {"id": "e", "objective": "Start", "nodeType": "entryNode", "isEntryNode": True}
         def saved(one, objective, kind, tool=None):
@@ -1326,7 +1428,7 @@ class Safety(StandIn):
         with self.subTest("all"):
             run = self.playing([entry, *mails, *waits, *ends])("deploy", self.file(self.spec(mail, wait, end)), "--agent-id", "agent")
             self.assertEqual((run.returncode, self.writes), (2, []), run.stdout)
-            self.assertIn("2 steps with the objective 'Send email' and 2 steps with the objective 'Wait a day' and 2 steps with the objective 'Done'", json.loads(run.stdout)["error"])
+            self.assertIn("2 steps with the objective 'Done' and 2 steps with the objective 'Send email' and 2 steps with the objective 'Wait a day'", json.loads(run.stdout)["error"])
 
     def rename(self, saved, one, objective):
         """What the refusal says to do: read the whole step, change its objective, send the whole step back."""

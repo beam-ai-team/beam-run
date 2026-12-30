@@ -647,7 +647,8 @@ waiting, looping).
 When you run `deploy --agent-id <id>`, `beam.py` puts your spec on top of what
 the agent has now:
 
-- **A step the spec matches** (by the tool it uses, then by its objective) keeps
+- **A step the spec matches** (by the function name Beam gave it, then by its
+  objective, and only if a single saved step can be meant) keeps
   everything the spec leaves out: prompt, criteria, model, account, approval and
   parameters. A text such as `personality` or `restrictions` stays too, unless
   the spec has it. To empty one, write it as `""`.

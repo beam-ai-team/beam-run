@@ -1462,12 +1462,8 @@ def build_payload_update(spec, existing_graph_resp, integ_outputs=None, integrat
     existing_nodes = (existing_graph_resp.get("graph") or {}).get("nodes", [])
 
     def get_fn(node):
-        return (node.get("toolConfiguration") or {}).get("toolFunctionName", "")
+        return (node.get("toolConfiguration") or {}).get("toolFunctionName") or ""
 
-    existing_by_fn = {
-        get_fn(n): n for n in existing_nodes
-        if not n.get("isEntryNode") and n.get("nodeType") not in ("conditionNode", "loopingNode", "exitNode")
-    }
     existing_entry = next((n for n in existing_nodes if n.get("isEntryNode")), None)
     existing_conditions = [n for n in existing_nodes if n.get("nodeType") == "conditionNode"]
 
@@ -1488,63 +1484,80 @@ def build_payload_update(spec, existing_graph_resp, integ_outputs=None, integrat
         if not ns.get("is_entry") and ns.get("node_type") not in ("conditionNode", "loopingNode", "exitNode")
     }
 
-    # The saved step each spec step is. The surest matches go first, and a saved step is never two spec steps.
-    matched, owner = {}, {}
+    # The saved step each spec step is. A saved step is never two spec steps.
+    matched, owner, new_names = {}, {}, set()
+    ask_which = "Ask the user which of them is that step. Give any other one a name and an objective that no saved step has."
+
+    def same_step(keys, saved):
+        return f"Steps {' and '.join(repr(key) for key in sorted(keys))} {'both' if len(keys) == 2 else 'all'} look like the step {_objective(saved)!r} that the agent has now."
 
     def match(ns, saved):
         if ns["key"] in matched or not saved:
             return
         if saved["id"] in owner:
-            raise BeamError(
-                f"Steps {owner[saved['id']]!r} and {ns['key']!r} both look like the step {_objective(saved)!r} that the agent has now. Nothing was changed.",
-                code="validation_error", next_step="Ask the user which of the two is that step. Give the other one a name and an objective that no saved step has.")
+            raise BeamError(same_step([owner[saved["id"]], ns["key"]], saved) + " Nothing was changed.", code="validation_error", next_step=ask_which)
         matched[ns["key"]], owner[saved["id"]] = saved, ns["key"]
 
-    for ns in nodes_spec:
-        if ns.get("is_entry"):
-            match(ns, existing_entry)
-        elif ns["key"] in spec_fn:
-            match(ns, existing_by_fn.get(spec_fn[ns["key"]]))
-    # Steps that share an objective are told apart only by a function name of their own. A tool or the order would be a guess
-    # that can give a step the account, inputs or approval of another one.
-    tools, unclear = {i.get("node_key"): i.get("tool_function_name") for i in integrations or []}, {}
-    for ns in nodes_spec:
-        key, fn = ns["key"], spec_fn.get(ns["key"])
-        if ns.get("is_entry") or not fn and ns.get("node_type") != "exitNode" or fn and [get_fn(n) for n in steps].count(fn) == 1:
-            continue
-        for objective, same in by_objective.items():
-            meant = objective == _objective(ns) or _objective(ns) not in by_objective and any(
-                n["id"] not in owner and get_fn(n) and (get_fn(n) == tools.get(key) or fn and (get_fn(n) + "_").startswith(fn + "_")) for n in same)
-            if len(same) > 1 and meant:
-                unclear[objective] = len(same)
-    if unclear:
-        raise BeamError(
-            "The agent has " + " and ".join(f"{count} steps with the objective {objective!r}" for objective, count in unclear.items())
-            + ", so it isn't clear which one this is. Nothing was changed.", code="validation_error",
-            next_step="Ask the user to give these steps different objectives in Beam first. Once they have said which step is which, "
-                      "you can do it for them: read each step with beam agent-builder get-node --full, change only its objective and save the whole step "
-                      "with beam agent-builder update-node. Then use the new objectives in the spec.")
-    for ns in nodes_spec:
-        if ns["key"] in spec_fn:
-            match(ns, next((n for fn, n in existing_by_fn.items() if fn.startswith(spec_fn[ns["key"]] + "_") and n["id"] not in owner), None))
-    for ns in nodes_spec:
-        if ns["key"] in spec_fn or ns.get("node_type") == "exitNode" and not ns.get("is_entry"):
-            match(ns, by_objective.get(_objective(ns), [None])[0])
+    tools = {i.get("node_key"): i.get("tool_function_name") for i in integrations or []}
+    working = [n for n in steps if n.get("nodeType") != "exitNode"]
+
+    def meant(ns, left=None):
+        """Every saved step this spec step can be. Only a list of one is a match: with more it isn't clear, and which one
+        Beam or the spec lists first says nothing. left: the steps no spec step means by name or objective, to compare the tool with."""
+        if left is not None:
+            return [n for n in left if tools.get(ns["key"]) and get_fn(n) == tools[ns["key"]]]
+        fn = spec_fn.get(ns["key"])
+        named = [n for n in working if fn and get_fn(n) == fn]
+        if len(named) == 1:
+            return named
+        return by_objective.get(_objective(ns)) or named or [n for n in working if fn and get_fn(n).startswith(fn + "_")]
+
+    # All candidates first, then what they say together. Nothing is matched until every step is clear.
+    found = {ns["key"]: meant(ns) for ns in nodes_spec if not ns.get("is_entry") and (ns["key"] in spec_fn or ns.get("node_type") == "exitNode")}
+    known = {n["id"] for some in found.values() for n in some}
+    left = [n for n in working if n["id"] not in known]
+    by_tool = {ns["key"]: meant(ns, left) for ns in nodes_spec if found.get(ns["key"]) == []}
+    same_objective, unclear, next_steps = {}, [], []
+
+    def share_objective(some):
+        groups = {_objective(n): len(by_objective[_objective(n)]) for n in some if len(by_objective.get(_objective(n), [])) > 1}
+        same_objective.update(groups)
+        return groups
+
+    for key, some in sorted(found.items()):
+        if len(some) > 1 and (not share_objective(some) or len({_objective(n) for n in some}) > 1):
+            unclear.append(f"By its name, step {key!r} can be any of these: {_quoted(sorted(some, key=_objective))}.")
+            next_steps.append("Ask the user which one it is, and give it the objective in the spec that this step has in Beam.")
+        rivals = [other for other, others in found.items() if len(some) == len(others) == 1 and some[0]["id"] == others[0]["id"]]
+        if len(rivals) > 1 and key == min(rivals):
+            unclear.append(same_step(rivals, some[0]))
+            next_steps.append(ask_which)
     # A step with a new name and the same tool as before, if only one can be meant.
-    new_names = set()
-    for tool in dict.fromkeys(tools.values()):
-        renamed = [ns for ns in nodes_spec if ns["key"] in spec_fn and ns["key"] not in matched and tools.get(ns["key"]) == tool]
-        left = [n for n in existing_nodes if tool and get_fn(n) == tool and n["id"] not in owner and not n.get("isEntryNode") and n.get("nodeType") not in ("conditionNode", "loopingNode", "exitNode")]
-        unsaid = any(i.get("tool_function_name") == tool and "input_params" not in i for i in integrations or [])
-        loses = any((n["toolConfiguration"].get("integrationProviderId") or unsaid and n["toolConfiguration"].get("inputParams")) for n in left)
-        if renamed and loses and (len(renamed) > 1 or len(left) > 1):
-            raise BeamError(
-                f"These steps use {tool} now and are not in the spec under their names: {_quoted(left)}. The spec has these as new, with the same tool: {_quoted(renamed)}. "
-                "It isn't clear which of them is the same step and keeps its account and inputs, so nothing was changed.", code="validation_error",
-                next_step="Ask the user. Give a step that goes on its old objective in the spec. Take one that is to go out first, with beam agent-builder remove-node.")
-        if len(renamed) == len(left) == 1:
-            match(renamed[0], left[0])
+    for tool in sorted({tools[key] for key, some in by_tool.items() if some}):
+        renamed = [ns for ns in nodes_spec if by_tool.get(ns["key"]) and tools[ns["key"]] == tool]
+        some = by_tool[renamed[0]["key"]]
+        if share_objective(some):
+            continue
+        if len(renamed) == len(some) == 1:
+            found[renamed[0]["key"]] = some
             new_names.add(renamed[0]["key"])
+            continue
+        unsaid = any(i.get("tool_function_name") == tool and "input_params" not in i for i in integrations or [])
+        if any((n["toolConfiguration"].get("integrationProviderId") or unsaid and n["toolConfiguration"].get("inputParams")) for n in some):
+            unclear.append(f"These steps use {tool} now and are not in the spec under their names: {_quoted(sorted(some, key=_objective))}. "
+                           f"The spec has these as new, with the same tool: {_quoted(sorted(renamed, key=_objective))}. "
+                           "It isn't clear which of them is the same step and keeps its account and inputs.")
+            next_steps.append("Ask the user. Give a step that goes on its old objective in the spec. Take one that is to go out first, with beam agent-builder remove-node.")
+    if same_objective:
+        unclear.insert(0, "The agent has " + " and ".join(f"{count} steps with the objective {objective!r}" for objective, count in sorted(same_objective.items()))
+                       + ", so it isn't clear which one this is.")
+        next_steps.insert(0, "Ask the user to give these steps different objectives in Beam first. Once they have said which step is which, "
+                             "you can do it for them: read each step with beam agent-builder get-node --full, change only its objective and save the whole step "
+                             "with beam agent-builder update-node. Then use the new objectives in the spec.")
+    if unclear:
+        raise BeamError(" ".join([*unclear, "Nothing was changed."]), code="validation_error", next_step=" ".join(dict.fromkeys(next_steps)))
+    for ns in nodes_spec:
+        match(ns, existing_entry if ns.get("is_entry") else next(iter(found.get(ns["key"], [])), None))
     conditions = [ns for ns in nodes_spec if ns.get("node_type") == "conditionNode" and not ns.get("is_entry")]
     for ns in conditions:
         match(ns, next((n for n in existing_conditions if _objective(n) and _objective(n) == _objective(ns)), None))
@@ -2029,7 +2042,7 @@ def _reused_approvals(integrations, spec, payload):
 def _check_one_step_each(keys, spec, payload):
     """After the update, a step is found again by its objective, so a second step with the same one could be taken for it."""
     objectives = [_objective(built) for built in payload["nodes"]]
-    for node, objective in zip(spec["nodes"], objectives):
+    for node, objective in sorted(zip(spec["nodes"], objectives), key=lambda pair: pair[0]["key"]):
         if node["key"] in keys and objectives.count(objective) > 1:
             raise BeamError(f"Step {node['key']!r} has the same objective as another step: {objective!r}. Nothing was changed.",
                             code="validation_error", next_step="Give each step its own objective. A step that exists already keeps "
