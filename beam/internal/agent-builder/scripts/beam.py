@@ -1511,7 +1511,17 @@ def build_payload_update(spec, existing_graph_resp, integ_outputs=None, integrat
             match(ns, next((n for fn, n in existing_by_fn.items() if fn.startswith(spec_fn[ns["key"]] + "_") and n["id"] not in owner), None))
     for ns in nodes_spec:
         if ns["key"] in spec_fn or ns.get("node_type") == "exitNode" and not ns.get("is_entry"):
-            match(ns, existing_by_objective.get(_objective(ns)))
+            saved = existing_by_objective.get(_objective(ns))
+            twins = [n for n in existing_nodes if _objective(ns) and _objective(n) == _objective(ns) and n["id"] not in owner
+                     and not n.get("isEntryNode") and n.get("nodeType") not in ("conditionNode", "loopingNode")]
+            if ns["key"] not in matched and len(twins) > 1:
+                tool = next((i.get("tool_function_name") for i in integrations or [] if i.get("node_key") == ns["key"]), None)
+                same = [n for n in twins if get_fn(n) == tool] if tool else twins
+                if len(same) > 1:
+                    raise BeamError(f"The agent has {len(same)} steps with the objective {_objective(ns)!r}, so it isn't clear which one this is. Nothing was changed.",
+                                    code="validation_error", next_step="Ask the user to give these steps different objectives in Beam first.")
+                saved = same[0] if same else saved
+            match(ns, saved)
     # A step with a new name and the same tool as before, if only one can be meant.
     tools, new_names = {i.get("node_key"): i.get("tool_function_name") for i in integrations or []}, set()
     for tool in dict.fromkeys(tools.values()):

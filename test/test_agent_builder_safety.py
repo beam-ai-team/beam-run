@@ -1257,6 +1257,61 @@ class Safety(StandIn):
                 self.assertEqual((run.returncode, self.writes), (2, []), run.stdout)
                 self.assertIn("Notify", json.loads(run.stdout)["error"])
 
+    def twins(self, *tools, turn=1, asks=True):
+        """An agent whose branch leads to two steps with one objective. asks: the second one asks a person."""
+        entry = {"id": "e", "objective": "Start", "nodeType": "entryNode", "isEntryNode": True, "childEdges": [{"id": "er", "sourceAgentGraphNodeId": "e", "targetAgentGraphNodeId": "r", "condition": ""}]}
+        def rule(value):
+            return [{"rules": [{"sourceNodeId": "e", "sourceOutputParamName": "amount", "operator": "less_than", "comparisonValueType": "static", "comparisonValue": value}], "nextGroupOperator": None}]
+        route = {"id": "r", "objective": "Route by amount", "nodeType": "conditionNode", "nodeConfigurations": {"conditionType": "rule_based"}, "childEdges": [
+            {"id": "r" + end, "sourceAgentGraphNodeId": "r", "targetAgentGraphNodeId": end, "condition": end, "conditionGroups": rule(value)} for end, value in (("small", "100"), ("large", "1000"))]}
+        steps = [{"id": one, "objective": "Send email", "nodeType": "executionNode", "toolConfiguration": {
+            "id": "t" + one, "toolFunctionName": tool, "toolName": "Mail", "requiresConsent": asked, "integrationProviderId": "account of " + one, "outputParams": [],
+            "inputParams": [{"id": "i" + one, "paramName": "to", "fillType": "static", "staticValue": one + "@example.com", "dataType": "string"}]}}
+            for one, tool, asked in (("small", tools[0], False), ("large", tools[-1], asks))]
+        return [entry, route, *steps[::turn]]
+
+    def twins_spec(self, small, large, *tools, **more):
+        spec = self.spec(("route", "Route", "Route by amount", {"node_type": "conditionNode", "edges": [{"target": "small"}, {"target": "large"}]}), ("small", "Small", small, {"edges": []}), ("large", "Large", large, {}),
+                         integrations=[{"node_key": key, "tool_function_name": tool, "tool_name": "Mail"} for key, tool in (("small", tools[0]), ("large", tools[-1]))] if tools else [])
+        return {**spec, **more}
+
+    def test_two_saved_steps_of_one_name_never_swap(self):
+        """Which of them Beam lists first says nothing about which one is meant."""
+        for turn, (small, large) in itertools.product((1, -1), (("Send email", "Send email to finance"), ("Send email to customer", "Send email"))):
+            with self.subTest("one tool", turn=turn, small=small):
+                spec = self.twins_spec(small, large, "Mail_Send")
+                for step, asks in zip(spec["integrations"], (False, True)):
+                    step["requires_consent"] = asks
+                run = self.playing(self.twins("Mail_Send", turn=turn))("deploy", self.file(spec), "--agent-id", "agent")
+                answer = json.loads(run.stdout)
+                self.assertEqual((run.returncode, self.writes, answer["code"]), (2, [], "validation_error"), run.stdout)
+                self.assertIn("2 steps with the objective 'Send email'", answer["error"])
+                self.assertIn("different objectives", answer["next"])
+            with self.subTest("two tools", turn=turn, small=small):
+                run = self.playing(self.twins("Mail_Send", "Chat_Post", turn=turn))("deploy", self.file(self.twins_spec(small, large, "Mail_Send", "Chat_Post")), "--agent-id", "agent")
+                self.assertEqual(run.returncode, 0, run.stdout)
+                sent = {n["id"]: n for n in self.writes[0][2]["nodes"]}
+                self.assertEqual({e["targetAgentGraphNodeId"]: e["conditionGroups"][0]["rules"][0]["comparisonValue"] for e in sent["r"]["childEdges"]}, {"small": "100", "large": "1000"})
+                self.assertEqual({one: sent[one]["objective"] for one in ("small", "large")}, {"small": small, "large": large})
+                tools = {w[2]["node"]["id"]: w[2]["node"]["toolConfiguration"] for w in self.writes if w[1] == "/agent-graphs/update-node"}
+                self.assertEqual({one: (t["toolFunctionName"], t["requiresConsent"], t["integrationProviderId"], t["inputParams"][0]["staticValue"]) for one, t in tools.items()},
+                                 {"small": ("Mail_Send", False, "account of small", "small@example.com"), "large": ("Chat_Post", True, "account of large", "large@example.com")})
+
+    def test_two_steps_of_one_name_do_not_stop_other_changes(self):
+        """A spec can't have one objective twice, so deploy reaches such steps only when it knows them by their names."""
+        mails, texts = ("Mail_Send",), ("GPTAction_Custom_Small", "GPTAction_Custom_Large")
+        for turn, (name, tools, asks, command) in itertools.product((1, -1), (
+                ("another field", mails, True, ["update-metadata", "agent", "--name", "x"]),
+                ("another step", mails, True, ["add-node", "agent", self.file({"name": "Log", "objective": "Log it"}, "node.json"), "--source-node-id", "large"]),
+                ("known by their names", texts, False, ["deploy", self.file(self.twins_spec("Send email", "Send email to finance", personality="Be kind"), "spec.json"), "--agent-id", "agent"]))):
+            with self.subTest(name, turn=turn):
+                run = self.playing(self.twins(*tools, turn=turn, asks=asks))(*command)
+                self.assertEqual((run.returncode, [w[1] for w in self.writes][:1]), (0, ["/agent-graphs/agent"]), run.stdout)
+                sent = {n["id"]: n for n in self.writes[0][2]["nodes"]}
+                self.assertEqual({one: (sent[one]["toolConfiguration"]["requiresConsent"], sent[one]["toolConfiguration"]["integrationProviderId"]) for one in ("small", "large")},
+                                 {"small": (False, "account of small"), "large": (asks, "account of large")})
+                self.assertEqual({e["targetAgentGraphNodeId"]: e["conditionGroups"][0]["rules"][0]["comparisonValue"] for e in sent["r"]["childEdges"]}, {"small": "100", "large": "1000"})
+
     def test_an_update_keeps_the_rules_of_a_branch(self):
         entry = {"id": "e", "objective": "Start", "nodeType": "entryNode", "isEntryNode": True}
         def rules(source):
