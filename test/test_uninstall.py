@@ -91,7 +91,7 @@ class Uninstall(StandIn):
         self.install()
         (self.tree / "playbooks/mine.md").write_text("my own")
         (self.tree / "playbooks/get-oriented.md").write_text("changed by me")
-        (self.tree / "bin/__pycache__").mkdir()
+        (self.tree / "bin/__pycache__").mkdir(exist_ok=True)
         (self.tree / "bin/__pycache__/x.pyc").write_text("x")
         answer, said = self.uninstall()
         self.assertFalse(self.tree.exists())
