@@ -142,8 +142,8 @@ or graph contract is incomplete. Every `--publish` needs the user's yes and then
 Publishing makes the **whole draft** live, not only this change. Without the
 `--confirm`, the command names every step that differs from the live version and
 the fields that do (`alsoLive`), also when only the order of a step's routes
-differs, and any trigger that goes. One `--confirm` is the yes to all of it, so
-show the user the whole message.
+differs, as Beam returned it, and any trigger that goes. One `--confirm` is the
+yes to all of it, so show the user the whole message.
 
 After a lost answer, `saved` and `published` are `null` when nobody knows. `false`
 means that it surely didn't happen.

@@ -207,8 +207,9 @@ An outgoing connection. Listed in the source node's `edges` array.
 - `target` — the `key` of the destination node.
 - `condition` — for `conditionNode` (`llm_based`) edges, a natural-language
   string. `""` on a normal sequential edge.
-- `condition_groups` — for `conditionNode` (`rule_based`) edges only. In an update,
-  leaving it out (or `null`) keeps the saved rules, and `[]` takes them away.
+- `condition_groups` — for `conditionNode` (`rule_based`) edges only. An update
+  needs the rules in the spec too. Without them Beam refuses the update, and
+  nothing changes. `[]` takes the rules away.
 
 **A non-condition node has exactly one outgoing edge** (or zero if it is the
 last node). Multiple unconditional edges from one node is not "run both" — it is
@@ -653,8 +654,9 @@ the agent has now:
 - **A step with a new objective and the same integration** is still that step, if
   only one can be meant. If not, and an account or inputs would be lost, the
   command stops and names the steps.
-- **An edge between the same two steps** keeps its condition, rules, name and
-  attachment setting when the spec leaves them out. `changes` says when rules go.
+- **An edge between the same two steps** keeps its condition, name and attachment
+  setting when the spec leaves them out. Its rules (`condition_groups`) have to be
+  in the spec, otherwise Beam refuses the update. `changes` says when rules go.
 - **A step with no match** is built new.
 - **A step the agent has and the spec doesn't** is removed.
 

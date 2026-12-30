@@ -1959,9 +1959,24 @@ def _check_consent(agent_id, graph_id, node_id, expected, saved_node):
                       f"update-node-consent {agent_id} {node_id} {str(expected).lower()}. Verify before continuing.")
 
 
-def _check_tool(agent_id, graph_id, node_id, expected, saved_node):
+_PROMPT_ONLY = ("custom_gpt_tool", "gpt_tool")
+
+
+def _is_copy_of(api, asked, saved_node):
+    """Beam saves a prompt-only tool as a copy with a name of its own. An integration keeps its name."""
+    kind = ((saved_node.get("toolConfiguration") or {}).get("originalTool") or {}).get("type")
+    if not _tool(saved_node) or kind and kind not in _PROMPT_ONLY:
+        return False
+    try:
+        found = (api.get("/tool/active-tools", params={"type": "custom_integration_tool", "searchKeyword": asked}) or {}).get("tools") or []
+    except BeamError:
+        return False
+    return any(t.get("toolFunctionName") == asked and t.get("type") in _PROMPT_ONLY for t in found)
+
+
+def _check_tool(api, agent_id, graph_id, node_id, expected, saved_node):
     """Beam can answer that it saved a tool while the step still has another one, which would then run."""
-    if _tool(saved_node) != expected:
+    if _tool(saved_node) != expected and not _is_copy_of(api, expected, saved_node):
         raise BeamError(
             f"Step {_objective(saved_node) or node_id!r} should have the tool {expected}, but Beam has {_tool(saved_node) or 'no tool'} on it. Stop before testing or publishing.",
             code="validation_error", extra={"agentId": agent_id, "graphId": graph_id, "nodeId": node_id, "expectedTool": expected, "savedTool": _tool(saved_node)},
@@ -2141,7 +2156,7 @@ def do_verify(api, agent_id, node_list=None, *, consent=None, tools=None, graph_
     # Reuse the post-relink reads so a later patch cannot silently undo a tool or an approval.
     saved = {node["id"]: node for node in details if node.get("id")}
     for node_id, expected in (tools or {}).items():
-        _check_tool(agent_id, graph_id, node_id, expected, saved.get(node_id, {}))
+        _check_tool(api, agent_id, graph_id, node_id, expected, saved.get(node_id, {}))
     for node_id, expected in (consent or {}).items():
         _check_consent(agent_id, graph_id, node_id, expected, saved.get(node_id, {}))
     all_ok = True
@@ -2463,7 +2478,7 @@ def cmd_search_tools(api, args):
         # keeping every real beam_tool - including Beam-native tools like web
         # search that carry no integrationProvider. Filtering on the provider
         # instead would wrongly hide those real tools.
-        if args.managed_only and t.get("type") in ("custom_gpt_tool", "gpt_tool"):
+        if args.managed_only and t.get("type") in _PROMPT_ONLY:
             continue
         # Only the fields the agent needs to pick and configure a tool. The
         # tool's own preferredModel / iconSrc are intentionally omitted - the
@@ -2932,7 +2947,7 @@ _BOOKKEEPING = {"createdAt", "updatedAt", "xCoordinate", "yCoordinate", "isEdite
 # What gets a new id in each version, and the field that says what it is. Any other id, such as an account's, is compared.
 _OWN_IDS = {"inputParams": "paramName", "outputParams": "paramName", "childEdges": "targetAgentGraphNodeId", "toolConfiguration": "toolFunctionName",
             "agentGraphNodeTools": "toolFunctionName", "agentGraphNodeMcpIntegrations": "integrationId", "tools": "toolId"}
-# The lists that Beam can give in any order. In every other one the order counts: of a step's routes, the first that fits is taken.
+# Lists whose order says nothing. Every other one is compared in the order Beam returned it: of a step's routes, the first that fits is taken.
 _ANY_ORDER = {"inputParams", "outputParams", "agentGraphNodeTools", "agentGraphNodeMcpIntegrations", "tools"}
 _FIELD_NAMES = {"childEdges": "routes", "agentGraphNodeMcpIntegrations": "MCP tools", "agentGraphNodeTools": "tools", "toolFunctionName": "tool",
                 "integrationProviderId": "account", "inputParams": "inputs", "outputParams": "outputs"}
@@ -3093,7 +3108,7 @@ def cmd_attach_tool(api, args):
     data = api.patch_with_body("/agent-graphs/update-node", {
         "agentId": args.agent_id, "graphId": args.graph_id, "node": node_payload})
     now = api.get(f"/agent-graphs/{args.agent_id}/nodes/{args.node_id}")
-    _check_tool(args.agent_id, args.graph_id, args.node_id, tc["toolFunctionName"], now)
+    _check_tool(api, args.agent_id, args.graph_id, args.node_id, tc["toolFunctionName"], now)
     if "requiresConsent" in tc:
         _check_consent(args.agent_id, args.graph_id, args.node_id, tc["requiresConsent"], now)
     return {"attached": True, "agentId": args.agent_id, "requiresConsent": node_payload["toolConfiguration"]["requiresConsent"], "node": data}

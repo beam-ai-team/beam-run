@@ -1200,6 +1200,30 @@ class Safety(StandIn):
         self.assertEqual((run.returncode, [w[1] for w in self.writes if w[1].endswith("/publish")]), (2, []), run.stdout)
         self.assertIn("Chat_Post", json.loads(run.stdout)["error"])
 
+    def test_a_prompt_only_tool_is_saved_under_another_name(self):
+        """Beam makes a copy of such a tool for the step. A real integration keeps its name, so there another one is a fault."""
+        entry = {"id": "e", "objective": "Start", "nodeType": "entryNode", "isEntryNode": True, "childEdges": [{"sourceAgentGraphNodeId": "e", "targetAgentGraphNodeId": "n", "condition": ""}]}
+        prompt = "## Role:\nA\n## Task:\nB\n## Context:\n{text}\n## Rules:\nC"
+        tools = [{"toolFunctionName": "GPTAction_Sum", "type": "gpt_tool"}, {"toolFunctionName": "My_Prompt", "type": "custom_gpt_tool"}, {"toolFunctionName": "Chat_Post", "type": "beam_tool"},
+                 {"toolFunctionName": "My_Prompt_Real", "type": "beam_tool"}]
+        for asked, left, kind, listed, fits in (("GPTAction_Sum", "GPTAction_Custom_Sum", "custom_gpt_tool", tools, True), ("My_Prompt", "GPTAction_Custom_Mine_x1y2", None, tools, True),
+                                                ("My_Prompt", "Chat_Post", "beam_tool", tools, False), ("My_Prompt", None, None, tools, False), ("My_Prompt", "GPTAction_Custom_Mine", None, None, False),
+                                                ("Chat_Post", "GPTAction_Custom_Sum", "custom_gpt_tool", tools, False), ("Chat_Post", "Chat_Post_x1y2", "beam_tool", tools, False)):
+            tool = {"id": "t", "toolName": "T", "prompt": prompt, "requiresConsent": False, "inputParams": [{"id": "i", "paramName": "text", "fillType": "static", "staticValue": "a", "dataType": "string"}],
+                    "outputParams": [{"id": "o", "paramName": "sum", "dataType": "string"}], **({"toolFunctionName": left} if left else {}), **({"originalTool": {"type": kind}} if kind else {})}
+            step = {"id": "n", "objective": "Sum it up", "nodeType": "executionNode", "toolConfiguration": tool}
+            answers = {**self.graphs([], [entry, step]), "/agent-graphs/complete": {"agentId": "agent", "draftGraphId": "graph"}, "/tool/active-tools": {"tools": listed}}
+            spec = self.file(self.spec(("k", "Sum", "Sum it up", {}), integrations=[{"node_key": "k", "tool_function_name": asked, "tool_name": "T"}]), "spec.json")
+            new = {**answers, "/agent-graphs/agent": {"agentId": "agent", "draftGraphId": "graph", "graph": {"id": "graph", "nodes": [entry]}}}
+            for command, given in ((["deploy", spec, "--publish", "--confirm", "publish"], answers), (["attach-tool", "agent", "graph", "n", self.file({"toolFunctionName": asked, "toolName": "T"}, "tool.json")], answers),
+                                   (["add-node", "agent", self.file({"name": "Sum", "objective": "Sum it up"}, "node.json"), "--integration-file", self.file({"tool_function_name": asked, "tool_name": "T"}, "integration.json")], new)):
+                with self.subTest(asked=asked, left=left, listed=bool(listed), command=command[0]):
+                    run, _ = self.local(*command, answers=given)
+                    self.assertEqual(run.returncode, 0 if fits else 2, run.stdout)
+                    self.assertEqual(any(w[1].endswith("/publish") for w in self.writes), fits and command[0] == "deploy")
+                    if not fits:
+                        self.assertIn("should have the tool " + asked, json.loads(run.stdout)["error"])
+
     def test_a_renamed_step_keeps_its_account_and_inputs(self):
         def mail(one, objective, **more):
             return {"id": one, "objective": objective, "nodeType": "executionNode", "toolConfiguration": {
