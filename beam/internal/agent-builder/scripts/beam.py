@@ -1650,12 +1650,12 @@ def build_payload_update(spec, existing_graph_resp, integ_outputs=None, integrat
                 "targetAgentGraphNodeId": NODE[e["target"]],
             }
             edge["condition"] = e["condition"] if "condition" in e else edge.get("condition") or ""
-            if ns.get("node_type") == "conditionNode" and "condition" not in e and not e.get("condition_groups"):
+            if ns.get("node_type") == "conditionNode" and not _says(e) and not e.get("condition_groups"):
                 # A saved condition this step has no route for any more can be the one of this route, if this route is new or its step was only known by what it says.
                 lost, there = [], {NODE[other["target"]]: other for other in ns["edges"]}
                 for r in matched.get(ns["key"], {}).get("childEdges") or []:
                     other = there.get(now_id.get(r.get("targetAgentGraphNodeId")))
-                    replaced = other and "condition" in other and _says(other) != _says(r) and {e["target"], other["target"]} <= by_fit
+                    replaced = other and "condition" not in e and "condition" in other and _says(other) != _says(r) and {e["target"], other["target"]} <= by_fit
                     if (_says(r) or r.get("conditionGroups")) and (replaced or not other and not routes):
                         lost.append(r)
             else:
@@ -1975,7 +1975,7 @@ def _match_conditions(new, old, ends, match, loops, old_loops):
         """Whether it can be the saved one after all. If not, it is a new step: it takes nothing over, and says all its conditions."""
         here, there = ({way for way, _ in some} for some in (spec_ways(ns), saved_ways(saved)))
         in_doubt = any(e["target"] in doubt for e in ns.get("edges") or []) and any(r.get("targetAgentGraphNodeId") in old_doubt for r in saved.get("childEdges") or [])
-        return in_doubt or saved in named(ns) or bool(here & there - {None}) or any("condition" not in e and not e.get("condition_groups") for e in ns.get("edges") or [])
+        return in_doubt or saved in named(ns) or bool(here & there - {None}) or any(not _says(e) and not e.get("condition_groups") for e in ns.get("edges") or [])
 
     doubt, old_doubt = {ns["key"] for ns in new} | loops, {n["id"] for n in old} | old_loops
     unclear = [ns for ns in new if any(related(ns, n) for n in old)]
@@ -1983,8 +1983,8 @@ def _match_conditions(new, old, ends, match, loops, old_loops):
         names = [_objective(n) for n in old]
         raise BeamError(
             f"It isn't clear which condition step is which. In the spec: {_quoted(sorted(unclear, key=_objective))}. In Beam: {_quoted(sorted(old, key=_objective))}. Nothing was changed.",
-            code="validation_error", next_step="Ask the user which one is which. Then keep the objectives Beam has and rename one step at a time, with an update for each. Or write the condition of "
-            "every route in the spec exactly as Beam has it, if that tells them apart. If one is new and takes the place of an old one, first take out the old one with beam agent-builder remove-node."
+            code="validation_error", next_step="Ask the user which one is which. This way always works: keep the objectives Beam has and rename one step at a time, with an update for each. "
+            "If their next steps stay the same, you can also write the condition of every route in the spec exactly as Beam has it, if that tells them apart. If one is new and takes the place of an old one, first take out the old one with beam agent-builder remove-node."
             + (" Steps with the same objective or none need different ones in Beam first: read each step with beam agent-builder get-node --full, change only its objective "
                "and save the whole step with beam agent-builder update-node." if "" in names or len(set(names)) < len(names) else ""))
 
@@ -2106,8 +2106,8 @@ def _check_consent(agent_id, graph_id, node_id, expected, saved_node):
             code="validation_error",
             extra={"agentId": agent_id, "graphId": graph_id, "nodeId": node_id,
                    "expectedConsent": expected, "savedConsent": saved},
-            next_step=f"Review the saved draft and correct the setting with beam agent-builder "
-                      f"update-node-consent {agent_id} {node_id} {str(expected).lower()}. Verify before continuing.")
+            next_step=f"Review the saved draft and correct the setting with beam agent-builder update-node-consent {agent_id} {node_id} true. Verify before continuing." if expected else
+                      f"The step still asks a person first. Look at it with beam agent-builder get-node {agent_id} {node_id} --full, and ask the user if that has to go off.")
 
 
 def _save_step(api, agent_id, graph_id, node, asks=None):
@@ -2115,13 +2115,16 @@ def _save_step(api, agent_id, graph_id, node, asks=None):
 
     For a tool that is new on the step Beam doesn't take the approval from what is sent. It does for the tool the step
     has, so the approval is saved after it, on the step as Beam has it then. Returns Beam's answer and the saved step.
-    Until the approval is known to be saved it stays in _DONE, so that any error after this names it."""
+    Until the approval is known to be saved it stays in _DONE, so that any error after this names it. toolSaved: None
+    until the step is read back, because an approval is only right on the tool it is meant for."""
+    expected = (node.get("toolConfiguration") or {}).get("toolFunctionName")
     path, wanted = f"/agent-graphs/{agent_id}/nodes/{node['id']}", _DONE["approvals"]
 
     def save(one, before):
-        """before: whether the step asks, if this change is surely not made. None: as it has to be."""
+        """before: whether the step asks, if this change is surely not made. None for the first change, which has the tool."""
         if isinstance(asks, bool):
-            wanted[node["id"]] = {"nodeId": node["id"], "step": _objective(node), "expectedConsent": asks, "savedConsent": None}
+            wanted[node["id"]] = {"nodeId": node["id"], "step": _objective(node), "expectedTool": expected, "toolSaved": None if before is None else True,
+                                  "expectedConsent": asks, "savedConsent": None}
         try:
             return api.patch_with_body("/agent-graphs/update-node", {"agentId": agent_id, "graphId": graph_id, "node": one})
         except BeamError as exc:
@@ -2135,7 +2138,7 @@ def _save_step(api, agent_id, graph_id, node, asks=None):
     def read():
         now = api.get(path)
         if isinstance(asks, bool):
-            wanted[node["id"]]["savedConsent"] = _asks(now)
+            wanted[node["id"]].update(savedConsent=_asks(now), toolSaved=not expected or _tool(now) == expected or _is_copy_of(api, expected, now))
             if _asks(now) is asks:
                 del wanted[node["id"]]
         return now
@@ -2144,7 +2147,8 @@ def _save_step(api, agent_id, graph_id, node, asks=None):
     now = read()
     if not isinstance(asks, bool) or _asks(now) is asks or not _tool(now):
         return data, now
-    _check_tool(api, agent_id, graph_id, node["id"], node["toolConfiguration"]["toolFunctionName"], now)
+    if not wanted[node["id"]]["toolSaved"]:
+        _check_tool(api, agent_id, graph_id, node["id"], expected, now)
     # Beam sets the account of a new tool after its answer, so one that isn't there yet is left out, not cleared.
     tool = {k: v for k, v in now["toolConfiguration"].items() if k != "integrationProviderId" or v}
     rules = {p.get("paramName"): p["linkedOutputParamRulesData"] for p in node["toolConfiguration"].get("inputParams") or [] if p.get("linkedOutputParamRulesData")}
@@ -2331,11 +2335,14 @@ def _quoted(nodes):
 
 
 def _write_approvals(spec, integrations, payload):
-    """Put what is known about approvals in the update itself, so that no saved draft lacks one."""
+    """Put what is known about approvals in the update itself, so that no saved draft lacks one.
+
+    The step has its old tool until the new one is attached. An approval that is off for the new one stays on until then."""
     attached = {i.get("node_key"): i for i in integrations}
     for node, built in zip(spec["nodes"], payload["nodes"]):
         says = attached.get(node["key"], node)
-        if built.get("toolConfiguration") and "requires_consent" in says:
+        other_tool = says is not node and says.get("tool_function_name") != _tool(built)
+        if built.get("toolConfiguration") and "requires_consent" in says and not (_asks(built) and other_tool):
             built["toolConfiguration"]["requiresConsent"] = says["requires_consent"]
 
 
@@ -3386,6 +3393,7 @@ def cmd_update_node(api, args):
         if _asks(saved):
             _check_approval_said([saved] if tc.get("toolFunctionName", _tool(saved)) != _tool(saved) else [], "requiresConsent")
             tc["requiresConsent"] = True
+    _DONE["ids"]["nodeId"] = node_id
     data, now = _save_step(api, args.agent_id, args.graph_id, node_obj, tc.get("requiresConsent"))
     if tc.get("toolFunctionName") and now.get("nodeType") not in ("waitingNode", "loopingNode"):  # Beam gives those a tool of its own
         _check_tool(api, args.agent_id, args.graph_id, node_id, tc["toolFunctionName"], now)
@@ -3553,12 +3561,14 @@ def cmd_add_node(api, args):
         raise BeamError("The new step needs an objective. Nothing was changed.", code="validation_error")
     there = [n for n in existing_nodes if _objective(n) == _objective(ns)]
     if there:
-        wanted, asks = (integration or {}).get("tool_function_name", _tool(there[0])), (integration or ns).get("requires_consent")
-        finish = [f"attach its tool with beam agent-builder attach-tool, because it has {_tool(there[0]) or 'none'} and not {wanted}"] if _tool(there[0]) != wanted else []
-        if isinstance(asks, bool) and _asks(there[0]) is not asks:
-            finish.append(f"set its approval with beam agent-builder update-node-consent {args.agent_id} {there[0]['id']} {str(asks).lower()}")
+        wanted, asks, finish = (integration or {}).get("tool_function_name", _tool(there[0])), (integration or ns).get("requires_consent"), None
+        if _tool(there[0]) != wanted and not _is_copy_of(api, wanted, there[0]):
+            finish = f"attach its tool with beam agent-builder attach-tool, because it has {_tool(there[0]) or 'none'} and not {wanted}"
+            finish += f". Put requiresConsent {str(asks).lower()} in the tool file" if isinstance(asks, bool) else ""
+        elif isinstance(asks, bool) and _asks(there[0]) is not asks:
+            finish = f"set its approval with beam agent-builder update-node-consent {args.agent_id} {there[0]['id']} true" if asks else "it still asks a person first. Ask the user if that has to go off"
         raise BeamError(f"The agent already has a step with the objective {_objective(ns)!r}. Nothing was changed.", code="validation_error",
-                        next_step="If an earlier try added the step, " + (f"it isn't finished: {', then '.join(finish)}." if finish else "use it as it is.") + " Otherwise give the new step its own objective.")
+                        next_step="If an earlier try added the step, " + (f"it isn't finished: {finish}." if finish else "use it as it is.") + " Otherwise give the new step its own objective.")
     _check_steps_exist(existing_nodes, args.source_node_id, args.target_node_id)
     before = {n["id"] for n in existing_nodes}
 
@@ -6232,7 +6242,7 @@ def _check_confirmed(args, api=None):
     _need_yes(args.confirm, expected, effect, extra)
 
 
-def _how_to_check(command, agent_id, publishes):
+def _how_to_check(command, agent_id, publishes, node_id=None):
     if "trigger" in command:
         return f"beam agent-builder get-triggers {agent_id or '<agentId>'} <entryNodeId>"
     if not agent_id:
@@ -6245,11 +6255,18 @@ def _how_to_check(command, agent_id, publishes):
         return f"beam connections summary {agent_id}"
     if "webhook" in command:
         return f"beam agent-builder get-webhook {agent_id}"
-    return f"beam agents history {agent_id}" if publishes else f"beam agent-builder get-graph {agent_id}"
+    if publishes:
+        return f"beam agents history {agent_id}"
+    if node_id and command.startswith(("attach-", "update-node")):  # the graph doesn't show a step's approval
+        return f"beam agent-builder get-node {agent_id} {node_id} --full"
+    return f"beam agent-builder get-graph {agent_id}"
 
 
 def _tell_what_was_done(payload, args):
-    """Add to an error what this command changed before it. Then the way on is to look, and never to run the same command again."""
+    """Add to an error what this command changed before it. Then the way on is to look, and not to run the same command again.
+
+    Only for an approval that is open it is the same command again, because that sends the tool and its approval together. What
+    is said here has to be right whether the last change arrived or not. So it never names a command that turns an approval off."""
     unknown = payload.get("outcome") == "unknown"
     if not unknown and not _DONE["saved"]:
         return
@@ -6267,15 +6284,24 @@ def _tell_what_was_done(payload, args):
     if missing and not ("expectedConsent" in payload and [payload.get("nodeId")] == [one["nodeId"] for one in missing]):
         payload["approvals"] = missing
         for one in missing:
+            if not one["toolSaved"]:
+                payload["error"] += f" It isn't known if {json.dumps(one['step'], ensure_ascii=False)} has the new tool and its approval." if one["toolSaved"] is None else (
+                    f" {json.dumps(one['step'], ensure_ascii=False)} doesn't have the new tool, and {'asks' if one['savedConsent'] else 'does not ask'} a person first now.")
+                continue
             has = "and it isn't known if the draft has that" if one["savedConsent"] is None else f"but the draft has that {'on' if one['savedConsent'] else 'off'} now"
             payload["error"] += f" {_quoted([{'objective': one['step']}])} {'has' if one['expectedConsent'] else 'is not'} to ask a person first, {has}."
-        payload["next"] = "Don't publish before the approval is right. First set it, which also reads it back: " + ", then ".join(
-            f"beam agent-builder update-node-consent {agent} {one['nodeId']} {str(one['expectedConsent']).lower()}" for one in missing)
+        if all(one["toolSaved"] and one["expectedConsent"] for one in missing):
+            payload["next"] = "Don't publish before the approval is right. First set it, which also reads it back: " + ", then ".join(
+                f"beam agent-builder update-node-consent {agent} {one['nodeId']} true" for one in missing)
+        else:
+            payload["next"] = "Don't publish before the approval is right. Look at what Beam has now: " + ", then ".join(
+                f"beam agent-builder get-node {agent} {one['nodeId']} --full" for one in missing) + ". Then run the same command again: " + (
+                "it adds nothing twice, and says what the step still needs" if args.command == "add-node" else "it sends the tool and the approval together")
         look = True
     else:
         look = not payload.get("next") or payload.get("code") in ("network_error", "auth_error", "api_error") and args.command not in ("agent-first-test", "connections-set")
         if look:
-            payload["next"] = f"Look at what Beam has now, before anything else: {_how_to_check(args.command, agent, args.command == 'publish' or getattr(args, 'publish', False))}"
+            payload["next"] = f"Look at what Beam has now, before anything else: {_how_to_check(args.command, agent, args.command == 'publish' or getattr(args, 'publish', False), payload.get('nodeId'))}"
     if look:
         if args.command in ("deploy", "create") and agent and not getattr(args, "agent_id", None):
             payload["next"] += f". The agent exists, so go on with it: --agent-id {agent}. The same command without it makes a second agent"

@@ -659,16 +659,17 @@ the agent has now:
   only one can be meant. If not, and an account or inputs would be lost, the
   command stops and names the steps.
 - **A condition step** is matched by its objective. If you change it, the step is
-  still that one if it is the only condition step in question, or if its next steps
-  and the conditions your spec has fit that one and no other. Condition steps that
-  lead to others are matched after those. If more than one can be meant, also because
-  a condition step goes or a new one comes in the same update, the command stops
-  before it changes anything: keep the old objectives and rename one step per
-  update, or write every condition in the spec exactly as Beam has it, if that tells
-  them apart.
+  still that one if it is the only condition step the update rewords, and none goes
+  or comes. With more than one, its next steps and the conditions your spec has must
+  be those of that one and no other. Condition steps that lead to others are matched
+  after those. If it isn't clear, also because a next step or a condition changes in
+  the same update, the command stops before it changes anything. This way always
+  works: keep the old objectives and rename one step per update. If their next steps
+  stay the same, you can also write every condition in the spec exactly as Beam has
+  it, if that tells them apart.
 - **A route of a condition step to another step than before** needs its `condition` in
-  the spec. Without it the command stops and lists the saved conditions that have no
-  route now.
+  the spec. Without it, or with an empty one, the command stops and lists the saved
+  conditions that have no route now.
 - **An edge between the same two steps** keeps its condition, name and attachment
   setting when the spec leaves them out. Its rules (`condition_groups`) have to be
   in the spec, otherwise Beam refuses the update. `changes` says when rules go.

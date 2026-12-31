@@ -472,8 +472,11 @@ class Safety(StandIn):
                     self.assertEqual((answer["asksNow"], answer["setRequiresConsentOn"]), (["Send the offer"], ["k1", "k2"]))
                     for objective, _ in spec:
                         self.assertIn(json.dumps(objective), answer["next"])
-                    self.update(now, steps[:1] + [(*step, {"requires_consent": step == spec[0]}) for step in order])
-                    self.assertEqual(self.asks, [False] + [step == spec[0] for step in order])
+                    kept, _ = self.update(now, steps[:1] + [(*step, {"requires_consent": step == spec[0]}) for step in order])
+                    if order[0][1] and order[1][1]:
+                        self.assertEqual(kept, [step == spec[0] for step in order])
+                    # The step that asks has its old tool until the other one is attached, and that one goes on asking.
+                    self.assertEqual(self.asks, [False] + [step == spec[0] or step == ("Send the offer", "Chat_Post") for step in order])
 
     def test_every_small_update_keeps_each_approval_on_its_step_or_stops(self):
         """Up to two steps become up to three. A spec doesn't say which changes led to it, so this goes through all that could have,
@@ -1665,14 +1668,14 @@ class Safety(StandIn):
         for name, agent, end, node in (("a new step in between", saved, "new", between), ("a new step", saved, "new", {"key": "new", "name": "New", "objective": "Something new", "edges": []}),
                                        ("two loops nobody can tell apart", [*saved[:1], {**saved[1], "childEdges": [{**saved[1]["childEdges"][0], "targetAgentGraphNodeId": "l"}, saved[1]["childEdges"][1]]}, *saved[2:], *loops],
                                         "loop", {"key": "loop", "name": "Loop", "objective": "Each", "node_type": "loopingNode", "node_configurations": {"iterationCount": 1}, "edges": []})):
-            for says in ({}, {"condition": "paid"}):
+            for says in ({}, {"condition": ""}, {"condition": "  "}, {"condition": None}, {"condition": "paid"}):
                 with self.subTest(name, says=says):
                     spec = self.checks_spec(("k", "Gate", {"y": None}))
                     spec["nodes"] = [n for n in spec["nodes"] if n["key"] != "z" and (n["key"] != "x" or node is between)] + [node]
                     spec["nodes"][1]["edges"].insert(0, {"target": end, **says})
                     run = self.playing(agent)("create", self.file(spec), "--agent-id", "agent")
-                    self.assertEqual((run.returncode, len(self.writes)), (0, 1) if says else (2, 0), run.stdout)
-                    if not says:
+                    self.assertEqual((run.returncode, len(self.writes)), (0, 1) if says.get("condition") == "paid" else (2, 0), run.stdout)
+                    if says.get("condition") != "paid":
                         self.assertRegex(run.stdout, "has no condition in the spec.*Nothing was changed")
                         self.assertIn('\\"paid\\"', run.stdout)
 
@@ -1811,45 +1814,76 @@ class Safety(StandIn):
         url, _ = self.serve(answer)
         return lambda *args: self.beam(*args, BEAM_API_KEY=KEY, BEAM_WORKSPACE_ID="w", BEAM_API_URL=url, BEAM_LOCAL_DEV="1"), lambda: draft[0]
 
-    def test_a_lost_approval_is_never_silent(self):
-        """The error names the step and how to put its approval back, and the same command again never goes on without it."""
+    def approvals_that_get_lost(self, wanted):
+        """Every save and read that can go wrong while a step gets another tool. wanted: the approval the file gives it, the old tool and Beam's catalogue have the other one.
+
+        What the error says has to be right whether the change arrived or not, so it is followed here to the word."""
         entry = {"id": "e", "objective": "Start", "nodeType": "entryNode", "isEntryNode": True, "childEdges": [{"id": "ea", "sourceAgentGraphNodeId": "e", "targetAgentGraphNodeId": "s", "condition": ""}]}
-        old = {**self.STEP, "id": "s", "objective": "Send it", "childEdges": [], "toolConfiguration": {"id": "t", "toolFunctionName": "Chat_Post", "toolName": "Chat", "requiresConsent": True, "inputParams": [], "outputParams": []}}
+        old = {**self.STEP, "id": "s", "objective": "Send it", "childEdges": [], "toolConfiguration": {"id": "t", "toolFunctionName": "Chat_Post", "toolName": "Chat", "requiresConsent": not wanted, "inputParams": [], "outputParams": []}}
         mail, tool = {"tool_function_name": "Mail_Send", "tool_name": "Mail"}, {"toolFunctionName": "Mail_Send", "toolName": "Mail"}
         def deploy(**asks):
             return self.file(self.spec(("s", "Send", "Send it", {}), integrations=[{"node_key": "s", **mail, **asks}]))
+        def one(**asks):
+            return {**tool, **{"requiresConsent": value for value in asks.values()}}
         go = ["--publish", "--confirm"]
         commands = {
             "a new agent": ([], lambda **asks: ["deploy", deploy(**asks), *go, "publish"]),
             "deploy": ([entry, old], lambda **asks: ["deploy", deploy(**asks), "--agent-id", "agent", *go, "agent"]),
-            "attach-tool": ([entry, old], lambda **asks: ["attach-tool", "agent", "graph", "s", self.file({**tool, **({"requiresConsent": True} if asks else {})}, "tool.json")]),
-            "update-node": ([entry, old], lambda **asks: ["update-node", "agent", "graph", self.file({**old, "toolConfiguration": {**tool, **({"requiresConsent": True} if asks else {})}}, "node.json")]),
+            "attach-tool": ([entry, old], lambda **asks: ["attach-tool", "agent", "graph", "s", self.file(one(**asks), "tool.json")]),
+            "update-node": ([entry, old], lambda **asks: ["update-node", "agent", "graph", self.file({**old, "toolConfiguration": one(**asks)}, "node.json")]),
             "add-node": ([{**entry, "childEdges": []}], lambda **asks: ["add-node", "agent", self.file({"name": "Send", "objective": "Send it"}, "new.json"), "--source-node-id", "e", "--integration-file",
                                                                         self.file({**mail, **asks}, "tool.json"), *go, "agent"])}
+        plain = self.patched
+        self.patched = lambda node, sent, _: plain(node, sent, {"Mail_Send": {"requiresConsent": not wanted}})
+        self.addCleanup(setattr, self, "patched", plain)
         def published():
             return any("publish" in w[1] for w in self.writes)
         for name, (saved, command) in commands.items():
-            for at, how, known in ((1, "read", None), (1, "lost", None), (1, "saved", None), (2, "refused", False), (2, "lost", None), (2, "saved", None), (2, "read", None)):
-                with self.subTest(name, at=at, how=how):
+            for at, how in ((1, "read"), (1, "lost"), (1, "saved"), (2, "refused"), (2, "lost"), (2, "saved"), (2, "read")):
+                with self.subTest(name, at=at, how=how, wanted=wanted):
                     run, now = self.failing(saved, at, how)
-                    first = run(*command(requires_consent=True))
-                    answer = json.loads(first.stdout)
+                    def has():
+                        step = next(n for n in now() if n["objective"] == "Send it")
+                        return step["id"], step["toolConfiguration"]["toolFunctionName"], step["toolConfiguration"]["requiresConsent"]
+                    first = run(*command(requires_consent=wanted))
+                    answer, (step, tool_now, asks) = json.loads(first.stdout), has()
                     self.assertNotEqual(first.returncode, 0, first.stdout)
                     self.assertFalse(published())
-                    step = next(n for n in now() if n["objective"] == "Send it")
-                    self.assertEqual(answer["approvals"], [{"nodeId": step["id"], "step": "Send it", "expectedConsent": True, "savedConsent": known}])
-                    self.assertRegex(answer["error"], '"Send it" has to ask a person first, ' + ("but the draft has that off now" if known is False else "and it isn't known if the draft has that"))
-                    self.assertIn(f"beam agent-builder update-node-consent agent {step['id']} true", answer["next"])
+                    if tool_now == "Chat_Post" and not wanted:
+                        self.assertIs(asks, True, "the old tool has to go on asking")
+                    known = not wanted if how == "refused" else None
+                    self.assertEqual(answer["approvals"], [{"nodeId": step, "step": "Send it", "expectedTool": "Mail_Send", "toolSaved": True if at == 2 else None, "expectedConsent": wanted, "savedConsent": known}])
+                    self.assertIn('It isn\'t known if "Send it" has the new tool and its approval' if at == 1 else
+                                  f'"Send it" {"has" if wanted else "is not"} to ask a person first, ' + (f"but the draft has that {'off' if wanted else 'on'} now" if how == "refused" else "and it isn't known if the draft has that"), answer["error"])
+                    self.assertNotRegex(answer["next"], "update-node-consent [^ ]+ [^ ]+ false")
                     self.assertEqual("--agent-id agent" in answer["next"], name == "a new agent")
-                    again = command(requires_consent=True)
+                    if at == 2 and wanted:
+                        self.assertIn(f"beam agent-builder update-node-consent agent {step} true", answer["next"])
+                        self.assertEqual((run("update-node-consent", "agent", step, "true").returncode, has()), (0, (step, "Mail_Send", True)))
+                        continue
+                    self.assertIn(f"beam agent-builder get-node agent {step} --full", answer["next"])
+                    self.assertIn("run the same command again", answer["next"])
+                    again = command(requires_consent=wanted)
                     again = run(*(["deploy", again[1], "--agent-id", "agent", *go, "agent"] if name == "a new agent" else again))
-                    asks = next(n for n in now() if n["objective"] == "Send it")["toolConfiguration"]["requiresConsent"]
-                    if name == "add-node":
-                        self.assertEqual((again.returncode, published()), (2, False), again.stdout)
-                        self.assertEqual(f"update-node-consent agent {step['id']} true" in json.loads(again.stdout)["next"], not asks)
-                    else:
-                        self.assertEqual((again.returncode, asks), (0, True), again.stdout)
-            if saved == [entry, old]:
+                    if name != "add-node":
+                        self.assertEqual((again.returncode, has()), (0, (step, "Mail_Send", wanted)), again.stdout)
+                        continue
+                    self.assertEqual((again.returncode, published()), (2, False), again.stdout)
+                    then = json.loads(again.stdout)["next"]
+                    self.assertNotRegex(then, "update-node-consent [^ ]+ [^ ]+ false")
+                    self.assertEqual((f"Put requiresConsent {str(wanted).lower()} in the tool file" in then, f"update-node-consent agent {step} true" in then, "still asks a person first" in then, "use it as it is" in then),
+                                     (tool_now != "Mail_Send", tool_now == "Mail_Send" and wanted and not asks, tool_now == "Mail_Send" and asks and not wanted, tool_now == "Mail_Send" and asks is wanted), then)
+            yield name, saved, command, [entry, old]
+
+    def test_an_approval_that_is_off_is_never_turned_off_on_the_old_tool(self):
+        for _ in self.approvals_that_get_lost(False):
+            pass
+
+    def test_a_lost_approval_is_never_silent(self):
+        """The error says what isn't known and how to go on, and the same command again never goes on without the approval."""
+        for name, _, command, saved in self.approvals_that_get_lost(True):
+            if name in ("deploy", "attach-tool", "update-node"):
+                saved[1]["toolConfiguration"]["requiresConsent"] = True
                 with self.subTest(name, asks="nobody said"):
                     run, now = self.failing(saved, 0, None)
                     stopped = run(*command())
@@ -1870,6 +1904,7 @@ class Safety(StandIn):
         plain = self.patched
         self.patched = lambda node, sent, catalogue: {**plain(node, sent, catalogue), "toolConfiguration": {**plain(node, sent, catalogue)["toolConfiguration"], "requiresConsent": False}}
         answer = json.loads(run("deploy", self.file(spec)).stdout)
+        self.assertEqual({one["toolSaved"] for one in answer["approvals"]}, {True})
         self.assertEqual(sorted(one["step"] for one in answer["approvals"]), ["Send a", "Send b"], answer)
         self.assertEqual(answer["next"].count("update-node-consent"), 2)
 

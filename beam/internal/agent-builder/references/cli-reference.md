@@ -160,9 +160,10 @@ person first gets another tool and the spec doesn't say `requires_consent`, or w
 it isn't clear which step an approval belongs to now, the command stops before it
 changes anything. Ask the user, then set `requires_consent` to `true` or `false`
 on the steps the error names. The same spec then carries the approval every time you
-run it. If a save fails in between, the error names each step whose approval is off
-or not known, and the `update-node-consent` command that sets it. Run that before you
-publish. A step that is gone from the spec is named in `steps`.
+run it. If a save fails in between, the error names each step whose tool or approval
+isn't known (`approvals`), and what to do before you publish: set an approval that is
+missing with `update-node-consent`, or look at the step and run the same command
+again, which sends the tool and the approval together. A step that is gone from the spec is named in `steps`.
 The spec doesn't say what a step was before. When both the objective and the tool of
 several steps change, set `requires_consent` on each of them, and check `steps`.
 ```bash
