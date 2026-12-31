@@ -211,6 +211,9 @@ An outgoing connection. Listed in the source node's `edges` array.
   needs the rules in the spec too. Without them Beam refuses the update, and
   nothing changes. `[]` takes the rules away.
 
+A spec has one edge from a step to the same next step. For two conditions that
+lead there, write both in one.
+
 **A non-condition node has exactly one outgoing edge** (or zero if it is the
 last node). Multiple unconditional edges from one node is not "run both" — it is
 unsupported. To run several actions, chain them.
@@ -655,6 +658,11 @@ the agent has now:
 - **A step with a new objective and the same integration** is still that step, if
   only one can be meant. If not, and an account or inputs would be lost, the
   command stops and names the steps.
+- **A condition step** is matched by its objective. If you change it, the step is
+  still that one if it is the only condition step left over, or if only one fits its
+  next steps and the conditions your spec has. If several fit, the command stops:
+  keep the old objectives and rename one step per update, or write every
+  condition in the spec exactly as Beam has it.
 - **An edge between the same two steps** keeps its condition, name and attachment
   setting when the spec leaves them out. Its rules (`condition_groups`) have to be
   in the spec, otherwise Beam refuses the update. `changes` says when rules go.

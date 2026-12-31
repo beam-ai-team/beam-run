@@ -1162,6 +1162,11 @@ def _validate_spec(spec, also_ask=()):
                 raise BeamError(
                     f"Node '{node.get('key')}' has an edge to unknown node '{target}'."
                 , code="validation_error")
+        targets = [edge.get("target") for edge in node.get("edges", []) or []]
+        twice = next((target for target in targets if targets.count(target) > 1), None)
+        if twice:
+            raise BeamError(f"Node {node.get('key')!r} has two routes to {twice!r}. Only one of them would be saved.", code="validation_error",
+                            next_step="Write one route to it, with both conditions in one.")
     by_key = {n.get("key"): n for n in nodes}
     for node in nodes:
         parent = node.get("parent")
@@ -1569,11 +1574,20 @@ def build_payload_update(spec, existing_graph_resp, integ_outputs=None, integrat
         raise BeamError(" ".join([*unclear, "Nothing was changed."]), code="validation_error", next_step=" ".join(dict.fromkeys(next_steps)))
     for ns in nodes_spec:
         match(ns, existing_entry if ns.get("is_entry") else next(iter(found.get(ns["key"], [])), None))
+    # A loop is built again, so it isn't matched, only known by an objective that no other loop has.
+    loops = {}
+    for ns in nodes_spec:
+        alike = [n for n in nodes_spec if n.get("node_type") == "loopingNode" and _objective(n) == _objective(ns)]
+        saved = [n for n in existing_nodes if n.get("nodeType") == "loopingNode" and _objective(n) == _objective(ns)]
+        if ns.get("node_type") == "loopingNode" and len(alike) == len(saved) == 1:
+            loops[ns["key"]] = saved[0]["id"]
+    # Conditions come last: where one leads says which one it is, and that is known now.
     conditions = [ns for ns in nodes_spec if ns.get("node_type") == "conditionNode" and not ns.get("is_entry")]
     for ns in conditions:
-        match(ns, next((n for n in existing_conditions if _objective(n) and _objective(n) == _objective(ns)), None))
-    for ns in conditions:
-        match(ns, next((n for n in existing_conditions if n["id"] not in owner), None))
+        same = [n for n in existing_conditions if _objective(n) and _objective(n) == _objective(ns)]
+        match(ns, same[0] if len(same) == 1 else None)
+    _match_conditions([ns for ns in conditions if ns["key"] not in matched], [n for n in existing_conditions if n["id"] not in owner],
+                      {**{key: n["id"] for key, n in matched.items()}, **loops}, match)
     NODE = {ns["key"]: matched[ns["key"]]["id"] if ns["key"] in matched else _g() for ns in nodes_spec}
 
     # For new (unmatched) execution/waiting nodes: generate TC + OP UUIDs.
@@ -1604,9 +1618,7 @@ def build_payload_update(spec, existing_graph_resp, integ_outputs=None, integrat
     EDGES = {}
     # The id each saved step has after this. Only a loop gets a new one, because it is built again.
     now_id = {one: NODE[key] for one, key in owner.items()}
-    for ns in nodes_spec:
-        loops = [n["id"] for n in existing_nodes if n.get("nodeType") == ns.get("node_type") == "loopingNode" and _objective(n) == _objective(ns)]
-        now_id.update({loops[0]: NODE[ns["key"]]} if len(loops) == 1 else {})
+    now_id.update({one: NODE[key] for key, one in loops.items()})
     gone = {n["id"]: n for n in existing_nodes if n["id"] not in now_id}
 
     def with_new_ids(value):
@@ -1617,10 +1629,17 @@ def build_payload_update(spec, existing_graph_resp, integ_outputs=None, integrat
     for ns in nodes_spec:
         for e in ns.get("edges", []) or []:
             # A route the agent has already keeps what the spec leaves out.
-            route = next((r for r in matched.get(ns["key"], {}).get("childEdges") or [] if now_id.get(r.get("targetAgentGraphNodeId")) == NODE[e["target"]]), None)
+            routes = [r for r in matched.get(ns["key"], {}).get("childEdges") or [] if now_id.get(r.get("targetAgentGraphNodeId")) == NODE[e["target"]]]
+            routes = [r for r in routes if "condition" in e and _says(r) == _says(e)] or routes
+            said = {"id", "createdAt", "updatedAt", *(["condition"] if "condition" in e else []), *(["conditionGroups"] if e.get("condition_groups") is not None else [])}
+            kept = [{k: with_new_ids(v) for k, v in r.items() if k not in said} for r in routes]
+            if any({k: v for k, v in one.items() if v} != {k: v for k, v in kept[0].items() if v} for one in kept):
+                raise BeamError(f"In Beam, {len(routes)} routes lead from {_objective(ns)!r} to {e['target']!r}, and the spec has one. It isn't clear what it keeps. Nothing was changed.",
+                                code="validation_error", next_step="Ask the user which condition the route gets now. Write it in the spec exactly as Beam has it to keep that route, or "
+                                                                   "write one that covers them all, with condition_groups (an empty list if it has no rules).")
             edge = {
                 "isAttachmentDataPulledIn": True,
-                **{k: with_new_ids(v) for k, v in (route or {}).items() if k not in ("id", "createdAt", "updatedAt")},
+                **(kept[0] if kept else {}),
                 "sourceAgentGraphNodeId": NODE[ns["key"]],
                 "targetAgentGraphNodeId": NODE[e["target"]],
             }
@@ -1883,6 +1902,59 @@ def build_payload_update(spec, existing_graph_resp, integ_outputs=None, integrat
     }
 
 
+def _says(route):
+    return (route.get("condition") or "").strip()
+
+
+def _match_conditions(new, old, ends, match):
+    """Match the condition steps of a spec whose objective doesn't say which saved one they are.
+
+    What such a step leaves out, it keeps from Beam. With the wrong one it would run on another step's conditions, so
+    only its next steps and conditions count, never the order, and what fits several is for the user to say.
+    ends: the saved step each other step of the spec is, by key."""
+    saved_ids, open_keys, open_ids = set(ends.values()), {ns["key"] for ns in new}, {n["id"] for n in old}
+
+    # Where a route leads, as a saved step. None if that step is new or goes, "open" if it is one of these conditions.
+    def ways(ns):
+        return [("open" if e["target"] in open_keys else ends.get(e["target"]), e) for e in ns.get("edges") or []]
+
+    def ways_now(saved):
+        ids = [(r.get("targetAgentGraphNodeId"), r) for r in saved.get("childEdges") or []]
+        return [("open" if one in open_ids else one if one in saved_ids else None, r) for one, r in ids]
+
+    def fits(ns, saved):
+        """Whether it leads to the same steps, with the same conditions as far as the spec has them."""
+        left = [(way, _says(r)) for way, r in ways_now(saved)]
+        for way, e in sorted(ways(ns), key=lambda pair: "condition" not in pair[1]):
+            some = [one for one in left if way and one[0] == way and ("condition" not in e or one[1] == _says(e))]
+            if not some:
+                return False
+            left.remove(some[0])
+        return not left
+
+    def named(ns):
+        return [n for n in old if _objective(n) and _objective(n) == _objective(ns)]
+
+    can_be = {ns["key"]: [n for n in named(ns) or old if fits(ns, n)] for ns in new}
+    clear = {key: some[0] for key, some in can_be.items() if len(some) == 1 and sum(some[0] in others for others in can_be.values()) == 1}
+    new, old = [ns for ns in new if ns["key"] not in clear], [n for n in old if n not in clear.values()]
+    if len(new) == len(old) == 1:
+        clear[new[0]["key"]] = old[0]
+        new = []
+    # One that leads nowhere an old one leads has nothing it could take over, so it is a new step.
+    unclear = [ns for ns in new if any(n in named(ns) or {way for way, _ in ways(ns)} & {way for way, _ in ways_now(n)} - {None} for n in old)]
+    if unclear:
+        names = [_objective(n) for n in old]
+        raise BeamError(
+            f"It isn't clear which condition step is which. In the spec: {_quoted(sorted(unclear, key=_objective))}. In Beam: {_quoted(sorted(old, key=_objective))}. Nothing was changed.",
+            code="validation_error", next_step="Ask the user which one is which. Then keep the objectives Beam has and rename one step at a time, with an update for each. Or write the condition of "
+            "every route in the spec exactly as Beam has it, if that tells them apart. If one is new and takes the place of an old one, first take out the old one with beam agent-builder remove-node."
+            + (" Steps with the same objective or none need different ones in Beam first: read each step with beam agent-builder get-node --full, change only its objective "
+               "and save the whole step with beam agent-builder update-node." if "" in names or len(set(names)) < len(names) else ""))
+    for key, saved in clear.items():
+        match({"key": key}, saved)
+
+
 def _with_tool(saved, tool, criteria=None):
     """A step with this tool, on top of what is saved. tool has only what the user's file says.
 
@@ -1928,7 +2000,8 @@ def _update_changes(spec, integrations, existing, payload):
     for node, built in zip(spec["nodes"], payload["nodes"]):
         for old_route in (saved.get(built["id"]) or {}).get("childEdges") or []:
             end = old_route.get("targetAgentGraphNodeId")
-            now = next((r.get("conditionGroups") for r in built.get("childEdges") or [] if end == r["targetAgentGraphNodeId"] or ends.get(end) == ends.get(r["targetAgentGraphNodeId"])), None)
+            routes = built.get("childEdges") or []
+            now = next((r.get("conditionGroups") for r in [r for r in routes if r["targetAgentGraphNodeId"] == end] or [r for r in routes if ends.get(end) == ends.get(r["targetAgentGraphNodeId"])]), None)
             replaced = now != old_route.get("conditionGroups") and any(e.get("condition_groups") for e in node.get("edges") or [])
             if old_route.get("conditionGroups") and (replaced or not now):
                 lines.append(("warning", f"{_quoted([built])}: the saved rules of its route to {json.dumps(ends.get(end), ensure_ascii=False)} {'are replaced' if now else 'go'}"))
@@ -1949,6 +2022,8 @@ def _update_changes(spec, integrations, existing, payload):
             if _objective(node) != _objective(was):
                 lines.append(("ok", f"{_quoted([was])}: now called {json.dumps(_objective(node), ensure_ascii=False)}"))
             continue
+        if _objective(built) != _objective(was):
+            lines.append(("ok", f"{_quoted([was])}: now called {name}"))
         if built.get("nodeType") not in ("executionNode", "waitingNode"):
             continue
         ignored = [key for key, value, now in (("prompt", node.get("prompt"), old.get("prompt")), ("model", node.get("model"), old.get("preferredModel")),
@@ -2050,9 +2125,9 @@ def _reused_approvals(integrations, spec, payload):
     return {n["key"]: built for n, built in zip(spec["nodes"], payload["nodes"]) if n["key"] not in attached and _asks(built)}
 
 
-def _check_one_step_each(keys, spec, payload):
+def _check_one_step_each(keys, spec, payload, text=_objective):
     """After the update, a step is found again by its objective, so a second step with the same one could be taken for it."""
-    objectives = [_objective(built) for built in payload["nodes"]]
+    objectives = [text(built) for built in payload["nodes"]]
     for node, objective in sorted(zip(spec["nodes"], objectives), key=lambda pair: pair[0]["key"]):
         if node["key"] in keys and objectives.count(objective) > 1:
             raise BeamError(f"Step {node['key']!r} has the same objective as another step: {objective!r}. Nothing was changed.",
@@ -2757,7 +2832,12 @@ def cmd_deploy(api, args):
     reused = _reused_approvals(integrations, spec, payload)
     # A parallel loop can't hold a step that asks, also when the spec leaves out that it does.
     _validate_spec({**spec, "integrations": integrations}, also_ask=reused)
+    # With an integration, the values that go from step to step are linked again after its tool is on.
+    linked = [(n["key"], ip.get("linked_node")) for n in spec["nodes"] for ip in n.get("input_params") or [] if ip.get("fill_type") == "linked"]
+    linked += [(i.get("node_key"), ip.get("linked_from_key")) for i in integrations for ip in i.get("input_params") or [] if ip.get("linked_from_key")]
     _check_one_step_each({i.get("node_key") for i in integrations} | set(reused), spec, payload)
+    if integrations:
+        _check_one_step_each({key for pair in linked for key in pair}, spec, payload, text=lambda n: n.get("objective") or "")
 
     if args.dry_run and getattr(args, "summary", False):
         return {"dryRun": True, "summary": True,

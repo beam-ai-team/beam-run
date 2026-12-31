@@ -47,6 +47,8 @@ class Safety(StandIn):
                 for part in (found, found.get("graph")) if isinstance(found, dict) and saved_turned else ():
                     if isinstance(part, dict) and isinstance(part.get("nodes"), list):
                         part["nodes"].reverse()
+                        for node in part["nodes"]:
+                            (node.get("childEdges") or []).reverse()
                 return found
             beam._http = http
             path = self.file({**spec, "nodes": spec["nodes"][::-1]} if spec_turned else spec, "turned.json")
@@ -1517,6 +1519,122 @@ class Safety(StandIn):
                                  {"small": (False, "account of small"), "large": (asks, "account of large")})
                 self.assertEqual({e["targetAgentGraphNodeId"]: e["conditionGroups"][0]["rules"][0]["comparisonValue"] for e in sent["r"]["childEdges"]}, {"small": "100", "large": "1000"})
 
+    def checks(self, *conditions):
+        """An agent with condition steps, each: (id, objective, its next steps with their conditions). They lead to x, y, z or each other."""
+        def edge(one, end, says):
+            return {"id": one + end, "sourceAgentGraphNodeId": one, "targetAgentGraphNodeId": end, "condition": says}
+        ends = [{**self.STEP, "id": one, "objective": one, "childEdges": [], "toolConfiguration": {
+            **self.STEP["toolConfiguration"], "id": "t" + one, "toolFunctionName": "GPTAction_Custom_" + one.upper()}} for one in "xyz"]
+        return [{"id": "e", "objective": "Start", "nodeType": "entryNode", "isEntryNode": True, "childEdges": [edge("e", conditions[0][0], "")]},
+                *[{"id": one, "objective": name, "nodeType": "conditionNode", "nodeConfigurations": {"conditionType": "llm_based", "llmModel": "model of " + one},
+                   "childEdges": [edge(one, end, says) for end, says in routes.items()]} for one, name, routes in conditions], *ends]
+
+    def checks_spec(self, *conditions):
+        """The same as a spec, each: (objective, its next steps). A next step with None leaves its condition out."""
+        def edges(routes):
+            return [{"target": end, **({} if says is None else {"condition": says})} for end, says in routes.items()]
+        return self.spec(*[(key, key, name, {"node_type": "conditionNode", "edges": edges(routes)}) for key, name, routes in conditions],
+                         *[(one, one.upper(), one, {"edges": []}) for one in "xyz"])
+
+    def test_renamed_conditions_are_never_told_apart_by_order(self):
+        """With one next step for both and no condition in the spec, only the user knows which one is which."""
+        def both(first, second, a="Check A", b="Check B"):
+            return self.checks(("a", a, {"x": first, "y": "not " + first}), ("b", b, {"x": second, "y": "not " + second}))
+        same = {"x": None, "y": None}
+        renamed = self.checks_spec(("k", "First check", same), ("l", "Second check", same))
+        saved = both("urgent", "paid")
+        for name, agent, spec in (("both renamed", saved, renamed), ("one name for both", both("urgent", "paid", "Check", "Check"), self.checks_spec(("k", "Check", same), ("l", "Second check", same))),
+                                  ("no name", both("urgent", "paid", "", ""), renamed), ("one condition for both", both("urgent", "urgent"), renamed),
+                                  ("one renamed, one new", saved[:2] + saved[3:], renamed), ("one renamed, one gone", saved, self.checks_spec(("k", "First check", same))),
+                                  ("another condition than before", saved, self.checks_spec(("k", "First check", {"x": "late", "y": None}), ("l", "Second check", same))),
+                                  ("the condition of one, the way of the other", self.checks(("a", "Check A", {"x": "urgent", "y": "else"}), ("b", "Check B", {"x": "paid", "z": "else"})),
+                                   self.checks_spec(("k", "First check", {"x": "paid", "y": None}), ("l", "Second check", {"x": "urgent", "z": None})))):
+            for more in (["--publish", "--confirm", "agent"], *([["--dry-run"], ["--dry-run", "--summary"]] if agent is saved and spec is renamed else [])):
+                with self.subTest(name, more=more):
+                    run = self.playing(agent)("deploy", self.file(spec), "--agent-id", "agent", *more)
+                    answer = json.loads(run.stdout)
+                    self.assertEqual((run.returncode, self.writes, answer.get("code")), (2, [], "validation_error"), run.stdout)
+                    self.assertRegex(answer["error"], "which condition step is which.*(First|Second) check.*Nothing was changed")
+                    self.assertRegex(answer["next"], "Ask the user.*one step at a time.*condition")
+        run = self.playing(saved)("create", self.file(renamed), "--agent-id", "agent")
+        self.assertEqual((run.returncode, self.writes), (2, []), run.stdout)
+
+    def test_a_renamed_condition_is_known_by_what_it_says(self):
+        """Its conditions and next steps can say which one it is, if they fit one saved step only."""
+        a, b = ("a", "Check A", {"x": "urgent", "y": "else"}), ("b", "Check B", {"x": "paid", "y": "else"})
+        far = ("b", "Check B", {"y": "paid", "z": "else"})
+        for name, saved, spec, expected in (
+                ("one renamed", (a, b), (("k", "Check A", {"x": None, "y": None}), ("l", "New", {"x": None, "y": None})), {"Check A": "a", "New": "b"}),
+                ("one renamed, with another condition", (a, b), (("k", "Check A", {"x": None, "y": None}), ("l", "New", {"x": "late", "y": None})), {"Check A": "a", "New": "b"}),
+                ("the conditions are in the spec", (a, b), (("k", "One", {"x": "paid", "y": None}), ("l", "Two", {"x": "urgent", "y": "else"})), {"One": "b", "Two": "a"}),
+                ("other next steps", (a, far), (("k", "One", {"y": None, "z": None}), ("l", "Two", {"x": None, "y": None})), {"One": "b", "Two": "a"}),
+                ("one name for both", (("a", "Check", a[2]), ("b", "Check", b[2])), (("k", "Check", b[2]), ("l", "New", a[2])), {"Check": "b", "New": "a"}),
+                ("no name in Beam", (("a", "", a[2]), ("b", "", far[2])), (("k", "One", {"y": None, "z": None}), ("l", "Two", {"x": None, "y": None})), {"One": "b", "Two": "a"}),
+                ("no name in either", (("a", "", a[2]), far), (("k", "", {"y": None, "z": None}), ("l", "New", {"x": None, "y": None})), {"": "b", "New": "a"}),
+                ("one after the other", (("a", "Check A", {"b": "urgent", "x": "else"}), ("b", "Check B", {"x": "paid", "y": "else"})),
+                 (("k", "One", {"l": None, "x": None}), ("l", "Two", {"x": None, "y": None})), {"One": "a", "Two": "b"}),
+                ("one renamed and one new elsewhere", (a,), (("k", "One", {"x": None, "y": None}), ("l", "Two", {"z": "late"})), {"One": "a", "Two": None}),
+                ("nothing in common", (a, b), (("k", "One", {"z": "late"}), ("l", "Two", {"z": "early"})), {"One": None, "Two": None})):
+            with self.subTest(name):
+                conditions = {one: routes for one, _, routes in saved}
+                run = self.playing(self.checks(*saved))("deploy", self.file(self.checks_spec(*spec)), "--agent-id", "agent")
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                sent = [n for n in self.writes[0][2]["nodes"] if n["nodeType"] == "conditionNode"]
+                self.assertEqual(len(sent), len(spec))
+                for node, (_, objective, routes) in zip(sent, spec):
+                    says = [e["condition"] for e in node["childEdges"]]
+                    one = expected[objective]
+                    self.assertEqual(node["id"] if node["id"] in conditions else None, one, objective)
+                    self.assertEqual(node["nodeConfigurations"]["llmModel"], "model of " + one if one else "GPT40")
+                    for end, now in zip(routes, says):
+                        kept = list(conditions[one].values())[list(routes).index(end)] if one else None
+                        self.assertEqual(now, routes[end] if routes[end] is not None else kept, (objective, end))
+                    was = next((n for i, n, _ in saved if i == one), None)
+                    if one and was != objective:
+                        self.assertIn(f'"{was}": now called "{objective}"', [s["detail"] for s in json.loads(run.stdout)["steps"] if s["step"] == "changes"])
+
+    def test_two_routes_to_one_next_step(self):
+        """Beam can have several from one step to another, a spec one. Which of them it means has to be clear."""
+        saved = self.checks(("a", "Check A", {"x": "urgent", "y": "else"}))
+        route = saved[1]["childEdges"][0]
+        for name, more, said, expected in (("two conditions", {"condition": "paid"}, {}, None), ("one of them", {"condition": "paid"}, {"condition": "paid"}, "paid"),
+                                           ("a new one", {"condition": "paid"}, {"condition": "late"}, "late"), ("twice the same", {}, {}, "urgent"),
+                                           ("other rules", {"condition": "paid", "conditionGroups": [{"rules": []}]}, {"condition": "late"}, None),
+                                           ("the rules of one", {"condition": "paid", "conditionGroups": [{"rules": []}]}, {"condition": "paid"}, "paid")):
+            with self.subTest(name):
+                node = {**saved[1], "childEdges": [route, {**route, "id": "second", **more}, saved[1]["childEdges"][1]]}
+                spec = self.checks_spec(("k", "Check A", {"x": None, "y": None}))
+                spec["nodes"][1]["edges"][0].update(said)
+                run = self.playing([saved[0], node, *saved[2:]])("deploy", self.file(spec), "--agent-id", "agent")
+                if expected is None:
+                    self.assertEqual((run.returncode, self.writes), (2, []), run.stdout)
+                    self.assertRegex(json.loads(run.stdout)["error"], "2 routes.*Check A.*'x'.*Nothing was changed")
+                    continue
+                self.assertEqual(run.returncode, 0, run.stdout)
+                self.assertEqual([e["condition"] for e in self.writes[0][2]["nodes"][1]["childEdges"]], [expected, "else"])
+                self.assertEqual("conditionGroups" in self.writes[0][2]["nodes"][1]["childEdges"][0], name == "the rules of one")
+        spec = self.checks_spec(("k", "Check A", {"x": "urgent", "y": "else"}))
+        spec["nodes"][1]["edges"].append({"target": "x", "condition": "paid"})
+        for more in (["--agent-id", "agent"], []):
+            run = self.playing(saved)("deploy", self.file(spec), *more)
+            self.assertEqual((run.returncode, self.writes), (2, []), run.stdout)
+            self.assertRegex(json.loads(run.stdout)["error"], "two routes to 'x'")
+
+    def test_a_linked_step_has_its_own_objective(self):
+        """After the update a step is found by its objective, also one that a value comes from or goes to."""
+        def custom(one, name):
+            return {**self.STEP, "id": one, "objective": name, "childEdges": [], "toolConfiguration": {**self.STEP["toolConfiguration"], "id": "t" + one, "toolFunctionName": "GPTAction_Custom_" + one, "outputParams": [
+                {"id": "o" + one, "paramName": "text"}]}}
+        entry = {"id": "e", "objective": "Start", "nodeType": "entryNode", "isEntryNode": True, "childEdges": []}
+        for name, objectives in (("comes from", ("Read it", "Write it")), ("goes to", ("Read the mail", "Read it"))):
+            with self.subTest(name):
+                spec = self.spec(("check", "Check", "Read it", {"node_type": "conditionNode"}), ("first", "First", "Read the mail", {}),
+                                 ("last", "Last", "Write it", {"input_params": [{"name": "in", "fill_type": "linked", "linked_node": "first", "linked_param": "text"}]}), ("m", "Mail", "Send it", {}),
+                                 integrations=[{"node_key": "m", "tool_function_name": "Mail_Send", "tool_name": "Mail"}])
+                run = self.playing([entry, custom("First", objectives[0]), custom("Last", objectives[1])])("deploy", self.file(spec), "--agent-id", "agent")
+                self.assertEqual((run.returncode, self.writes), (2, []), run.stdout + run.stderr)
+                self.assertRegex(run.stdout, "Step '(first|last)' has the same objective as another step: 'Read it'")
+
     def test_an_update_keeps_the_rules_of_a_branch(self):
         entry = {"id": "e", "objective": "Start", "nodeType": "entryNode", "isEntryNode": True}
         def rules(source):
@@ -1543,6 +1661,7 @@ class Safety(StandIn):
                          {"conditionGroups": rules("sum"), "name": "Large", "isAttachmentDataPulledIn": False, "condition": "sum > 80"}, run.stdout)
         self.assertEqual((edges["small"]["condition"], "id" in edges["big"]), ("else", False))
         self.assertEqual(nodes["big"]["parentEdges"], [edges["big"]])
+        self.assertEqual(update([{"target": "big", "condition": "x", "condition_groups": None}, {"target": "small"}])[1]["big"]["conditionGroups"], rules("sum"))
         run, edges, _ = update([{"target": "big", "condition": "x", "condition_groups": []}, {"target": "small"}])
         self.assertFalse(edges["big"].get("conditionGroups"))
         self.assertRegex(run.stdout, "rules.*Big")
