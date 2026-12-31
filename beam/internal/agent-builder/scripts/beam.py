@@ -2076,6 +2076,27 @@ def _check_consent(agent_id, graph_id, node_id, expected, saved_node):
                       f"update-node-consent {agent_id} {node_id} {str(expected).lower()}. Verify before continuing.")
 
 
+def _save_step(api, agent_id, graph_id, node, asks=None):
+    """Save one step and read it back. asks: whether it has to ask a person first, None if nobody said.
+
+    For a tool that is new on the step Beam doesn't take the approval from what is sent. It does for the tool the step
+    has, so the approval is saved after it, on the step as Beam has it then. Returns Beam's answer and the saved step."""
+    def save(one):
+        return api.patch_with_body("/agent-graphs/update-node", {"agentId": agent_id, "graphId": graph_id, "node": one})
+    data = save(node)
+    path = f"/agent-graphs/{agent_id}/nodes/{node['id']}"
+    now = api.get(path)
+    if not isinstance(asks, bool) or _asks(now) is asks or not _tool(now):
+        return data, now
+    _check_tool(api, agent_id, graph_id, node["id"], node["toolConfiguration"]["toolFunctionName"], now)
+    # Beam sets the account of a new tool after its answer, so one that isn't there yet is left out, not cleared.
+    tool = {k: v for k, v in now["toolConfiguration"].items() if k != "integrationProviderId" or v}
+    rules = {p.get("paramName"): p["linkedOutputParamRulesData"] for p in node["toolConfiguration"].get("inputParams") or [] if p.get("linkedOutputParamRulesData")}
+    data = save({**{k: v for k, v in now.items() if k != "agentGraph"}, "toolConfiguration": {**tool, "requiresConsent": asks, "inputParams": [
+        {**p, **({"linkedOutputParamRulesData": rules[p["paramName"]]} if p.get("paramName") in rules else {})} for p in tool.get("inputParams") or []]}})
+    return data, api.get(path)
+
+
 _PROMPT_ONLY = ("custom_gpt_tool", "gpt_tool")
 
 
@@ -2938,9 +2959,7 @@ def cmd_deploy(api, args):
     def attach(integ):
         node_key = integ["node_key"]
         node_payload = {"id": key_to_id[node_key], **tool_step(integ, {key: source_details.get(sid) for key, sid in key_to_id.items()})}
-        _http("PATCH", api.base + "/agent-graphs/update-node",
-              api._headers_for("/agent-graphs/update-node"),
-              body={"agentId": agent_id, "graphId": graph_id, "node": node_payload})
+        _save_step(api, agent_id, graph_id, node_payload, integ.get("requires_consent"))
         return {"step": "attach_tool", "status": "ok",
                 "detail": f"Attached {integ['tool_function_name']} to '{node_key}'."}
 
@@ -3234,13 +3253,11 @@ def cmd_attach_tool(api, args):
     if "inputParams" in tc:
         tool["inputParams"] = [_clean_integration_param(ip) for ip in tc["inputParams"] or []]
     node_payload = {"id": args.node_id, "objective": args.objective or saved.get("objective") or "", **_with_tool(saved, tool)}
-    data = api.patch_with_body("/agent-graphs/update-node", {
-        "agentId": args.agent_id, "graphId": args.graph_id, "node": node_payload})
-    now = api.get(f"/agent-graphs/{args.agent_id}/nodes/{args.node_id}")
+    data, now = _save_step(api, args.agent_id, args.graph_id, node_payload, tc.get("requiresConsent"))
     _check_tool(api, args.agent_id, args.graph_id, args.node_id, tc["toolFunctionName"], now)
     if "requiresConsent" in tc:
         _check_consent(args.agent_id, args.graph_id, args.node_id, tc["requiresConsent"], now)
-    return {"attached": True, "agentId": args.agent_id, "requiresConsent": node_payload["toolConfiguration"]["requiresConsent"], "node": data}
+    return {"attached": True, "agentId": args.agent_id, "requiresConsent": _asks(now), "node": data}
 
 
 def cmd_attach_mcp_tools(api, args):
@@ -3303,12 +3320,12 @@ def cmd_update_node(api, args):
     tc = node_obj.get("toolConfiguration") or {}
     if tc and tc.get("requiresConsent") is None and _saved_approval(api, args.agent_id, node_id):
         tc["requiresConsent"] = True
-    data = api.patch_with_body("/agent-graphs/update-node", {
-        "agentId": args.agent_id, "graphId": args.graph_id, "node": node_obj})
+    data, now = _save_step(api, args.agent_id, args.graph_id, node_obj, tc.get("requiresConsent"))
+    if tc.get("toolFunctionName") and now.get("nodeType") not in ("waitingNode", "loopingNode"):  # Beam gives those a tool of its own
+        _check_tool(api, args.agent_id, args.graph_id, node_id, tc["toolFunctionName"], now)
     result = {"updated": True, "agentId": args.agent_id, "node": data}
     if "requiresConsent" in tc:
-        _check_consent(args.agent_id, args.graph_id, node_id, tc["requiresConsent"],
-                       api.get(f"/agent-graphs/{args.agent_id}/nodes/{node_id}"))
+        _check_consent(args.agent_id, args.graph_id, node_id, tc["requiresConsent"], now)
         result["requiresConsent"] = tc["requiresConsent"]
     return result
 
@@ -3593,9 +3610,8 @@ def cmd_add_node(api, args):
     steps = [{"step": "add_node", "status": "ok", "detail": f"Added node '{ns['objective']}'."}]
 
     if integration:
-        api.patch_with_body("/agent-graphs/update-node", {
-            "agentId": args.agent_id, "graphId": graph_id,
-            "node": {"id": actual_new_node_id, "objective": ns["objective"],
+        _save_step(api, args.agent_id, graph_id,
+                   {"id": actual_new_node_id, "objective": ns["objective"],
                      "isAttachmentDataPulledIn": True, "evaluationCriteria": ns.get("evaluation_criteria", []) or [],
                      "toolConfiguration": {
                          "toolFunctionName": integration["tool_function_name"],
@@ -3608,7 +3624,7 @@ def cmd_add_node(api, args):
                          "isMemoryTool": False, "isBackgroundTool": False,
                          "isBatchExecutionEnabled": False,
                          "inputParams": [_clean_integration_param(ip) for ip in integration.get("input_params", []) or []],
-                         "outputParams": integration.get("output_params", []) or []}}})
+                         "outputParams": integration.get("output_params", []) or []}}, integration.get("requires_consent"))
         steps.append({"step": "attach_integration", "status": "ok",
                       "detail": f"Attached {integration['tool_function_name']}."})
 

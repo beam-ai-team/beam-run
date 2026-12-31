@@ -269,6 +269,10 @@ Attach (or swap) an integration tool on an existing node. `toolConfigFile` holds
 ```bash
 beam agent-builder attach-tool AGENT_ID GRAPH_ID NODE_ID toolconfig.json
 ```
+Beam takes the approval of a new tool from its catalogue. So `attach-tool`,
+`update-node`, `add-node` and `deploy` save the approval you give right after the
+tool, read it back and stop if it isn't there. `deploy` and `add-node` don't
+publish then. Without `requiresConsent` a new step keeps what the catalogue says.
 
 ### `update-node <agentId> <graphId> <nodeFile>`
 Update a node from a full node payload (use for model changes or other config

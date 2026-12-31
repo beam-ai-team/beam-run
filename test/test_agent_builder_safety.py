@@ -1089,19 +1089,32 @@ class Safety(StandIn):
                 self.assertEqual([(e["targetAgentGraphNodeId"], e["condition"], e.get("conditionGroups")) for e in sent["c"]["childEdges"]], [("z", "paid", ["paid"]), ("b", "not paid", ["not paid"])])
                 self.assertEqual([e["condition"] for e in sent["z"]["parentEdges"]], ["paid"])
 
-    def playing(self, saved, live=()):
-        """A server that keeps what it is sent, so that what a command reads back is what it wrote."""
-        draft, applied = [list(saved)], []
+    @staticmethod
+    def patched(node, sent, catalogue):
+        """The step after an update-node. For another tool than before, Beam starts from its catalogue: the approval that was
+        sent is not used, the account is the default one and the outputs get new ids."""
+        tool, was = sent.get("toolConfiguration"), node.get("toolConfiguration") or {}
+        if tool and tool.get("toolFunctionName") != was.get("toolFunctionName"):
+            name = tool["toolFunctionName"]
+            tool = {**{k: v for k, v in tool.items() if k not in ("id", "integrationProviderId")}, "id": "tool of " + node["id"], "requiresConsent": False,
+                    "integrationProviderId": "default account", **catalogue.get(name, {}),
+                    "inputParams": [{k: v for k, v in p.items() if k != "linkedOutputParamRulesData"} for p in tool.get("inputParams") or []],
+                    "outputParams": [{**o, "id": f"{node['id']} {o.get('paramName')}"} for o in tool.get("outputParams") or []]}
+        return {**node, **sent, **({"toolConfiguration": tool} if tool else {})}
+
+    def playing(self, saved, live=(), catalogue={}, patched=None):
+        """A server that keeps what it is sent like Beam does, so that what a command reads back is what was saved."""
+        draft, applied, patched = [list(saved)], [], patched or self.patched
         def now(path):
             return {k: v(path) if callable(v) else v for k, v in self.graphs(list(live), draft[0]).items()}.get(path.split("?")[0], {})
         def answer(path):
             for method, where, body in self.writes[len(applied):]:
                 applied.append(where)
-                if (method, where) == ("PUT", "/agent-graphs/agent"):
+                if (method, where) in (("PUT", "/agent-graphs/agent"), ("POST", "/agent-graphs/complete")):
                     draft[0] = body["nodes"]
                 elif where == "/agent-graphs/update-node":
-                    draft[0] = [{**n, **body["node"]} if n["id"] == body["node"]["id"] else n for n in draft[0]]
-            return 200, {}, json.dumps({"idToken": "t"} if path == "/auth/access-token" else now(path))
+                    draft[0] = [patched(n, body["node"], catalogue) if n["id"] == body["node"]["id"] else n for n in draft[0]]
+            return 200, {}, json.dumps({"idToken": "t"} if path == "/auth/access-token" else now("/agent-graphs/agent" if path == "/agent-graphs/complete" else path))
         self.saved.unlink(missing_ok=True)
         url, _ = self.serve(answer)
         def run(*args):
@@ -1619,6 +1632,71 @@ class Safety(StandIn):
             run = self.playing(saved)("deploy", self.file(spec), *more)
             self.assertEqual((run.returncode, self.writes), (2, []), run.stdout)
             self.assertRegex(json.loads(run.stdout)["error"], "two routes to 'x'")
+
+    def test_an_approval_is_saved_with_the_tool(self):
+        """Beam doesn't take the approval of a tool that is new on the step, so it is saved after it, on the step as Beam has it then."""
+        entry = {"id": "e", "objective": "Start", "nodeType": "entryNode", "isEntryNode": True, "childEdges": [{"id": "ea", "sourceAgentGraphNodeId": "e", "targetAgentGraphNodeId": "s", "condition": ""}]}
+        old = {**self.STEP, "id": "s", "objective": "Send it", "nodeType": "executionNode", "childEdges": [], "onError": "CONTINUE",
+               "toolConfiguration": {"id": "t", "toolFunctionName": "Chat_Post", "toolName": "Chat", "requiresConsent": True, "inputParams": [], "outputParams": []}}
+        rules = {"rules": [{"field": "sum"}]}
+        inputs = [{"paramName": "to", "fillType": "static", "dataType": "string", "staticValue": "a@example.com", "linkedOutputParamRulesData": rules}]
+        def deploy(**asks):
+            return self.file(self.spec(("s", "Send", "Send it", {}), integrations=[{"node_key": "s", "tool_function_name": "Mail_Send", "tool_name": "Mail", "input_params": inputs,
+                                                                                  "output_params": [{"paramName": "id", "dataType": "string"}], **asks}]))
+        def tool(**asks):
+            return self.file({"toolFunctionName": "Mail_Send", "toolName": "Mail", "inputParams": inputs, "outputParams": [{"paramName": "id", "dataType": "string"}], **asks}, "tool.json")
+        def node(**asks):
+            return self.file({**old, "toolConfiguration": {"toolFunctionName": "Mail_Send", "toolName": "Mail", "inputParams": inputs, "outputParams": [{"paramName": "id", "dataType": "string"}], **asks}}, "node.json")
+        def added(**asks):
+            return ["add-node", "agent", self.file({"name": "Send", "objective": "Send it"}), "--source-node-id", "e", "--integration-file",
+                    self.file({"tool_function_name": "Mail_Send", "tool_name": "Mail", "input_params": inputs, "output_params": [{"paramName": "id", "dataType": "string"}], **asks}, "tool.json")]
+        go = ["--publish", "--confirm"]
+        commands = {
+            "a new agent": ([], lambda **asks: ["deploy", deploy(**asks), *go, "publish"]), "another tool": ([entry, old], lambda **asks: ["deploy", deploy(**asks), "--agent-id", "agent", *go, "agent"]),
+            "attach-tool": ([entry, old], lambda **asks: ["attach-tool", "agent", "graph", "s", tool(**{k.replace("requires_consent", "requiresConsent"): v for k, v in asks.items()})]),
+            "update-node": ([entry, old], lambda **asks: ["update-node", "agent", "graph", node(**{k.replace("requires_consent", "requiresConsent"): v for k, v in asks.items()})]),
+            "add-node": ([{**entry, "childEdges": []}], lambda **asks: [*added(**asks), *go, "agent"])}
+        def now(sent=None):
+            return next(n for n in self.beam_has if n["objective"] == "Send it")
+        def keeping(node, sent, catalogue):
+            self.beam_has = [self.patched(node, sent, catalogue)]
+            return self.beam_has[0]
+        def patches():
+            return [w[2]["node"] for w in self.writes if w[1] == "/agent-graphs/update-node"]
+        def published():
+            return any("publish" in w[1] for w in self.writes)
+        for name, (saved, command) in commands.items():
+            with self.subTest(name, asks=True):
+                run = self.playing(saved, patched=keeping)(*command(requires_consent=True))
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                first, second = patches()
+                has = now()["toolConfiguration"]
+                self.assertEqual((has["requiresConsent"], has["integrationProviderId"], published()), (True, "default account", "publish" in " ".join(command(requires_consent=True))))
+                self.assertEqual([o["id"] for o in second["toolConfiguration"]["outputParams"]], [now()["id"] + " id"])
+                self.assertEqual(second["toolConfiguration"]["inputParams"][0]["linkedOutputParamRulesData"], rules)
+                self.assertNotIn("agentGraph", second)
+            with self.subTest(name, account="not there yet"):
+                run = self.playing(saved, patched=keeping, catalogue={"Mail_Send": {"integrationProviderId": None}})(*command(requires_consent=True))
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertNotIn("integrationProviderId", patches()[1]["toolConfiguration"])
+            if saved != [entry, old]:
+                for asks, catalogue in (({}, {"Mail_Send": {"requiresConsent": True}}), ({"requires_consent": False}, {})):
+                    with self.subTest(name, asks=asks):
+                        run = self.playing(saved, patched=keeping, catalogue=catalogue)(*command(**asks))
+                        self.assertEqual((run.returncode, len(patches())), (0, 1), run.stdout + run.stderr)
+            with self.subTest(name, asks=False):
+                run = self.playing(saved, patched=keeping, catalogue={"Mail_Send": {"requiresConsent": True}})(*command(requires_consent=False))
+                self.assertEqual((run.returncode, now()["toolConfiguration"]["requiresConsent"]), (0, False), run.stdout + run.stderr)
+            with self.subTest(name, asks="Beam never keeps it"):
+                def losing(node, sent, catalogue):
+                    has = self.patched(node, sent, catalogue)
+                    return {**has, "toolConfiguration": {**has["toolConfiguration"], "requiresConsent": False}}
+                run = self.playing(saved, patched=losing)(*command(requires_consent=True))
+                self.assertEqual((run.returncode, published()), (2, False), run.stdout + run.stderr)
+                self.assertRegex(json.loads(run.stdout)["error"], "Approval setting .* did not persist")
+            with self.subTest(name, asks="the other tool stays on the step"):
+                run = self.playing(saved, patched=lambda node, sent, catalogue: node)(*command(requires_consent=True))
+                self.assertEqual((run.returncode, published(), len(patches())), (2, False, 1), run.stdout + run.stderr)
 
     def test_a_linked_step_has_its_own_objective(self):
         """After the update a step is found by its objective, also one that a value comes from or goes to."""

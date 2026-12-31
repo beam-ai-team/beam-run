@@ -769,11 +769,13 @@ class DraftSetup(unittest.TestCase):
         self.api.post.return_value = {"agentId": "agent", "draftGraphId": "draft"}
         saved = step("send", "slack", False)
         saved["toolConfiguration"]["toolFunctionName"] = "slack_v2-post-message"
-        self.api.get.side_effect = [{"nodes": [self.nodes[-1]]}, saved]
+        self.api.get.side_effect = lambda path, params=None: {"nodes": [self.nodes[-1]]} if path.endswith("/nodes/lite") else saved
         with patch.object(beam, "_read_json_file", return_value=spec), patch.object(beam, "_prepare_models"), \
-                patch.object(beam, "_http") as save, self.assertRaises(beam.BeamError) as err:
+                patch.object(beam, "_http") as other, self.assertRaises(beam.BeamError) as err:
             beam.cmd_deploy(self.api, args)
-        self.assertTrue(save.call_args.kwargs["body"]["node"]["toolConfiguration"]["requiresConsent"])
+        other.assert_not_called()
+        sent = [call.args[1]["node"]["toolConfiguration"]["requiresConsent"] for call in self.api.patch_with_body.call_args_list]
+        self.assertEqual(sent, [True, True])
         self.assertEqual(err.exception.extra["nodeId"], "send")
         self.assertIs(err.exception.extra["savedConsent"], False)
         self.api.patch.assert_not_called()
