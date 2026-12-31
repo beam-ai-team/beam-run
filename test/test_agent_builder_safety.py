@@ -417,7 +417,7 @@ class Safety(StandIn):
         kept, steps = self.update(now, [("Send it", "Mail_Send", {}), ("File it", "Mail_Send", {})])
         self.assertEqual(kept, [True, None])
         self.assertIn('Still ask a person first: \\"Send it\\"', steps)
-        self.assertEqual(self.update(now, [("Send it", "Other_Send", {})])[0], [True])
+        self.assertEqual(self.update(now, [("Send it", "Other_Send", {"requires_consent": True})])[0], [True])
         self.assertEqual(self.update(now[:1], [("Send the reworded mail", "Mail_Send", {})])[0], [True])
 
     def test_a_new_step_does_not_take_over_an_approval(self):
@@ -427,7 +427,9 @@ class Safety(StandIn):
         self.assertNotIn("second", steps)
 
     def test_an_approval_whose_step_is_not_recognised_is_named(self):
-        kept, steps = self.update([("Send invoice", "Mail_Send", True), ("Send receipt", "Mail_Send", True)], [("Email both", "Mail_Send", {})])
+        two = [("Send invoice", "Mail_Send", True), ("Send receipt", "Mail_Send", True)]
+        self.assertEqual(self.update(two, [("Email both", "Mail_Send", {})], stops=True)["setRequiresConsentOn"], ["k0"])
+        kept, steps = self.update(two, [("Email both", "Mail_Send", {"requires_consent": True})])
         self.assertEqual(kept, [True])
         self.assertIn('not in the spec: \\"Send invoice\\", \\"Send receipt\\"', steps)
         now = [("Send it", "Mail_Send", True), ("File it", "Drive_Save", False)]
@@ -525,14 +527,18 @@ class Safety(StandIn):
     def test_ordinary_updates_do_not_stop(self):
         now = [("Read it", "Mail_Read", False), ("Write it", "GPTAction_Custom_Step1", False), ("Send it", "Mail_Send", True)]
         same = [("Read it", "Mail_Read"), ("Write it", None), ("Send it", "Mail_Send")]
-        for name, spec in (("nothing", same), ("reworded", [*same[:2], ("Send the offer", "Mail_Send")]), ("another tool", [*same[:2], ("Send it", "Outlook_Send")]),
+        for name, spec in (("nothing", same), ("reworded", [*same[:2], ("Send the offer", "Mail_Send")]),
                            ("others reworded", [("Read the mail", "Mail_Read"), ("Write the offer", None), same[2]]),
                            ("all reworded", [("Read the mail", "Mail_Read"), ("Write the offer", None), ("Send the offer", "Mail_Send")]),
                            ("another one removed", [("Send it", "Mail_Send")]), ("added", [*same, ("Log it", "Mail_Send"), ("Post it", "Chat_Post")]),
                            ("added and removed", [("Log it", "Chat_Post"), same[1], same[2]])):
             with self.subTest(name):
                 self.update(now, [(*step, {}) for step in spec])
-                self.assertEqual(self.asks, [step[1] in ("Mail_Send", "Outlook_Send") and step[0] != "Log it" for step in spec])
+                self.assertEqual(self.asks, [step[1] == "Mail_Send" and step[0] != "Log it" for step in spec])
+        other = [*[(*step, {}) for step in same[:2]], ("Send it", "Outlook_Send", {})]
+        self.assertEqual(self.update(now, other, stops=True)["setRequiresConsentOn"], ["k2"])
+        self.update(now, [*other[:2], ("Send it", "Outlook_Send", {"requires_consent": True})])
+        self.assertEqual(self.asks, [False, False, True])
 
     def test_an_objective_with_a_semicolon_is_still_one_step(self):
         answer = self.update([("Send it; then wait", "Mail_Send", True)], [("Mail it; wait", "Other_Send", {})], stops=True)
@@ -542,9 +548,10 @@ class Safety(StandIn):
     def test_a_step_that_the_update_reuses_keeps_its_approval(self):
         """Its objective and tool are both new, but Beam still has it as the same step."""
         now = [("Review invoice", "GPTAction_Custom_Step0", True)]
-        kept, steps = self.update(now, [("Inspect invoice", "Mail_Send", {})])
+        self.assertIn("the tool is new on the step", self.update(now, [("Inspect invoice", "Mail_Send", {})], stops=True)["error"])
+        kept, steps = self.update(now, [("Inspect invoice", "Mail_Send", {"requires_consent": True})])
         self.assertEqual((kept, self.asks), ([True], [True]))
-        self.assertIn('Still ask a person first: \\"Inspect invoice\\"', steps)
+        self.assertIn('Ask a person first: \\"Inspect invoice\\"', steps)
         self.assertNotIn("not in the spec", steps)
         self.update(now, [("Inspect invoice", None, {"requires_consent": False})])
         self.assertEqual(self.asks, [False])
@@ -728,7 +735,7 @@ class Safety(StandIn):
                     with self.subTest(command=command[0], more=more, kept_by_beam=kept_by_beam):
                         def saved():
                             wrote = [w[2]["node"] for w in self.writes if w[1] == "/agent-graphs/update-node"]
-                            return wrote[-1] if wrote and kept_by_beam else {"id": "node", "toolConfiguration": {"requiresConsent": not wrote or not expected}}
+                            return wrote[-1] if wrote and kept_by_beam else {"id": "node", "toolConfiguration": {"toolFunctionName": "Mail_Send", "requiresConsent": not wrote or not expected}}
                         run, _ = self.local(*command, answers={"/agent-graphs/agent/nodes/node": saved, "/agent-graphs/agent/nodes/lite": {"graphId": "graph", "nodes": []}})
                         self.assertIs(self.writes[0][2]["node"]["toolConfiguration"].get("requiresConsent"), expected)
                         self.assertEqual(run.returncode, 0 if kept_by_beam else 2, run.stdout + run.stderr)
@@ -1606,12 +1613,91 @@ class Safety(StandIn):
                     if one and was != objective:
                         self.assertIn(f'"{was}": now called "{objective}"', [s["detail"] for s in json.loads(run.stdout)["steps"] if s["step"] == "changes"])
 
+    def test_conditions_that_lead_to_conditions(self):
+        """Where a condition leads counts only once it is known which saved step that is. Until then it says nothing."""
+        def region(first, second, vat={"y": "has VAT", "z": "else"}):
+            saved = self.checks(("r", "Region", {"a": "Europe", "b": "Asia"}), ("a", "EU gate", {"c": "paid", "x": "EU refund"}), ("b", "Asia gate", {"d": "approved", "x": "Asia refund"}),
+                                ("c", "VAT", {"y": "has VAT", "z": "else"}), ("d", "GST", {"y": "has GST", "z": "else"}))
+            return saved, self.checks_spec(("r", "Region", {"a": None, "b": None}), ("a", "European review", {"c": first, "x": None}), ("b", "Asian review", {"d": second, "x": None}),
+                                           ("c", "VAT check", vat), ("d", "GST check", {"y": "has GST", "z": "else"}))
+        for name, (saved, spec) in (("only new names", region(None, None)), ("with the conditions as they are", region("paid", "approved"))):
+            for more in ([], ["--dry-run"]):
+                with self.subTest(name, more=more):
+                    run = self.playing(saved)("deploy", self.file(spec), "--agent-id", "agent", *more)
+                    self.assertEqual(run.returncode, 0, run.stdout)
+                    nodes = json.loads(run.stdout)["payload"]["nodes"] if more else self.writes[0][2]["nodes"]
+                    routes = {n["objective"]: (n["id"], [(e["targetAgentGraphNodeId"], e["condition"]) for e in n["childEdges"]]) for n in nodes if n["nodeType"] == "conditionNode"}
+                    self.assertEqual(routes, {"Region": ("r", [("a", "Europe"), ("b", "Asia")]), "European review": ("a", [("c", "paid"), ("x", "EU refund")]),
+                                              "Asian review": ("b", [("d", "approved"), ("x", "Asia refund")]), "VAT check": ("c", [("y", "has VAT"), ("z", "else")]),
+                                              "GST check": ("d", [("y", "has GST"), ("z", "else")])})
+        chain = self.checks(("a", "Is it ours?", {"b": "yes", "z": "no"}), ("b", "Is it paid?", {"c": "yes", "z": "no"}), ("c", "Is it new?", {"x": "yes", "z": "no"}))
+        for says in (("yes", "no"), (None, None)):
+            with self.subTest("three in a row", says=says):
+                yes, no = says
+                run = self.playing(chain)("deploy", self.file(self.checks_spec(("k", "Ours?", {"l": yes, "z": no}), ("l", "Paid?", {"m": yes, "z": no}), ("m", "New?", {"x": yes, "z": no}))), "--agent-id", "agent")
+                self.assertEqual(run.returncode, 0, run.stdout)
+                self.assertEqual({n["objective"]: n["id"] for n in self.writes[0][2]["nodes"] if n["nodeType"] == "conditionNode"}, {"Ours?": "a", "Paid?": "b", "New?": "c"})
+                self.assertEqual({e["condition"] for n in self.writes[0][2]["nodes"] if n["nodeType"] == "conditionNode" for e in n["childEdges"]}, {"yes", "no"})
+        same = {"y": None, "z": None}
+        two = self.checks(("a", "Is it urgent?", {"b": "urgent", "y": "not urgent"}), ("b", "Is it paid?", {"x": "paid", "y": "not paid"}))
+        gate = self.checks(("a", "Gate", {"x": "yes", "y": "no"}))
+        round_and_round = self.checks(("a", "One", {"b": "again", "x": "done"}), ("b", "Two", {"a": "again", "x": "done"}))
+        for name, (saved, spec) in (("the conditions of the other one", region("approved", "paid")), ("the next steps aren't known", region(None, None, vat=same)),
+                                    ("the last one would only be left over", (self.checks(("a", "Check a", {"x": "a1", "y": "a2"}), ("b", "Check b", {"x": "b1", "y": "b2"})),
+                                                                              self.checks_spec(("k", "One", {"x": "b1", "y": None}), ("l", "Two", {"x": "a1", "y": "b2"})))),
+                                    ("a new one says what a saved one had", (self.checks(("a", "Check a", {"x": "a1", "y": "yes"}), ("b", "Check b", {"z": "b1"}), ("c", "", {"x": "c1"})),
+                                                                             self.checks_spec(("k", "One", {"y": None, "m": None}), ("l", "Two", {"z": "b1"}), ("m", "Three", {"x": "a1", "y": "yes"})))),
+                                    ("one goes and one is renamed", (two, self.checks_spec(("k", "Is it urgent now?", {"x": None, "y": None})))),
+                                    ("one goes with its branch and one is renamed", (two, self.checks_spec(("k", "Is it urgent now?", {"y": None})))),
+                                    ("one is new and one is renamed", (gate, self.checks_spec(("k", "First gate", {"l": None, "y": None}), ("l", "Second gate", {"x": "yes", "y": "no"})))),
+                                    ("each leads to the other", (round_and_round, self.checks_spec(("a", "First", {"b": None, "x": None}), ("b", "Second", {"a": None, "x": None}))))):
+            for more in (["--publish", "--confirm", "agent"], ["--dry-run"]):
+                with self.subTest(name, more=more):
+                    run = self.playing(saved)("deploy", self.file(spec), "--agent-id", "agent", *more)
+                    self.assertEqual((run.returncode, self.writes), (2, []), run.stdout)
+                    self.assertIn("which condition step is which", run.stdout)
+
+    def test_a_saved_condition_never_goes_without_a_word(self):
+        """A route to another step than before has the condition in the spec, or the command asks for it."""
+        saved = self.checks(("a", "Gate", {"x": "paid", "y": "else"}))
+        loops = [{"id": one, "objective": "Each", "nodeType": "loopingNode", "childEdges": []} for one in ("l", "m")]
+        between = {"key": "new", "name": "New", "objective": "Something new", "node_type": "conditionNode", "edges": [{"target": "x", "condition": "big"}, {"target": "y", "condition": "small"}]}
+        for name, agent, end, node in (("a new step in between", saved, "new", between), ("a new step", saved, "new", {"key": "new", "name": "New", "objective": "Something new", "edges": []}),
+                                       ("two loops nobody can tell apart", [*saved[:1], {**saved[1], "childEdges": [{**saved[1]["childEdges"][0], "targetAgentGraphNodeId": "l"}, saved[1]["childEdges"][1]]}, *saved[2:], *loops],
+                                        "loop", {"key": "loop", "name": "Loop", "objective": "Each", "node_type": "loopingNode", "node_configurations": {"iterationCount": 1}, "edges": []})):
+            for says in ({}, {"condition": "paid"}):
+                with self.subTest(name, says=says):
+                    spec = self.checks_spec(("k", "Gate", {"y": None}))
+                    spec["nodes"] = [n for n in spec["nodes"] if n["key"] != "z" and (n["key"] != "x" or node is between)] + [node]
+                    spec["nodes"][1]["edges"].insert(0, {"target": end, **says})
+                    run = self.playing(agent)("create", self.file(spec), "--agent-id", "agent")
+                    self.assertEqual((run.returncode, len(self.writes)), (0, 1) if says else (2, 0), run.stdout)
+                    if not says:
+                        self.assertRegex(run.stdout, "has no condition in the spec.*Nothing was changed")
+                        self.assertIn('\\"paid\\"', run.stdout)
+
+        saved = self.checks(("r", "Region", {"a": "big", "b": "small"}), ("a", "Check a", {"x": "a1"}), ("b", "Check b", {"x": "b1"}))
+        for says in (None, "big"):
+            with self.subTest("two renamed ones that say each other's conditions", says=says):
+                run = self.playing(saved)("create", self.file(self.checks_spec(("r", "Region", {"k": "small" if says else None, "l": "small"}), ("k", "One", {"x": "b1"}), ("l", "Two", {"x": "a1"}))), "--agent-id", "agent")
+                self.assertEqual((run.returncode, len(self.writes)), (0, 1) if says else (2, 0), run.stdout)
+        with self.subTest("a check in front of loops nobody can tell apart"):
+            agent = self.checks(("a", "Check a", {"x": "a1"}), ("b", "Check b", {"x": "b1", "y": "b2"}), ("c", "Check c", {"y": "c1", "z": "c2"}))
+            agent = [*({**n, "childEdges": [{**e, "targetAgentGraphNodeId": "l"} if e["targetAgentGraphNodeId"] == "x" else e for e in n["childEdges"]]} for n in agent if n["id"] != "x"), *loops]
+            spec = self.checks_spec(("k", "One", {"x": "a1"}), ("m", "Three", {"y": "c1", "z": "c2"}))
+            spec["nodes"] = [n if n["key"] != "x" else {**node, "key": "x"} for n in spec["nodes"]]
+            run = self.playing(agent)("create", self.file(spec), "--agent-id", "agent")
+            self.assertEqual((run.returncode, len(self.writes)), (2, 0), run.stdout)
+            self.assertIn("isn't clear which condition step is which", run.stdout)
+
     def test_two_routes_to_one_next_step(self):
         """Beam can have several from one step to another, a spec one. Which of them it means has to be clear."""
         saved = self.checks(("a", "Check A", {"x": "urgent", "y": "else"}))
         route = saved[1]["childEdges"][0]
         for name, more, said, expected in (("two conditions", {"condition": "paid"}, {}, None), ("one of them", {"condition": "paid"}, {"condition": "paid"}, "paid"),
                                            ("a new one", {"condition": "paid"}, {"condition": "late"}, "late"), ("twice the same", {}, {}, "urgent"),
+                                           ("the same, only not said", {"isAttachmentDataPulledIn": True, "conditionGroups": None}, {}, "urgent"),
+                                           ("other attachments", {"isAttachmentDataPulledIn": False}, {}, None),
                                            ("other rules", {"condition": "paid", "conditionGroups": [{"rules": []}]}, {"condition": "late"}, None),
                                            ("the rules of one", {"condition": "paid", "conditionGroups": [{"rules": []}]}, {"condition": "paid"}, "paid")):
             with self.subTest(name):
@@ -1697,6 +1783,95 @@ class Safety(StandIn):
             with self.subTest(name, asks="the other tool stays on the step"):
                 run = self.playing(saved, patched=lambda node, sent, catalogue: node)(*command(requires_consent=True))
                 self.assertEqual((run.returncode, published(), len(patches())), (2, False, 1), run.stdout + run.stderr)
+
+    def failing(self, saved, at, how):
+        """Beam, where the change or the read number at goes wrong: "refused", "lost" before it is saved, "saved" with a lost answer, or "read" for the read after it."""
+        draft, applied, state = [json.loads(json.dumps(saved))], [], {"patches": 0, "read": False}
+        def answer(path):
+            for method, where, body in self.writes[len(applied):]:
+                applied.append(where)
+                if where != "/agent-graphs/update-node":
+                    draft[0] = body["nodes"] if "nodes" in (body or {}) else draft[0]
+                    continue
+                state["patches"] += 1
+                fails = how if state["patches"] == at else None
+                if fails == "refused":
+                    return 400, {}, "{}"
+                if fails != "lost":
+                    draft[0] = [self.patched(n, body["node"], {}) if n["id"] == body["node"]["id"] else n for n in draft[0]]
+                if fails in ("lost", "saved"):
+                    raise ConnectionAbortedError
+                state["read"] = fails == "read"
+            if state["read"] and "/nodes/" in path and not path.endswith("/lite"):
+                state["read"] = False
+                return 503, {}, "{}"
+            now = self.graphs(saved, draft[0]).get("/agent-graphs/agent" if path == "/agent-graphs/complete" else path.split("?")[0], {})
+            return 200, {}, json.dumps({"idToken": "t"} if path == "/auth/access-token" else now(path) if callable(now) else now)
+        self.saved.unlink(missing_ok=True)
+        url, _ = self.serve(answer)
+        return lambda *args: self.beam(*args, BEAM_API_KEY=KEY, BEAM_WORKSPACE_ID="w", BEAM_API_URL=url, BEAM_LOCAL_DEV="1"), lambda: draft[0]
+
+    def test_a_lost_approval_is_never_silent(self):
+        """The error names the step and how to put its approval back, and the same command again never goes on without it."""
+        entry = {"id": "e", "objective": "Start", "nodeType": "entryNode", "isEntryNode": True, "childEdges": [{"id": "ea", "sourceAgentGraphNodeId": "e", "targetAgentGraphNodeId": "s", "condition": ""}]}
+        old = {**self.STEP, "id": "s", "objective": "Send it", "childEdges": [], "toolConfiguration": {"id": "t", "toolFunctionName": "Chat_Post", "toolName": "Chat", "requiresConsent": True, "inputParams": [], "outputParams": []}}
+        mail, tool = {"tool_function_name": "Mail_Send", "tool_name": "Mail"}, {"toolFunctionName": "Mail_Send", "toolName": "Mail"}
+        def deploy(**asks):
+            return self.file(self.spec(("s", "Send", "Send it", {}), integrations=[{"node_key": "s", **mail, **asks}]))
+        go = ["--publish", "--confirm"]
+        commands = {
+            "a new agent": ([], lambda **asks: ["deploy", deploy(**asks), *go, "publish"]),
+            "deploy": ([entry, old], lambda **asks: ["deploy", deploy(**asks), "--agent-id", "agent", *go, "agent"]),
+            "attach-tool": ([entry, old], lambda **asks: ["attach-tool", "agent", "graph", "s", self.file({**tool, **({"requiresConsent": True} if asks else {})}, "tool.json")]),
+            "update-node": ([entry, old], lambda **asks: ["update-node", "agent", "graph", self.file({**old, "toolConfiguration": {**tool, **({"requiresConsent": True} if asks else {})}}, "node.json")]),
+            "add-node": ([{**entry, "childEdges": []}], lambda **asks: ["add-node", "agent", self.file({"name": "Send", "objective": "Send it"}, "new.json"), "--source-node-id", "e", "--integration-file",
+                                                                        self.file({**mail, **asks}, "tool.json"), *go, "agent"])}
+        def published():
+            return any("publish" in w[1] for w in self.writes)
+        for name, (saved, command) in commands.items():
+            for at, how, known in ((1, "read", None), (1, "lost", None), (1, "saved", None), (2, "refused", False), (2, "lost", None), (2, "saved", None), (2, "read", None)):
+                with self.subTest(name, at=at, how=how):
+                    run, now = self.failing(saved, at, how)
+                    first = run(*command(requires_consent=True))
+                    answer = json.loads(first.stdout)
+                    self.assertNotEqual(first.returncode, 0, first.stdout)
+                    self.assertFalse(published())
+                    step = next(n for n in now() if n["objective"] == "Send it")
+                    self.assertEqual(answer["approvals"], [{"nodeId": step["id"], "step": "Send it", "expectedConsent": True, "savedConsent": known}])
+                    self.assertRegex(answer["error"], '"Send it" has to ask a person first, ' + ("but the draft has that off now" if known is False else "and it isn't known if the draft has that"))
+                    self.assertIn(f"beam agent-builder update-node-consent agent {step['id']} true", answer["next"])
+                    self.assertEqual("--agent-id agent" in answer["next"], name == "a new agent")
+                    again = command(requires_consent=True)
+                    again = run(*(["deploy", again[1], "--agent-id", "agent", *go, "agent"] if name == "a new agent" else again))
+                    asks = next(n for n in now() if n["objective"] == "Send it")["toolConfiguration"]["requiresConsent"]
+                    if name == "add-node":
+                        self.assertEqual((again.returncode, published()), (2, False), again.stdout)
+                        self.assertEqual(f"update-node-consent agent {step['id']} true" in json.loads(again.stdout)["next"], not asks)
+                    else:
+                        self.assertEqual((again.returncode, asks), (0, True), again.stdout)
+            if saved == [entry, old]:
+                with self.subTest(name, asks="nobody said"):
+                    run, now = self.failing(saved, 0, None)
+                    stopped = run(*command())
+                    answer = json.loads(stopped.stdout)
+                    self.assertEqual((stopped.returncode, self.writes, answer["code"]), (2, [], "validation_error"), stopped.stdout)
+                    self.assertRegex(answer["error"], '"Send it".*a person is asked first now.*tool is new on the step.*Nothing was changed')
+                    self.assertRegex(answer["next"], "Ask the user.*(requires_consent|requiresConsent).*true or false")
+                    if name == "deploy":
+                        self.assertEqual(answer["setRequiresConsentOn"], ["s"])
+                        dry = run(*command()[:4], "--dry-run")
+                        self.assertEqual((dry.returncode, "new on the step" in dry.stdout), (2, True))
+
+    def test_every_missing_approval_is_named(self):
+        """Tools are attached at the same time, so more than one approval can be missing."""
+        entry = {"id": "e", "objective": "Start", "nodeType": "entryNode", "isEntryNode": True, "childEdges": []}
+        run, _ = self.failing([entry], 0, None)
+        spec = self.spec(*[(k, k, "Send " + k, {}) for k in "ab"], integrations=[{"node_key": k, "tool_function_name": "Mail_Send", "tool_name": "Mail", "requires_consent": True} for k in "ab"])
+        plain = self.patched
+        self.patched = lambda node, sent, catalogue: {**plain(node, sent, catalogue), "toolConfiguration": {**plain(node, sent, catalogue)["toolConfiguration"], "requiresConsent": False}}
+        answer = json.loads(run("deploy", self.file(spec)).stdout)
+        self.assertEqual(sorted(one["step"] for one in answer["approvals"]), ["Send a", "Send b"], answer)
+        self.assertEqual(answer["next"].count("update-node-consent"), 2)
 
     def test_a_linked_step_has_its_own_objective(self):
         """After the update a step is found by its objective, also one that a value comes from or goes to."""

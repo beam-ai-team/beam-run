@@ -287,7 +287,7 @@ Rules for the node entry:
 |-------|---------|
 | `node_key` | The `key` of the node (in `nodes`) this tool attaches to. |
 | `tool_function_name` | Exact value from `search-tools` (e.g. `GmailAction_SendEmail`). |
-| `tool_name` / `description` / `requires_consent` | Tool metadata from `search-tools`. An update that leaves out `requires_consent` keeps the approval the step has. When it can't tell which step that is, it stops before it changes anything: ask the user, then set `requires_consent` to `true` or `false` on the steps it names. A step without an integration can have `requires_consent` too, on its entry in `nodes`. |
+| `tool_name` / `description` / `requires_consent` | Tool metadata from `search-tools`. An update that leaves out `requires_consent` keeps the approval the step has, as long as it has the same tool. When the step asks a person first and gets another tool, or when it isn't clear which step an approval belongs to, the command stops before it changes anything: ask the user, then set `requires_consent` to `true` or `false` on the steps it names. A step without an integration can have `requires_consent` too, on its entry in `nodes`. |
 | `icon_src` / `preferred_model` | Optional — leave `null`. The node's model is set on the node entry in `nodes`, not here. |
 | `input_params` | The tool's inputs. Note the **camelCase** field names here (`paramName`, `fillType`, `paramDescription`, `dataType`) — different from a custom node's snake_case input params. |
 | `output_params` | Usually **omit** (leave `[]`). Beam publishes no output schema for integration tools, so a downstream node must not `link` to an integration output — see the note below. |
@@ -659,10 +659,16 @@ the agent has now:
   only one can be meant. If not, and an account or inputs would be lost, the
   command stops and names the steps.
 - **A condition step** is matched by its objective. If you change it, the step is
-  still that one if it is the only condition step left over, or if only one fits its
-  next steps and the conditions your spec has. If several fit, the command stops:
-  keep the old objectives and rename one step per update, or write every
-  condition in the spec exactly as Beam has it.
+  still that one if it is the only condition step in question, or if its next steps
+  and the conditions your spec has fit that one and no other. Condition steps that
+  lead to others are matched after those. If more than one can be meant, also because
+  a condition step goes or a new one comes in the same update, the command stops
+  before it changes anything: keep the old objectives and rename one step per
+  update, or write every condition in the spec exactly as Beam has it, if that tells
+  them apart.
+- **A route of a condition step to another step than before** needs its `condition` in
+  the spec. Without it the command stops and lists the saved conditions that have no
+  route now.
 - **An edge between the same two steps** keeps its condition, name and attachment
   setting when the spec leaves them out. Its rules (`condition_groups`) have to be
   in the spec, otherwise Beam refuses the update. `changes` says when rules go.

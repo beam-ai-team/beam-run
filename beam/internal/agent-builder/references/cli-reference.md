@@ -155,9 +155,14 @@ When there is one, they name it and stop until you repeat them with
 
 An update keeps the approval a step has when the spec leaves out
 `requires_consent`. Only an explicit `false` turns it off, and `steps` says so.
-When it can't tell which step an approval belongs to now, it stops before it
+Beam doesn't take the approval over to another tool. So when a step that asks a
+person first gets another tool and the spec doesn't say `requires_consent`, or when
+it isn't clear which step an approval belongs to now, the command stops before it
 changes anything. Ask the user, then set `requires_consent` to `true` or `false`
-on the steps the error names. A step that is gone from the spec is named in `steps`.
+on the steps the error names. The same spec then carries the approval every time you
+run it. If a save fails in between, the error names each step whose approval is off
+or not known, and the `update-node-consent` command that sets it. Run that before you
+publish. A step that is gone from the spec is named in `steps`.
 The spec doesn't say what a step was before. When both the objective and the tool of
 several steps change, set `requires_consent` on each of them, and check `steps`.
 ```bash
@@ -273,6 +278,8 @@ Beam takes the approval of a new tool from its catalogue. So `attach-tool`,
 `update-node`, `add-node` and `deploy` save the approval you give right after the
 tool, read it back and stop if it isn't there. `deploy` and `add-node` don't
 publish then. Without `requiresConsent` a new step keeps what the catalogue says.
+A step that asks a person first and gets another tool needs it in the file: without
+it, the command stops before it changes anything.
 
 ### `update-node <agentId> <graphId> <nodeFile>`
 Update a node from a full node payload (use for model changes or other config
