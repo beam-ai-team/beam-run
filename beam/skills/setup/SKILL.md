@@ -86,7 +86,7 @@ and branch on `status`:
 - `failed` → say sign-in did not complete and offer to run `beam login <instance>` again. For `api_keys_manage_required`, ask them to request API key access from a workspace admin.
 - `sandbox_blocked` (command exit 2) → this environment blocks the local listener. Re-run the same `beam login <instance>` with network access approved (escalated permissions). If that is not possible, run it with `--paste`, have the user open the link (sign in if asked, then click Connect), then paste the address the browser ends on (it may show "can't connect"; that is expected) and run `beam login --callback '<address>'`. Never loop.
 
-To reconnect an instance run `beam login <instance> --replace` (the old key is deleted in Beam once the new one works). `beam logout` disconnects the instance and deletes its key in Beam.
+To reconnect an instance run `beam login <instance> --replace` (the old key is deleted in Beam once the new one works). `beam logout` disconnects the instance and deletes its key in Beam; with more than one saved, name it: `beam logout <instance>`.
 
 `beam login` registers the MCP connection itself, including on the Claude desktop app, which has no `claude` CLI. Only if it prints **"Could not auto-register"** do you relay the manual local-command fallback printed by the CLI. Never put the key in host configuration.
 
@@ -163,4 +163,4 @@ When fully connected and a tool call has succeeded, **celebrate** — 🎉 — a
   hosts with conversation-scoped MCP processes share that context with the CLI.
 - Codex Beam work stays on the CLI after checkout because that path is scoped to
   the current task. Do not mix it with the shared Beam MCP process.
-- A few Beam MCP tools are temporarily broken server-side (`getCurrentUser`, `getTaskDetails`, `getToolOutputSchema`, `getToolOptimizationStatus`) — use the matching Beam Run CLI fallback after setup completes.
+- If a Beam MCP tool returns an error, use the matching `beam` command.

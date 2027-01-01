@@ -67,7 +67,7 @@ for shell in sh bash zsh; do
   command -v "$shell" >/dev/null 2>&1 || continue
   say "install without the plugin, pasted into $shell"
   new_home; lines_after "$GUIDE" '#### Without the plugin'; paste_lines "$shell"; is_set_up "$shell"
-  diff -r "$SCRATCH/site/beam-run-main/beam" "$HOME/.config/beam-plugin/beam" || fail "$shell: the copy is not the whole plugin"
+  diff -r -x .installed-files "$SCRATCH/site/beam-run-main/beam" "$HOME/.config/beam-plugin/beam" || fail "$shell: the copy is not the whole plugin"
   [ ! -e "$HOME/.config/beam-plugin/README.md" ] || fail "$shell: more than the plugin was unpacked"
   # Beam's own sign-in starts, up to its link. Nobody opens it.
   set +e; out="$("$cmd" login app 2>&1 </dev/null)"; rc=$?; set -e
@@ -75,7 +75,9 @@ for shell in sh bash zsh; do
   printf '%s' "$out" | grep -q '"status":"waiting".*"connectUrl":"https://app.beam.ai/' || fail "$shell: beam login gave no link: $out"
   # The same lines again are how such a copy is updated.
   copy="$HOME/.config/beam-plugin/beam"; printf 'old\n' > "$copy/VERSION"; : > "$copy/dropped-since"; paste_lines "$shell"; is_set_up "$shell, second time"
-  diff -r "$SCRATCH/site/beam-run-main/beam" "$copy" || fail "$shell: the update left something of the old copy"
+  diff -r -x .installed-files "$SCRATCH/site/beam-run-main/beam" "$copy" || fail "$shell: the update left something of the old copy"
+  kept="$(echo "$HOME/.config/beam-plugin"/kept-*)"; [ "$(cat "$kept/VERSION")" = old ] && [ -e "$kept/dropped-since" ] || fail "$shell: the update kept no copy of what was changed: $out"
+  printf '%s' "$out" | grep -qF "$kept" || fail "$shell: the update does not say where that copy is: $out"; rm -r "$kept"
   echo ok
 
   say "a failed update leaves the install as it was, pasted into $shell"

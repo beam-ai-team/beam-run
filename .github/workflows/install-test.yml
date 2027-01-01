@@ -78,6 +78,17 @@ jobs:
         run: python3 test/test_redirects.py
       - name: agent builder keeps to its own files, sites and credentials
         run: python3 test/test_agent_builder_safety.py
+      - name: what each command does with its words and with a lost answer
+        run: python3 test/test_commands.py
+      - name: MCP bridge
+        run: python3 test/test_bridge.py
+      - name: uninstall and a repeated install
+        run: python3 test/test_uninstall.py
+      - name: first run without Python, a sign-in or a good PATH
+        run: python3 test/test_setup.py
+      # The package that npm installs, from the first install to uninstall, against a stand-in for Beam.
+      - name: a new user's whole way
+        run: python3 test/test_journey.py
 
       # No suite may edit a developer's real host configuration.
       - name: no real config touched

@@ -144,7 +144,7 @@ bt connections missing agent-1 --mode test; expect 10 "missing test connections 
 [ "$(row step_tool test testConnection)" = null ] || fail "a test connection was pre-filled from live"
 [ "$(row step_tool test nextStep)" = '"beam connections set agent-1 --node n-draft-mail --mode test --connection conn-gmail-3"' ] || fail "step nextStep is not the exact set command"
 [ "$(row llm_tool test nextStep)" = '"beam connections set agent-1 --node n-draft-llm --tool tool-slack --mode test --connection conn-slack-2"' ] || fail "LLM-step tool nextStep suggested the live connection"
-[ "$(row llm_tool test usesLiveInTest)" = true ] && [ "$(row llm_tool test reason)" = '"falls back to live until INT-11779"' ] && [ "$(row llm_tool test missing)" = true ] || fail "LLM-step tools must be missing and say they fall back to live"
+[ "$(row llm_tool test usesLiveInTest)" = true ] && [ "$(row llm_tool test reason)" = '"falls back to live for now"' ] && [ "$(row llm_tool test missing)" = true ] || fail "LLM-step tools must be missing and say they fall back to live"
 python3 -c 'import json,sys
 r=[r for r in json.load(open(sys.argv[1]))["rows"] if r["nodeId"]=="n-draft-sheet"][0]
 sys.exit(0 if r["nextStep"]=="http://localhost:3000/ws-1/integrations?activeTab=not_connected&integrationId=int-sheets" and r["candidates"][0]["isLive"] and r.get("note") else 1)' "$tm/out" || fail "a live-only integration must link to Beam instead of suggesting the live connection"
@@ -152,7 +152,7 @@ sys.exit(0 if r["nextStep"]=="http://localhost:3000/ws-1/integrations?activeTab=
 [ "$(row trigger test nextStep)" = '"beam test-mode start agent-1 --trigger-connection trig-1=conn-gmail-3"' ] || fail "trigger nextStep should start test mode with a non-live override"
 if grep -q must-not-leak "$tm/out"; then fail "connection credentials leaked into the report"; fi
 bt connections summary agent-1; expect 0 "summary failed"
-[ "$(row mcp_integration test testConnection)" = '"not settable yet (INT-11779)"' ] || fail "MCP test connection note missing"
+[ "$(row mcp_integration test testConnection)" = '"not settable yet"' ] || fail "MCP test connection note missing"
 [ "$(row mcp_integration test usesLiveInTest)" = true ] && [ "$(row mcp_integration test missing)" = false ] || fail "MCP rows must use live in test and not count as missing"
 [ "$(row step_tool live missing)" = false ] || fail "a connected live step was reported missing"
 bt connections options agent-1 --node n-draft-mail; expect 0 "connections options failed"

@@ -662,8 +662,11 @@ class DraftSetup(unittest.TestCase):
         return beam.cmd_connections_authorize(self.api, args)
 
     def test_browser_return_groups_draft_actions_and_only_offers_matching_accounts(self):
-        with patch.object(beam.webbrowser, "open", return_value=True) as browser:
+        inherits = []
+        with patch.object(beam.webbrowser, "open", side_effect=lambda *a, **k: not inherits.append(os.environ.get("BEAM_API_KEY"))) as browser, \
+                patch.dict(os.environ, {"BEAM_API_KEY": "fixture-key"}):
             start = self.authorize(launch=True)
+            self.assertEqual((inherits, os.environ["BEAM_API_KEY"]), ([None], "fixture-key"))
             self.assertEqual(start["status"], "authorization_required")
             self.assertTrue(start["browserOpened"])
             browser.assert_called_once_with(start["setupUrl"], new=2)
@@ -764,11 +767,15 @@ class DraftSetup(unittest.TestCase):
                               "tool_name": "Post", "requires_consent": True}]}
         args = argparse.Namespace(spec_file="unused", agent_id=None, dry_run=False, publish=True)
         self.api.post.return_value = {"agentId": "agent", "draftGraphId": "draft"}
-        self.api.get.side_effect = [{"nodes": [self.nodes[-1]]}, step("send", "slack", False)]
+        saved = step("send", "slack", False)
+        saved["toolConfiguration"]["toolFunctionName"] = "slack_v2-post-message"
+        self.api.get.side_effect = lambda path, params=None: {"nodes": [self.nodes[-1]]} if path.endswith("/nodes/lite") else saved
         with patch.object(beam, "_read_json_file", return_value=spec), patch.object(beam, "_prepare_models"), \
-                patch.object(beam, "_http") as save, self.assertRaises(beam.BeamError) as err:
+                patch.object(beam, "_http") as other, self.assertRaises(beam.BeamError) as err:
             beam.cmd_deploy(self.api, args)
-        self.assertTrue(save.call_args.kwargs["body"]["node"]["toolConfiguration"]["requiresConsent"])
+        other.assert_not_called()
+        sent = [call.args[1]["node"]["toolConfiguration"]["requiresConsent"] for call in self.api.patch_with_body.call_args_list]
+        self.assertEqual(sent, [True, True])
         self.assertEqual(err.exception.extra["nodeId"], "send")
         self.assertIs(err.exception.extra["savedConsent"], False)
         self.api.patch.assert_not_called()

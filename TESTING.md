@@ -1,6 +1,6 @@
 # Testing Beam Run locally (dev)
 
-`v0.7.0`. `beam login <instance or workspace URL>` derives the instance, connects through the
+`beam login <instance or workspace URL>` derives the instance, connects through the
 browser, then selects and locks one workspace for the session. See
 [`specs/browser-connect.md`](specs/browser-connect.md); the key flow it falls back to
 is in [`specs/api-key-login.md`](specs/api-key-login.md).
@@ -12,7 +12,7 @@ Point the local launcher at this working copy:
 
 ```sh
 ln -sfn "$(pwd)/beam/bin/beam" "$HOME/.local/bin/beam"
-beam --version    # -> beam 0.7.0
+beam --version    # -> the version in beam/VERSION
 ```
 
 A link to a checkout stays yours: neither a plugin update nor an installed plugin's `beam setup`

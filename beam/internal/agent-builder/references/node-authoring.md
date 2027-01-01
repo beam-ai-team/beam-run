@@ -209,14 +209,10 @@ every task.
 Use this section when cost, volume, or model choice affects the user's decision.
 Do not require a cost projection merely to obtain flow approval.
 
-### Credit rates
+### Credit rate
 
-| Plan | 1 credit costs |
-|------|---------------|
-| Pro (standard) | $0.10 |
-| Enterprise | $0.049 |
-
-Plan rates have no live source; these are as of September 2026. Confirm with the account owner before quoting.
+What one credit costs is on the user's plan. If they don't know it, their contact
+at Beam does. Never guess it: without it, give the projection in credits.
 
 ### Credits per node run
 
@@ -236,7 +232,6 @@ credits_per_task  = sum of estimated credits across all nodes
                     (weight branching agents by expected branch distribution)
 
 cost_per_task     = credits_per_task × credit_rate
-                    Pro: × $0.10   |   Enterprise: × $0.049
 
 monthly_cost      = cost_per_task × monthly_volume
 weekly_cost       = cost_per_task × weekly_volume
@@ -253,9 +248,8 @@ Agent: 5 nodes (Entry + 2 GPT standard + 1 condition + 1 Slack integration)
 - Slack integration: ~1 cr
 - **Total: ~13 credits/task**
 
-At 100 tasks/day (3,000/month):
-- Pro: 13 × $0.10 × 3,000 = **$3,900/month**
-- Enterprise: 13 × $0.049 × 3,000 = **$1,911/month**
+At 100 tasks/day (3,000/month): 13 × 3,000 = **39,000 credits/month**, and
+39,000 × `credit_rate` is the monthly cost.
 
 If you present a cost projection and volume is unknown, state the assumption
 explicitly. Show two scenarios only when that comparison helps the user decide.

@@ -207,7 +207,12 @@ An outgoing connection. Listed in the source node's `edges` array.
 - `target` — the `key` of the destination node.
 - `condition` — for `conditionNode` (`llm_based`) edges, a natural-language
   string. `""` on a normal sequential edge.
-- `condition_groups` — for `conditionNode` (`rule_based`) edges only.
+- `condition_groups` — for `conditionNode` (`rule_based`) edges only. An update
+  needs the rules in the spec too. Without them Beam refuses the update, and
+  nothing changes. `[]` takes the rules away.
+
+A spec has one edge from a step to the same next step. For two conditions that
+lead there, write both in one.
 
 **A non-condition node has exactly one outgoing edge** (or zero if it is the
 last node). Multiple unconditional edges from one node is not "run both" — it is
@@ -282,7 +287,7 @@ Rules for the node entry:
 |-------|---------|
 | `node_key` | The `key` of the node (in `nodes`) this tool attaches to. |
 | `tool_function_name` | Exact value from `search-tools` (e.g. `GmailAction_SendEmail`). |
-| `tool_name` / `description` / `requires_consent` | Tool metadata from `search-tools`. An update that leaves out `requires_consent` keeps the approval the step has. |
+| `tool_name` / `description` / `requires_consent` | Tool metadata from `search-tools`. An update that leaves out `requires_consent` keeps the approval the step has, as long as it has the same tool. When the step asks a person first and gets another tool, or when it isn't clear which step an approval belongs to, the command stops before it changes anything: ask the user, then set `requires_consent` to `true` or `false` on the steps it names. A step without an integration can have `requires_consent` too, on its entry in `nodes`. |
 | `icon_src` / `preferred_model` | Optional — leave `null`. The node's model is set on the node entry in `nodes`, not here. |
 | `input_params` | The tool's inputs. Note the **camelCase** field names here (`paramName`, `fillType`, `paramDescription`, `dataType`) — different from a custom node's snake_case input params. |
 | `output_params` | Usually **omit** (leave `[]`). Beam publishes no output schema for integration tools, so a downstream node must not `link` to an integration output — see the note below. |
@@ -642,13 +647,45 @@ waiting, looping).
 
 ## Update-merge semantics
 
-When you run `deploy --agent-id <id>`, `beam.py` merges your spec onto the live
-graph:
+When you run `deploy --agent-id <id>`, `beam.py` puts your spec on top of what
+the agent has now:
 
-- **Existing node matched** (by `toolFunctionName`, derived from `tool_name`) →
-  kept, with its prompt, params, and integration intact; edges are rewired.
-- **New spec node, no match** → built fresh.
-- **Existing node not in your spec → dropped.**
+- **A step the spec matches** (by the function name Beam gave it, then by its
+  objective, and only if a single saved step can be meant) keeps
+  everything the spec leaves out: prompt, criteria, model, account, approval and
+  parameters. A text such as `personality` or `restrictions` stays too, unless
+  the spec has it. To empty one, write it as `""`.
+- **A step with a new objective and the same integration** is still that step, if
+  only one can be meant. If not, and an account or inputs would be lost, the
+  command stops and names the steps.
+- **A condition step** is matched by its objective. If you change it, the step is
+  still that one if it is the only condition step the update rewords, and none goes
+  or comes. With more than one, its next steps and the conditions your spec has must
+  be those of that one and no other. Condition steps that lead to others are matched
+  after those. If it isn't clear, also because a next step or a condition changes in
+  the same update, the command stops before it changes anything. This way always
+  works: keep the old objectives and rename one step per update. If their next steps
+  stay the same, you can also write every condition in the spec exactly as Beam has
+  it, if that tells them apart.
+- **A route of a condition step to another step than before** needs its `condition` in
+  the spec. Without it, or with an empty one, the command stops and lists the saved
+  conditions that have no route now.
+- **An edge between the same two steps** keeps its condition, name and attachment
+  setting when the spec leaves them out. Its rules (`condition_groups`) have to be
+  in the spec, otherwise Beam refuses the update. `changes` says when rules go.
+- **A step with no match** is built new.
+- **A step the agent has and the spec doesn't** is removed.
+
+Run it with `--dry-run` first. Under `changes` it lists what each step gets, which
+steps go, and what the spec says but an update doesn't use. The command stops,
+and names the steps, when two of them could be the same saved step, or when it
+can't tell which one a saved approval belongs to. It also stops when a step has
+the name of one saved step and the objective of another, and when the spec
+means one of several saved steps with the same objective: the tool doesn't say
+which one it is. The user gives these steps different objectives in Beam. Once
+the user has said which step is which, you can do it: read each step with
+`get-node --full`, change only its objective and save the whole step with
+`update-node`. Then run the command again, with the new objectives in the spec.
 
 Therefore: a full redeploy must include **every node you want to keep**, and
 node `name`/`tool_name` values must stay stable across updates so matching

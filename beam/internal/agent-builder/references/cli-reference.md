@@ -99,7 +99,8 @@ beam agent-builder get-node AGENT_ID NODE_ID_1 NODE_ID_2
 → `{"node": {...}}` for one ID, `{"nodes": [...]}` for several.
 
 ### `get-graph <agentId> [--full]`
-Get the whole agent graph (compact summary, or raw JSON with `--full`).
+Get the whole agent graph (compact summary with the rules of each route, or raw
+JSON with `--full`).
 ```bash
 beam agent-builder get-graph AGENT_ID
 ```
@@ -138,11 +139,33 @@ nodes and integrations are saved, and blocks publication if any required field
 or graph contract is incomplete. Every `--publish` needs the user's yes and then
 `--confirm` with the agent's ID, or `--confirm publish` for a new agent.
 `remove-node --publish` takes the node's ID. A `--dry-run` needs no `--confirm`.
+Publishing makes the **whole draft** live, not only this change. Without the
+`--confirm`, the command names every step that differs from the live version and
+the fields that do (`alsoLive`), also when only the order of a step's routes
+differs, as Beam returned it, and any trigger that goes. One `--confirm` is the
+yes to all of it, so show the user the whole message.
+
+After a lost answer, `saved` and `published` are `null` when nobody knows. `false`
+means that it surely didn't happen.
+
+`deploy --agent-id`, `create --agent-id`, `add-node`, `remove-node` and
+`update-metadata` send the whole graph, and Beam then deletes the agent's trigger.
+When there is one, they name it and stop until you repeat them with
+`--confirm <agentId>` (`remove-node` takes the node's ID). Add it again afterwards.
 
 An update keeps the approval a step has when the spec leaves out
 `requires_consent`. Only an explicit `false` turns it off, and `steps` says so.
-A step is recognised by its objective, or by its tool when only the objective
-changed. When both changed, `steps` warns: set `requires_consent` on the new step.
+Beam doesn't take the approval over to another tool. So when a step that asks a
+person first gets another tool and the spec doesn't say `requires_consent`, or when
+it isn't clear which step an approval belongs to now, the command stops before it
+changes anything. Ask the user, then set `requires_consent` to `true` or `false`
+on the steps the error names. The same spec then carries the approval every time you
+run it. If a save fails in between, the error names each step whose tool or approval
+isn't known (`approvals`), and what to do before you publish: set an approval that is
+missing with `update-node-consent`, or look at the step and run the same command
+again, which sends the tool and the approval together. A step that is gone from the spec is named in `steps`.
+The spec doesn't say what a step was before. When both the objective and the tool of
+several steps change, set `requires_consent` on each of them, and check `steps`.
 ```bash
 beam agent-builder deploy spec.json                  # create, draft
 beam agent-builder deploy spec.json --agent-id ID    # update existing
@@ -225,8 +248,8 @@ beam agent-builder update-edge EDGE_ID --agent-id AGENT_ID --condition "score is
 ```
 
 ### `update-metadata <agentId> [--name] [--description] [--personality] [--restrictions] [--prompts-file F] [--publish --confirm AGENT_ID]`
-Change agent-level metadata without touching nodes. Only the flags you pass are
-changed.
+Change agent-level metadata. Only the flags you pass are changed, but the steps
+are sent again with it: their IDs change and a trigger is deleted, so it asks first.
 ```bash
 beam agent-builder update-metadata AGENT_ID --name "New Name"
 ```
@@ -252,6 +275,12 @@ Attach (or swap) an integration tool on an existing node. `toolConfigFile` holds
 ```bash
 beam agent-builder attach-tool AGENT_ID GRAPH_ID NODE_ID toolconfig.json
 ```
+Beam takes the approval of a new tool from its catalogue. So `attach-tool`,
+`update-node`, `add-node` and `deploy` save the approval you give right after the
+tool, read it back and stop if it isn't there. `deploy` and `add-node` don't
+publish then. Without `requiresConsent` a new step keeps what the catalogue says.
+A step that asks a person first and gets another tool needs it in the file: without
+it, the command stops before it changes anything.
 
 ### `update-node <agentId> <graphId> <nodeFile>`
 Update a node from a full node payload (use for model changes or other config
@@ -272,16 +301,16 @@ List available trigger actions for an integration (e.g. `google-mail`, `slack`,
 beam agent-builder trigger-actions google-mail
 ```
 
-### `create-trigger <triggerFile>`
+### `create-trigger <triggerFile> --confirm <agentId>`
 Create a trigger from a JSON file (see `references/triggers.md` for the shape).
 ```bash
-beam agent-builder create-trigger trigger.json
+beam agent-builder create-trigger trigger.json --confirm AGENT_ID
 ```
 
 ### `get-triggers <agentId> <entryNodeId>`
 List an agent's triggers.
 
-### `update-trigger <triggerId> <triggerFile>`
+### `update-trigger <triggerId> <triggerFile> --confirm <triggerId>`
 Update a trigger from a JSON file (only the fields present are changed). The
 saved payload is automatically re-read and returned as `triggerReadiness`.
 
@@ -299,7 +328,7 @@ Delete a trigger.
 ### `toggle-trigger <triggerId> --confirm <triggerId>`
 Activate or deactivate a trigger.
 
-### `create-webhook <agentId> [--entry-node-id ID]`
+### `create-webhook <agentId> --confirm <agentId> [--entry-node-id ID]`
 Create a webhook endpoint. Returns `webhookUrl` — the URL external systems POST
 JSON to (`<BEAM_API_URL>/<agentId>/webhook`).
 

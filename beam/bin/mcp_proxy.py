@@ -2,6 +2,7 @@
 """Local stdio bridge for Beam with one instance/workspace per host session."""
 
 import glob
+import http.client
 import json
 import os
 import sys
@@ -12,6 +13,8 @@ import urllib.request
 
 PRODUCTION_API_BASE = "https://api.beamstudio.ai"
 PRODUCTION_MCP_URL = PRODUCTION_API_BASE + "/mcp"
+with open(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "VERSION"), encoding="utf-8") as _version:
+    VERSION = _version.read().strip()
 TIMEOUT = float(os.environ.get("BEAM_API_TIMEOUT") or 120)
 PROTOCOL = "2025-06-18"
 
@@ -134,24 +137,39 @@ def tool_result(msg_id, text, is_error=False):
     }}
 
 
-def parse_body(raw, content_type):
-    text = raw.decode("utf-8", "replace").strip()
-    if not text:
-        return None
-    if "text/event-stream" in (content_type or ""):
-        for line in text.splitlines():
-            if line.strip().startswith("data:"):
-                chunk = line.strip()[5:].strip()
-                if chunk and chunk != "[DONE]":
-                    try:
-                        return json.loads(chunk)
-                    except ValueError:
-                        pass
-        return None
+def parsed(text):
     try:
         return json.loads(text)
     except ValueError:
         return None
+
+
+def messages(response):
+    """Each message of Beam's answer as it comes. An event stream can hold progress messages before the answer."""
+    if "text/event-stream" not in (response.headers.get("Content-Type") or ""):
+        yield parsed(response.read().decode("utf-8", "replace"))
+        return
+    data = []
+    for line in response:
+        line = line.decode("utf-8", "replace").rstrip("\r\n")
+        if line.startswith("data:"):
+            data.append(line[5:])
+        elif not line and data:
+            yield parsed("\n".join(data))
+            data = []
+    if data:
+        yield parsed("\n".join(data))
+
+
+class NoAnswer(Exception):
+    """Beam got the request, and nothing usable came back."""
+
+
+def no_answer(msg):
+    if msg.get("method") != "tools/call":
+        return "Beam gave no usable answer."
+    return ("Beam gave no usable answer, so it is unknown if it did what %s asks. Look first, for example with getTaskDetails or "
+            "listAgentTasks, and do not send it again before that." % ((msg.get("params") or {}).get("name") or "this"))
 
 
 class KeepCredentialsAtSameAddress(urllib.request.HTTPRedirectHandler):
@@ -204,8 +222,26 @@ def forward(msg, context):
         context["mcp"], data=json.dumps(msg).encode("utf-8"), headers=headers, method="POST"
     )
     add_credentials(req, {"Authorization": "Bearer " + context["key"], "x-api-key": context["key"]})
-    with urllib.request.urlopen(req, timeout=TIMEOUT) as response:
-        return parse_body(response.read(), response.headers.get("Content-Type"))
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as response:
+            if "id" not in msg or "method" not in msg:
+                return None
+            for one in messages(response):
+                if not isinstance(one, dict):
+                    continue
+                if "method" in one:
+                    if "id" not in one:  # The bridge can't put a question of the server to the agent.
+                        write(one)
+                elif one.get("id") == msg["id"] or (one.get("id") is None and "error" in one):
+                    return {**one, "id": msg["id"]}
+    except urllib.error.HTTPError as exc:
+        if exc.code < 500 and exc.code != 408:
+            raise
+    except urllib.error.URLError:
+        raise  # It never got there.
+    except (OSError, http.client.HTTPException):
+        pass
+    raise NoAnswer()
 
 
 STATUS_TOOL = {
@@ -369,7 +405,7 @@ def handle_local(msg, context):
     if method == "initialize":
         return {"jsonrpc": "2.0", "id": msg_id, "result": {
             "protocolVersion": PROTOCOL, "capabilities": {"tools": {"listChanged": True}},
-            "serverInfo": {"name": "beam local", "version": "0.7.1-prism.1"},
+            "serverInfo": {"name": "beam local", "version": VERSION},
             "instructions": context_text(context),
         }}
     if method == "ping":
@@ -428,8 +464,11 @@ def main():
         except ValueError:
             write(error(None, -32700, "parse error: invalid JSON"))
             continue
+        if not isinstance(msg, dict):
+            write(error(None, -32600, "invalid request: one JSON object per line"))
+            continue
         context = load_context()
-        if "id" not in msg:
+        if "id" not in msg or "method" not in msg:
             if context:
                 try:
                     forward(msg, context)
@@ -455,14 +494,16 @@ def main():
             message = "Beam rejected the saved key; run `beam login --replace`." if exc.code in (401, 403) else "Beam API error (HTTP %s)." % exc.code
             write(error(msg.get("id"), -32001, message))
             continue
+        except NoAnswer:
+            write(error(msg["id"], -32002, no_answer(msg)))
+            continue
         except AddressIsNotHttps as exc:
             write(error(msg.get("id"), -32002, str(exc)))
             continue
         except Exception as exc:
             write(error(msg.get("id"), -32002, "Could not reach %s (%s)." % (context["instance_name"], type(exc).__name__)))
             continue
-        if reply is not None:
-            write(enrich(reply, context, msg))
+        write(enrich(reply, context, msg))
 
 
 if __name__ == "__main__":

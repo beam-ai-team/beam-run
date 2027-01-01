@@ -61,6 +61,9 @@
   confirm.
 - `graph.create-trigger`, `graph.update-trigger`, `graph.toggle-trigger`,
   `graph.create-webhook`: confirm; these can make the agent start runs on its own.
+  Each takes `--confirm` with the id its command names.
+- A change that rewrites the graph deletes the agent's trigger. The command names it
+  and stops: ask the user, then repeat it with `--confirm`.
 - Never publish here. The draft stays a draft until `publish-a-draft.md`.
 
 ## Done when
@@ -94,13 +97,13 @@ the CLI in Codex). Re-read with the re-check action after a change.
 | `agent.list` | `listAgents` | `beam agents list` | no | — | When more than one agent matches a name, ask which one; never pick by display name alone. |
 | `agent.tools` | `beam_get_agent_tools` | `beam agents tools <agentId>` | no | — | Report toolName, description and requiresConsent per tool. Each tool's toolFunctionName is the key for integration.is-connected. |
 | `docs.search` | — | `beam docs <query> [--page url]` | no | — | Check the live product docs before relying on how a feature works (loops, automation modes, publishing, triggers, evaluation); the live docs outrank any vendored note. |
-| `graph.add-node` | — | `beam agent-builder add-node <agentId> <nodeFile> ...` | no | `graph.readiness` | Rewrites the graph: node ids change and an existing trigger is deleted. Re-read nodes afterwards and re-create the trigger. |
+| `graph.add-node` | — | `beam agent-builder add-node <agentId> <nodeFile> ...` | no | `graph.readiness` | Rewrites the graph: node ids change and an existing trigger is deleted, so the command names it and asks for --confirm <agentId> first. Re-read nodes afterwards and re-create the trigger. |
 | `graph.attach-tool` | — | `beam agent-builder attach-tool <agentId> <graphId> <nodeId> <toolConfigFile>` | no | `graph.readiness` | — |
-| `graph.create-trigger` | — | `beam agent-builder create-trigger <triggerFile>` | explicit | `graph.trigger-readiness` | Once active, the agent starts runs on its own. One trigger per agent: delete the old one first. Add it last, after the graph is settled, because a graph rewrite deletes it. |
-| `graph.create-webhook` | — | `beam agent-builder create-webhook <agentId>` | explicit | `graph.webhook-readiness` | Anyone with the URL can start runs; treat it as a secret. |
+| `graph.create-trigger` | — | `beam agent-builder create-trigger <triggerFile> --confirm <agentId>` | explicit | `graph.trigger-readiness` | Once active, the agent starts runs on its own. One trigger per agent: delete the old one first. Add it last, after the graph is settled, because a graph rewrite deletes it. |
+| `graph.create-webhook` | — | `beam agent-builder create-webhook <agentId> --confirm <agentId>` | explicit | `graph.webhook-readiness` | Anyone with the URL can start runs; treat it as a secret. |
 | `graph.delete-trigger` | — | `beam agent-builder delete-trigger <triggerId> --confirm <triggerId>` | always | `graph.triggers` | — |
 | `graph.delete-webhook` | — | `beam agent-builder delete-webhook <agentId> --confirm <agentId>` | always | `graph.webhook` | — |
-| `graph.deploy` | — | `beam agent-builder deploy <specFile>` | no | `graph.readiness` | Lint and run with --dry-run --summary first. With --agent-id it rewrites the whole graph: include every node to keep; node ids change and an existing trigger is deleted. Stays a draft unless --publish is passed, which needs graph.publish's confirmation. Returns a readiness report; resolve every failure before testing or publishing. |
+| `graph.deploy` | — | `beam agent-builder deploy <specFile>` | no | `graph.readiness` | Lint and run with --dry-run --summary first. With --agent-id it rewrites the whole graph: include every node to keep; node ids change and an existing trigger is deleted, so the command names it and asks for --confirm <agentId> first. Stays a draft unless --publish is passed, which needs graph.publish's confirmation. Returns a readiness report; resolve every failure before testing or publishing. |
 | `graph.get` | `getAgentGraph` | `beam agent-builder get-graph <agentId>` | no | — | Large (around 136 KB). Prefer graph.nodes for structure; fetch the full graph only for a node id or when the user asks for the whole thing. |
 | `graph.node` | `getAgentGraph` | `beam agent-builder get-node <agentId> <nodeId>` | no | — | — |
 | `graph.nodes` | `getAgentGraph` | `beam agent-builder get-nodes <agentId>` | no | — | Light list of node id and objective. The entry node has the objective 'Entry Node'. |
@@ -112,11 +115,11 @@ the CLI in Codex). Re-read with the re-check action after a change.
 | `graph.trigger-readiness` | — | `beam agent-builder validate-trigger <agentId> <entryNodeId>` | no | — | Run after every timer or integration trigger create or update; do not call a trigger working until it passes. |
 | `graph.triggers` | `getAgentGraph` | `beam agent-builder get-triggers <agentId> <entryNodeId>` | no | — | Needs the entry node id from graph.nodes as well as the agent id. |
 | `graph.update-consent` | — | `beam agent-builder update-node-consent <agentId> <nodeId> <true\|false>` | no | `graph.readiness` | A setting on an existing integration step, not a new step: the run asks for consent right before that tool runs. |
-| `graph.update-edge` | — | `beam agent-builder update-edge <edgeId> [--condition TEXT]` | no | `graph.readiness` | — |
+| `graph.update-edge` | — | `beam agent-builder update-edge <edgeId> --agent-id <agentId> [--condition TEXT]` | no | `graph.readiness` | — |
 | `graph.update-node` | — | `beam agent-builder update-node <agentId> <graphId> <nodeFile>` | no | `graph.readiness` | For a step's model or other configuration. Read the full node first and send it back whole. |
 | `graph.update-params` | — | `beam agent-builder update-node-params <agentId> <nodeId> ...` | no | `graph.readiness` | — |
 | `graph.update-prompt` | — | `beam agent-builder update-node-prompt <agentId> <nodeId> <promptFile>` | no | `graph.readiness` | Smallest change for prompt or tone edits. |
-| `graph.update-trigger` | — | `beam agent-builder update-trigger <triggerId> <triggerFile>` | explicit | `graph.trigger-readiness` | — |
+| `graph.update-trigger` | — | `beam agent-builder update-trigger <triggerId> <triggerFile> --confirm <triggerId>` | explicit | `graph.trigger-readiness` | — |
 | `graph.validate` | — | `beam agent-builder validate` | no | — | Run before the first builder read or write. Exit 3 means sign in with beam login; exit 2 means a workspace is needed; exit 5 is a network problem (suggest beam doctor). Read the JSON next field on any failure. |
 | `graph.webhook` | `getAgentGraph` | `beam agent-builder get-webhook <agentId>` | no | — | — |
 | `graph.webhook-readiness` | — | `beam agent-builder validate-webhook <agentId> [--entry-node-id ID]` | no | — | Run after every webhook create; do not call a webhook working until it passes. |

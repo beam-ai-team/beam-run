@@ -34,9 +34,18 @@ Then run setup: ask your agent to "set up Beam", or do it [in a terminal](#run-s
 
 #### Without the plugin
 
-You don't need the plugin for the MCP tools. This downloads Beam Run to a temporary folder, puts it
-in `~/.config/beam-plugin` once the download is complete, and runs setup. You'll miss only the
-bundled skills:
+You don't need the plugin for the `beam` command and the MCP tools. You'll miss only the bundled
+skills. On macOS or Linux, with Python 3.8 or newer:
+
+- **Install:** `npm install -g @beam-ai/cli`, then `beam setup`
+- **Update:** `npm install -g @beam-ai/cli@latest`
+- **Remove:** `beam logout` for each instance, `beam uninstall`, then `npm uninstall -g @beam-ai/cli`
+
+If npm can't find `@beam-ai/cli`, or npmjs.com is blocked where you work, install the same package
+from GitHub: `npm install -g https://github.com/beam-ai-team/beam-run/releases/latest/download/beam.tgz`
+
+**No npm?** This downloads Beam Run to a temporary folder, puts it in `~/.config/beam-plugin` once
+the download is complete, and runs setup:
 
 ```
 new="$(mktemp -d)" &&
@@ -45,7 +54,8 @@ tar -xzf "$new/beam-run.tar.gz" -C "$new" &&
 sh "$new/beam-run-main/beam/install.sh"
 ```
 
-To update later, run the same lines again. If the download fails, what you had keeps working.
+To update that copy, run the same lines again. If the download fails, what you had keeps working.
+Files you changed or added in that copy are kept in a folder beside it, and the update says where.
 
 ### Codex
 
@@ -135,11 +145,13 @@ Codex:
 codex plugin marketplace upgrade beam-run
 ```
 
-Running the install commands again does not update it. Without the plugin, it does:
+Running the install commands again does not update it.
+
+Without the plugin: `npm install -g @beam-ai/cli@latest`. If you installed without npm,
 [run those lines](#without-the-plugin) again.
 
 `beam` in your terminal runs
-the newest version any of your agents has installed; `beam --version` shows which. Your sign-in
+the newest version that npm or any of your agents has installed; `beam --version` shows which. Your sign-in
 and settings stay. (Before `0.7.1-prism.10`, `beam` stayed on the version that ran `beam setup`.
 The first new session after the update repairs that.)
 

@@ -38,6 +38,11 @@ jobs:
           sh test/key-in-environment.sh
           python3 test/test_redirects.py
           python3 test/test_agent_builder_safety.py
+          python3 test/test_commands.py
+          python3 test/test_bridge.py
+          python3 test/test_uninstall.py
+          python3 test/test_setup.py
+          python3 test/test_journey.py
           sh test/npm-package.sh
       - name: pack
         run: |

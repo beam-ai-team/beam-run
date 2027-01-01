@@ -81,11 +81,15 @@ import argparse
 import concurrent.futures
 import copy
 import datetime as dt
+import functools
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import re
+import socket
+import ssl
 import sys
 import tempfile
 import time
@@ -275,8 +279,37 @@ def _check_ids(args):
                                 next_step="Ids have only letters, digits, - and _. Copy it from the command that lists it.")
 
 
+# What this command has changed in Beam so far. An error that comes later has to say so: to run the command again would do it twice.
+# sending: the address of a change on its way. lost: of one whose answer never came. approvals: by step, what has to be saved and isn't surely yet.
+_DONE = {"saved": False, "published": False, "sending": None, "lost": None, "ids": {}, "approvals": {}}
+_NEVER_SENT = (ConnectionRefusedError, socket.gaierror, ssl.SSLCertVerificationError)
+
+
+def _unknown(method, path, why):
+    """A change whose answer is lost. Beam may have made it, so this never says that it didn't."""
+    _DONE.update(sending=None, lost=path)
+    return BeamError(f"{method} {path}: {why}. It is unknown if Beam made this change.", code="network_error", extra={"outcome": "unknown"})
+
+
+def _publishes(path):
+    return bool(re.fullmatch(r"/agent-graphs/[^/]+/publish", path or ""))
+
+
+def _note_change(path, answer):
+    _DONE["saved"] = True
+    answer = answer if isinstance(answer, dict) else {}
+    found = {"agentId": answer.get("agentId"), "graphId": answer.get("draftGraphId")}
+    if path == "/agent-trigger":
+        found["triggerId"] = answer.get("id")
+    if _publishes(path):
+        _DONE["published"] = True
+        found["graphId"] = path.split("/")[2]
+    _DONE["ids"].update({k: v for k, v in found.items() if v})
+
+
 def _http(method, url, headers, body=None, params=None, timeout=HTTP_TIMEOUT):
     """Perform an HTTP request; return parsed JSON (or {} when the body is empty)."""
+    changes = method != "GET"
     path = urllib.parse.urlsplit(url)
     if path.query or path.fragment or re.search(r"[^A-Za-z0-9_/.~-]|/\.{1,2}(/|$)", path.path):
         raise BeamError("An id in this request has characters that no id has. This request was not sent.", code="validation_error")
@@ -292,18 +325,28 @@ def _http(method, url, headers, body=None, params=None, timeout=HTTP_TIMEOUT):
     for name, value in headers.items():
         # urllib repeats ordinary headers, the key among them, at the address a redirect names.
         req.add_unredirected_header(name, value)
+    path = path.path
     try:
+        _DONE["sending"] = path if changes else None
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             _record_managed_http_status(resp.status)
             text = resp.read().decode("utf-8", errors="replace")
+        answer = json.loads(text) if text.strip() else {}
+    except json.JSONDecodeError:
+        if changes:
+            raise _unknown(method, path, "the answer is not from Beam's API") from None
+        raise BeamError(f"{method} {path}: the answer is not from Beam's API.", code="network_error",
+                        next_step="A proxy or a sign-in page of your network may have answered. Run `beam doctor`.") from None
     except urllib.error.HTTPError as exc:
+        _DONE["sending"] = None
         _record_managed_http_status(exc.code)
         detail = ""
         try:
             detail = exc.read().decode("utf-8", errors="replace")
         except Exception:
             pass
-        path = urllib.parse.urlparse(url).path
+        if changes and (exc.code >= 500 or exc.code == 408):
+            raise _unknown(method, path, f"the server failed ({exc.code}) {detail[:300]}".rstrip()) from exc
         api_message = _api_error_message(detail)
         if exc.code in (401, 403):
             raise BeamError(
@@ -320,21 +363,20 @@ def _http(method, url, headers, body=None, params=None, timeout=HTTP_TIMEOUT):
                       "if it looks right, run `beam doctor`.",
             status=exc.code, api_message=api_message,
         )
-    except urllib.error.URLError as exc:
+    except (OSError, http.client.HTTPException) as exc:
+        reason = getattr(exc, "reason", None) or str(exc) or type(exc).__name__
+        if changes and not isinstance(reason, _NEVER_SENT):
+            raise _unknown(method, path, f"no answer came back ({reason})") from exc
+        _DONE["sending"] = None
         raise BeamError(
-            f"{method} {url} failed: cannot reach the Beam API ({exc.reason}).",
+            f"{method} {url} failed: cannot reach the Beam API ({reason})." + (" This change was not sent." if changes else ""),
             code="network_error",
             next_step="Check your connection and BEAM_API_URL, then run `beam doctor`.",
-        )
-    except (TimeoutError, OSError) as exc:
-        raise BeamError(f"{method} {url} failed: {exc}", code="network_error",
-                        next_step="Retry; if it persists, run `beam doctor`.")
-    if not text.strip():
-        return {}
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        return {"raw": text}
+        ) from exc
+    _DONE["sending"] = None
+    if changes:
+        _note_change(path, answer)
+    return answer
 
 
 def _api_error_message(detail):
@@ -417,12 +459,16 @@ class Api:
                 detail = exc.read().decode("utf-8", errors="replace")
             except Exception:
                 pass
-            raise BeamError(f"Could not obtain a Bearer token ({exc.code}): {detail}")
-        except urllib.error.URLError as exc:
-            raise BeamError(f"Could not reach {self.base}/auth/access-token: {exc.reason}")
-        token = data.get("idToken")
+            refused = exc.code in (400, 401, 403)
+            raise BeamError(f"Beam did not accept the saved sign-in ({exc.code}): {detail[:300]}" if refused else f"Beam's sign-in service failed ({exc.code}): {detail[:300]}",
+                            code="auth_error" if refused else "network_error", status=exc.code,
+                            next_step="Run `beam login --replace` and approve in the browser." if refused else "Run `beam doctor`.")
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            raise BeamError(f"Could not reach {self.base}/auth/access-token: {getattr(exc, 'reason', None) or exc}", code="network_error",
+                            next_step="Check your connection and BEAM_API_URL, then run `beam doctor`.")
+        token = data.get("idToken") if isinstance(data, dict) else None
         if not token:
-            raise BeamError("auth/access-token did not return an idToken.")
+            raise BeamError("Beam's sign-in service gave no token.", code="network_error", next_step="Run `beam doctor`.")
         self._bearer = token
         self._bearer_expires = time.time() + 55 * 60
         return token
@@ -1062,8 +1108,19 @@ def _check_loop_run_settings(name, config):
             "'stop' or 'continue'.", code="validation_error")
 
 
-def _validate_spec(spec):
-    """Catch the most common spec mistakes before any UUIDs are generated."""
+def _check_step_consent(node, integration):
+    if "requires_consent" not in node:
+        return
+    name = node.get("key") or node.get("name")
+    if not isinstance(node["requires_consent"], bool) or (node.get("node_type") or "executionNode") != "executionNode" or node.get("is_entry"):
+        raise BeamError(f"Step {name!r}: requires_consent must be true or false, on a step that runs a tool or a prompt. Nothing was changed.",
+                        code="validation_error")
+    if (integration or {}).get("requires_consent", node["requires_consent"]) != node["requires_consent"]:
+        raise BeamError(f"Step {name!r} and its integration say different things in requires_consent. Nothing was changed.", code="validation_error")
+
+
+def _validate_spec(spec, also_ask=()):
+    """Catch the most common spec mistakes before any UUIDs are generated. also_ask: steps that ask a person first, though the spec doesn't say so."""
     if not isinstance(spec, dict):
         raise BeamError("Spec must be a JSON object.", code="validation_error")
     if not spec.get("agentName"):
@@ -1078,9 +1135,23 @@ def _validate_spec(spec):
     if dupes:
         raise BeamError(f"Duplicate node keys: {sorted(dupes)}. Keys must be unique.", code="validation_error")
     key_set = set(keys)
+    attached = {}
+    can_have_a_tool = {n["key"] for n in nodes if not n.get("is_entry") and (n.get("node_type") or "executionNode") == "executionNode"}
     for integ in spec.get("integrations") or []:
+        key = integ.get("node_key") if isinstance(integ, dict) else None
+        if key not in can_have_a_tool:
+            raise BeamError(f"An integration has the node_key {key!r}, which is not a step that can have a tool. Nothing was changed.", code="validation_error",
+                            next_step=f"Use the key of one of these steps: {sorted(can_have_a_tool)}")
+        if key in attached:
+            raise BeamError(f"Step {key!r} has more than one integration. Nothing was changed.", code="validation_error", next_step="Keep one integration for each step.")
         if "requires_consent" in integ and not isinstance(integ["requires_consent"], bool):
             raise BeamError("requires_consent must be a boolean.", code="validation_error")
+        for field in ("tool_function_name", "tool_name"):
+            if not isinstance(integ.get(field), str) or not integ[field].strip():
+                raise BeamError(f"The integration of step {key!r} has no {field}. Nothing was changed.", code="validation_error")
+        attached[key] = integ
+    for node in nodes:
+        _check_step_consent(node, attached.get(node["key"]))
     entries = [n for n in nodes if n.get("is_entry")]
     if len(entries) != 1:
         raise BeamError(f"Spec must have exactly one entry node (is_entry: true); found {len(entries)}.", code="validation_error")
@@ -1091,6 +1162,11 @@ def _validate_spec(spec):
                 raise BeamError(
                     f"Node '{node.get('key')}' has an edge to unknown node '{target}'."
                 , code="validation_error")
+        targets = [edge.get("target") for edge in node.get("edges", []) or []]
+        twice = next((target for target in targets if targets.count(target) > 1), None)
+        if twice:
+            raise BeamError(f"Node {node.get('key')!r} has two routes to {twice!r}. Only one of them would be saved.", code="validation_error",
+                            next_step="Write one route to it, with both conditions in one.")
     by_key = {n.get("key"): n for n in nodes}
     for node in nodes:
         parent = node.get("parent")
@@ -1142,7 +1218,7 @@ def _validate_spec(spec):
             _check_loop_run_settings(node.get("key"), config)
             if (config.get("maxConcurrency") or 1) > 1:
                 consent_keys = {i.get("node_key") for i in spec.get("integrations") or []
-                                if i.get("requires_consent")}
+                                if i.get("requires_consent")} | {n["key"] for n in nodes if n.get("requires_consent")} | set(also_ask)
                 serial = [n.get("key") for n in nodes if n.get("parent") == node.get("key")
                           and (n.get("node_type") == "waitingNode" or n.get("key") in consent_keys)]
                 if serial:
@@ -1154,7 +1230,7 @@ def _validate_spec(spec):
 
     # Integrations are matched to nodes by exact 'objective' string, so a
     # duplicate silently attaches the tool to the wrong node.
-    objectives = [n["objective"].strip() for n in nodes if (n.get("objective") or "").strip()]
+    objectives = [n.get("objective") for n in nodes if n.get("objective")]
     dupe_obj = sorted({o for o in objectives if objectives.count(o) > 1})
     if dupe_obj:
         raise BeamError(
@@ -1302,7 +1378,7 @@ def build_payload(spec, integ_outputs=None):
             "preferredModel": (ns.get("model") or default_node_model()),
             "fallbackModels": _coerce_fallback_models(ns.get("fallback_models")),
             "accuracyScore": None,
-            "requiresConsent": False,
+            "requiresConsent": ns.get("requires_consent") is True,
             "isMemoryTool": False,
             "memoryLookupInstruction": "",
             "isBackgroundTool": False,
@@ -1380,7 +1456,7 @@ def build_payload(spec, integ_outputs=None):
 # Payload builder - UPDATE (port of buildPayloadUpdate)
 # ===========================================================================
 
-def build_payload_update(spec, existing_graph_resp, integ_outputs=None):
+def build_payload_update(spec, existing_graph_resp, integ_outputs=None, integrations=None):
     """Merge a spec onto an existing graph for PUT /agent-graphs/{agentId}.
 
     Existing nodes are matched by toolFunctionName: matched nodes keep their
@@ -1391,40 +1467,21 @@ def build_payload_update(spec, existing_graph_resp, integ_outputs=None):
     existing_nodes = (existing_graph_resp.get("graph") or {}).get("nodes", [])
 
     def get_fn(node):
-        return (node.get("toolConfiguration") or {}).get("toolFunctionName", "")
+        return (node.get("toolConfiguration") or {}).get("toolFunctionName") or ""
 
-    existing_by_fn = {
-        get_fn(n): n for n in existing_nodes
-        if not n.get("isEntryNode") and n.get("nodeType") not in ("conditionNode", "loopingNode", "exitNode")
-    }
     existing_entry = next((n for n in existing_nodes if n.get("isEntryNode")), None)
     existing_conditions = [n for n in existing_nodes if n.get("nodeType") == "conditionNode"]
-    existing_conditions_by_objective = {
-        (n.get("objective") or "").strip(): n for n in existing_conditions
-        if (n.get("objective") or "").strip()
-    }
 
     # Objective is the only identity that survives tool attachment: once a node
     # has an integration, its live toolFunctionName becomes e.g.
     # GmailAction_SendEmail, which never matches the derived
     # GPTAction_Custom_<Name>. Without this fallback every integration node is
     # dropped and recreated on each re-deploy (new UUIDs, triggers cascade off).
-    existing_by_objective = {
-        (n.get("objective") or "").strip(): n
-        for n in existing_nodes
-        if not n.get("isEntryNode") and n.get("nodeType") not in ("conditionNode", "loopingNode")
-        and (n.get("objective") or "").strip()
-    }
-
-    def find_existing(spec_fn, objective=None):
-        if spec_fn in existing_by_fn:
-            return existing_by_fn[spec_fn]
-        for fn_key, node in existing_by_fn.items():
-            if fn_key.startswith(spec_fn + "_"):
-                return node
-        if objective:
-            return existing_by_objective.get(objective.strip())
-        return None
+    steps = [n for n in existing_nodes if not n.get("isEntryNode") and n.get("nodeType") not in ("conditionNode", "loopingNode")]
+    by_objective = {}
+    for n in steps:
+        by_objective.setdefault(_objective(n), []).append(n)
+    by_objective.pop("", None)
 
     spec_fn = {
         ns["key"]: _tool_function_name(ns.get("tool_name") or ns.get("name") or "")
@@ -1432,28 +1489,110 @@ def build_payload_update(spec, existing_graph_resp, integ_outputs=None):
         if not ns.get("is_entry") and ns.get("node_type") not in ("conditionNode", "loopingNode", "exitNode")
     }
 
-    # Assign node UUIDs - reuse existing where matched.
-    NODE = {}
-    remaining_conditions = list(existing_conditions)
+    # The saved step each spec step is. A saved step is never two spec steps.
+    matched, owner, new_names = {}, {}, set()
+    ask_which = "Ask the user which of them is that step. Give any other one a name and an objective that no saved step has."
+
+    def same_step(keys, saved):
+        return f"Steps {' and '.join(repr(key) for key in sorted(keys))} {'both' if len(keys) == 2 else 'all'} look like the step {_objective(saved)!r} that the agent has now."
+
+    def match(ns, saved):
+        if ns["key"] in matched or not saved:
+            return
+        if saved["id"] in owner:
+            raise BeamError(same_step([owner[saved["id"]], ns["key"]], saved) + " Nothing was changed.", code="validation_error", next_step=ask_which)
+        matched[ns["key"]], owner[saved["id"]] = saved, ns["key"]
+
+    tools = {i.get("node_key"): i.get("tool_function_name") for i in integrations or []}
+    working = [n for n in steps if n.get("nodeType") != "exitNode"]
+
+    def meant(ns, left=None):
+        """Every saved step this spec step can be. Only a list of one is a match: with more it isn't clear, and which one
+        Beam or the spec lists first says nothing. left: the steps no spec step means by name or objective, to compare the tool with."""
+        if left is not None:
+            return [n for n in left if tools.get(ns["key"]) and get_fn(n) == tools[ns["key"]]]
+        fn = spec_fn.get(ns["key"])
+        named = [n for n in working if fn and get_fn(n) == fn]
+        if len(named) == 1:
+            return named
+        ending = [n for n in working if fn and get_fn(n).startswith(fn + "_")]
+        aim = by_objective.get(_objective(ns), [])
+        # The name and the objective have to agree. If they say different steps, either can be the one.
+        if len(aim) == 1 and (named or ending) and not any(n["id"] == aim[0]["id"] for n in named + ending):
+            return aim + named + ending
+        return aim or named or ending
+
+    # All candidates first, then what they say together. Nothing is matched until every step is clear.
+    found = {ns["key"]: meant(ns) for ns in nodes_spec if not ns.get("is_entry") and (ns["key"] in spec_fn or ns.get("node_type") == "exitNode")}
+    known = {n["id"] for some in found.values() for n in some}
+    left = [n for n in working if n["id"] not in known]
+    by_tool = {ns["key"]: meant(ns, left) for ns in nodes_spec if found.get(ns["key"]) == []}
+    objectives = {ns["key"]: _objective(ns) for ns in nodes_spec}
+    same_objective, unclear, next_steps = {}, [], []
+
+    def share_objective(some):
+        groups = {_objective(n): len(by_objective[_objective(n)]) for n in some if len(by_objective.get(_objective(n), [])) > 1}
+        same_objective.update(groups)
+        return groups
+
+    for key, some in sorted(found.items()):
+        aim = [n for n in some if len(some) > 1 and _objective(n) == objectives[key]]
+        if len(aim) == 1:
+            unclear.append(f"Step {key!r} has the name of {_quoted(sorted((n for n in some if n not in aim), key=_objective))} but the objective of {_quoted(aim)}, so it isn't clear which one it is.")
+            next_steps.append("Ask the user which one it is. If it is the one with the name, give it the objective in the spec that this step has in Beam. "
+                              "If it is the one with the objective, give it a name in the spec that no other saved step has.")
+        elif len(some) > 1 and (not share_objective(some) or len({_objective(n) for n in some}) > 1):
+            unclear.append(f"By its name, step {key!r} can be any of these: {_quoted(sorted(some, key=_objective))}.")
+            next_steps.append("Ask the user which one it is, and give it the objective in the spec that this step has in Beam.")
+        rivals = [other for other, others in found.items() if len(some) == len(others) == 1 and some[0]["id"] == others[0]["id"]]
+        if len(rivals) > 1 and key == min(rivals):
+            unclear.append(same_step(rivals, some[0]))
+            next_steps.append(ask_which)
+    # A step with a new name and the same tool as before, if only one can be meant.
+    for tool in sorted({tools[key] for key, some in by_tool.items() if some}):
+        renamed = [ns for ns in nodes_spec if by_tool.get(ns["key"]) and tools[ns["key"]] == tool]
+        some = by_tool[renamed[0]["key"]]
+        if share_objective(some):
+            continue
+        if len(renamed) == len(some) == 1:
+            found[renamed[0]["key"]] = some
+            new_names.add(renamed[0]["key"])
+            continue
+        unsaid = any(i.get("tool_function_name") == tool and "input_params" not in i for i in integrations or [])
+        if any((n["toolConfiguration"].get("integrationProviderId") or unsaid and n["toolConfiguration"].get("inputParams")) for n in some):
+            unclear.append(f"These steps use {tool} now and are not in the spec under their names: {_quoted(sorted(some, key=_objective))}. "
+                           f"The spec has these as new, with the same tool: {_quoted(sorted(renamed, key=_objective))}. "
+                           "It isn't clear which of them is the same step and keeps its account and inputs.")
+            next_steps.append("Ask the user. Give a step that goes on its old objective in the spec. Take one that is to go out first, with beam agent-builder remove-node.")
+    if same_objective:
+        unclear.insert(0, "The agent has " + " and ".join(f"{count} steps with the objective {objective!r}" for objective, count in sorted(same_objective.items()))
+                       + ", so it isn't clear which one this is.")
+        next_steps.insert(0, "Ask the user to give these steps different objectives in Beam first. Once they have said which step is which, "
+                             "you can do it for them: read each step with beam agent-builder get-node --full, change only its objective and save the whole step "
+                             "with beam agent-builder update-node. Then use the new objectives in the spec.")
+    if unclear:
+        raise BeamError(" ".join([*unclear, "Nothing was changed."]), code="validation_error", next_step=" ".join(dict.fromkeys(next_steps)))
     for ns in nodes_spec:
-        k = ns["key"]
-        if ns.get("is_entry"):
-            NODE[k] = existing_entry["id"] if existing_entry else _g()
-        elif ns.get("node_type") == "conditionNode":
-            exact = existing_conditions_by_objective.get((ns.get("objective") or "").strip())
-            if exact:
-                NODE[k] = exact["id"]
-                remaining_conditions = [n for n in remaining_conditions if n["id"] != exact["id"]]
-            else:
-                NODE[k] = remaining_conditions.pop(0)["id"] if remaining_conditions else _g()
-        elif ns.get("node_type") == "loopingNode":
-            NODE[k] = _g()
-        elif ns.get("node_type") == "exitNode":
-            ex = existing_by_objective.get(ns.get("objective", "").strip())
-            NODE[k] = ex["id"] if ex else _g()
-        else:
-            ex = find_existing(spec_fn[k], ns.get("objective"))
-            NODE[k] = ex["id"] if ex else _g()
+        match(ns, existing_entry if ns.get("is_entry") else next(iter(found.get(ns["key"], [])), None))
+    # A loop is built again, so it isn't matched, only known by an objective that no other loop has.
+    loops = {}
+    for ns in nodes_spec:
+        alike = [n for n in nodes_spec if n.get("node_type") == "loopingNode" and _objective(n) == _objective(ns)]
+        saved = [n for n in existing_nodes if n.get("nodeType") == "loopingNode" and _objective(n) == _objective(ns)]
+        if ns.get("node_type") == "loopingNode" and len(alike) == len(saved) == 1:
+            loops[ns["key"]] = saved[0]["id"]
+    # Conditions come last: where one leads says which one it is, and that is known now.
+    conditions = [ns for ns in nodes_spec if ns.get("node_type") == "conditionNode" and not ns.get("is_entry")]
+    for ns in conditions:
+        same = [n for n in existing_conditions if _objective(n) and _objective(n) == _objective(ns)]
+        match(ns, same[0] if len(same) == 1 else None)
+    known = set(matched)
+    _match_conditions([ns for ns in conditions if ns["key"] not in matched], [n for n in existing_conditions if n["id"] not in owner],
+                      {**{key: n["id"] for key, n in matched.items()}, **loops}, match,
+                      {ns["key"] for ns in nodes_spec if ns.get("node_type") == "loopingNode"} - set(loops),
+                      {n["id"] for n in existing_nodes if n.get("nodeType") == "loopingNode"} - set(loops.values()))
+    by_fit = set(matched) - known
+    NODE = {ns["key"]: matched[ns["key"]]["id"] if ns["key"] in matched else _g() for ns in nodes_spec}
 
     # For new (unmatched) execution/waiting nodes: generate TC + OP UUIDs.
     # For matched nodes: reuse the API's existing TC id and output param ids.
@@ -1462,7 +1601,7 @@ def build_payload_update(spec, existing_graph_resp, integ_outputs=None):
         if ns.get("is_entry") or ns.get("node_type") in ("conditionNode", "loopingNode", "exitNode"):
             continue
         k = ns["key"]
-        ex = find_existing(spec_fn[k], ns.get("objective"))
+        ex = matched.get(k)
         if ex:
             ex_tc = ex.get("toolConfiguration") or {}
             TC[k] = ex_tc.get("id") or _g()
@@ -1481,14 +1620,58 @@ def build_payload_update(spec, existing_graph_resp, integ_outputs=None):
                 OP.setdefault(f"{nk}.{nm}", None)
 
     EDGES = {}
+    # The id each saved step has after this. Only a loop gets a new one, because it is built again.
+    now_id = {one: NODE[key] for one, key in owner.items()}
+    now_id.update({one: NODE[key] for key, one in loops.items()})
+    gone = {n["id"]: n for n in existing_nodes if n["id"] not in now_id}
+
+    def with_new_ids(value):
+        if isinstance(value, dict):
+            return {k: with_new_ids(v) for k, v in value.items()}
+        return [with_new_ids(v) for v in value] if isinstance(value, list) else now_id.get(value, value) if isinstance(value, str) else value
+
     for ns in nodes_spec:
         for e in ns.get("edges", []) or []:
+            # A route the agent has already keeps what the spec leaves out.
+            routes = [r for r in matched.get(ns["key"], {}).get("childEdges") or [] if now_id.get(r.get("targetAgentGraphNodeId")) == NODE[e["target"]]]
+            routes = [r for r in routes if "condition" in e and _says(r) == _says(e)] or routes
+            said = {"id", "createdAt", "updatedAt", *(["condition"] if "condition" in e else []), *(["conditionGroups"] if e.get("condition_groups") is not None else [])}
+            kept = [{k: with_new_ids(v) for k, v in r.items() if k not in said} for r in routes]
+            if len(kept) > 1:  # what Beam leaves out is the same as empty, only attachments are on then
+                kept = [{"isAttachmentDataPulledIn": one.get("isAttachmentDataPulledIn") is not False, **{k: v for k, v in one.items() if v}} for one in kept]
+            if any(one != kept[0] for one in kept):
+                raise BeamError(f"In Beam, {len(routes)} routes lead from {_objective(ns)!r} to {e['target']!r}, and the spec has one. It isn't clear what it keeps. Nothing was changed.",
+                                code="validation_error", next_step="Ask the user which condition the route gets now. Write it in the spec exactly as Beam has it to keep that route, or "
+                                                                   "write one that covers them all, with condition_groups (an empty list if it has no rules).")
             edge = {
+                "isAttachmentDataPulledIn": True,
+                **(kept[0] if kept else {}),
                 "sourceAgentGraphNodeId": NODE[ns["key"]],
                 "targetAgentGraphNodeId": NODE[e["target"]],
-                "condition": e.get("condition", ""),
-                "isAttachmentDataPulledIn": True,
             }
+            edge["condition"] = e["condition"] if "condition" in e else edge.get("condition") or ""
+            if ns.get("node_type") == "conditionNode" and not _says(e) and not e.get("condition_groups"):
+                # A saved condition this step has no route for any more can be the one of this route, if this route is new or its step was only known by what it says.
+                lost, there = [], {NODE[other["target"]]: other for other in ns["edges"]}
+                for r in matched.get(ns["key"], {}).get("childEdges") or []:
+                    other = there.get(now_id.get(r.get("targetAgentGraphNodeId")))
+                    replaced = other and "condition" not in e and "condition" in other and _says(other) != _says(r) and {e["target"], other["target"]} <= by_fit
+                    if (_says(r) or r.get("conditionGroups")) and (replaced or not other and not routes):
+                        lost.append(r)
+            else:
+                lost = []
+            if lost:
+                raise BeamError(f"The route from {_objective(ns)!r} to {e['target']!r} has no condition in the spec, and it isn't clear which saved one it had. Nothing was changed.",
+                                code="validation_error", next_step="Ask the user which condition the route gets, and write it in the spec. In Beam, these have no route now: "
+                                                                   + ", ".join(json.dumps(_says(r) or "a route with rules", ensure_ascii=False) for r in sorted(lost, key=_says)) + ".")
+            if e.get("condition_groups") == []:
+                edge.pop("conditionGroups", None)
+            elif not e.get("condition_groups"):
+                lost = [n for one, n in gone.items() if json.dumps(one) in json.dumps(edge.get("conditionGroups"))]
+                if lost:
+                    raise BeamError(
+                        f"The route from {_objective(ns)!r} to {e['target']!r} has saved rules that use {_quoted(lost)}, and that step is not in the spec. Nothing was changed.",
+                        code="validation_error", next_step="Ask the user which rules the route gets now, and write them as condition_groups. An empty list takes them away.")
             if e.get("condition_groups"):
                 edge["conditionGroups"] = _resolve_condition_group_refs(
                     e["condition_groups"], NODE)
@@ -1626,7 +1809,7 @@ def build_payload_update(spec, existing_graph_resp, integ_outputs=None):
                 "preferredModel": (ns.get("model") or default_node_model()),
                 "fallbackModels": _coerce_fallback_models(ns.get("fallback_models")),
                 "accuracyScore": None,
-                "requiresConsent": False,
+                "requiresConsent": ns.get("requires_consent") is True,
                 "isMemoryTool": False,
                 "memoryLookupInstruction": "",
                 "isBackgroundTool": False,
@@ -1696,7 +1879,7 @@ def build_payload_update(spec, existing_graph_resp, integ_outputs=None):
         elif ns.get("node_type") == "loopingNode":
             final_nodes.append(build_new_node(ns))
         elif ns.get("node_type") == "exitNode":
-            ex = existing_by_objective.get(ns.get("objective", "").strip())
+            ex = matched.get(k)
             node = copy.deepcopy(ex) if ex else build_new_node(ns)
             node["isEntryNode"] = False
             node["isExitNode"] = True
@@ -1706,11 +1889,13 @@ def build_payload_update(spec, existing_graph_resp, integ_outputs=None):
             node["childEdges"], node["parentEdges"] = ce, pe
             final_nodes.append(node)
         else:
-            ex = find_existing(spec_fn[k], ns.get("objective"))
+            ex = matched.get(k)
             if ex:
                 node = copy.deepcopy(ex)
                 node["childEdges"], node["parentEdges"] = ce, pe
                 rebuild_linked_params(node, ns)
+                if k in new_names:  # at once, so that the step is found again by the name it has now
+                    node["objective"] = ns["objective"]
                 final_nodes.append(node)
             else:
                 final_nodes.append(build_new_node(ns))
@@ -1726,16 +1911,165 @@ def build_payload_update(spec, existing_graph_resp, integ_outputs=None):
             node["xCoordinate"], node["yCoordinate"] = layout[ns["key"]]
         node["parentNodeId"] = NODE[ns["parent"]] if ns.get("parent") else None
 
+    # Beam keeps what is left out here. An empty text would erase what the agent has.
+    settings = {name: spec[key] if spec[key] is not None else empty for key, name, empty in (
+        ("prompts", "prompts", []), ("personality", "agentPersonality", ""), ("restrictions", "agentRestrictions", "")) if key in spec}
     return {
         "agentName": spec["agentName"],
-        "agentDescription": spec.get("agentDescription", ""),
-        "settings": {
-            "prompts": spec.get("prompts", []) or [],
-            "agentPersonality": spec.get("personality", ""),
-            "agentRestrictions": spec.get("restrictions", ""),
-        },
+        **({"agentDescription": spec["agentDescription"]} if "agentDescription" in spec else {}),
+        **({"settings": settings} if settings else {}),
         "nodes": final_nodes,
     }
+
+
+def _says(route):
+    return (route.get("condition") or "").strip()
+
+
+def _match_conditions(new, old, ends, match, loops, old_loops):
+    """Match the condition steps of a spec whose objective doesn't say which saved one they are.
+
+    What such a step leaves out, it keeps from Beam. With the wrong one it would run on another step's conditions. So one
+    is matched only if its next steps and conditions are exactly those of a saved one, and no other pair of the two can
+    be meant. Each match can settle another, until nothing changes. The rest is for the user to say, never for a guess.
+    ends: the saved step each other step of the spec is, by key. loops, old_loops: the ones nobody can tell apart."""
+    ends, only_one = dict(ends), len(new) == len(old) == 1
+
+    def ways(edges, field, known, still_open):
+        """Each route as (where, route): a saved step, "open" for one of these that will be known, None for one that is new, gone or in doubt."""
+        return [(known.get(e.get(field)) or ("open" if e.get(field) in still_open else None), e) for e in edges or []]
+
+    def spec_ways(ns):
+        # With more here than Beam has, any of them can be new. With fewer, any saved one can be gone.
+        return ways(ns.get("edges"), "target", ends, {other["key"] for other in new} if len(new) <= len(old) else ())
+
+    def saved_ways(saved):
+        return ways(saved.get("childEdges"), "targetAgentGraphNodeId", {one: one for one in ends.values()}, {n["id"] for n in old} if len(old) <= len(new) else ())
+
+    def can_be(ns, saved):
+        """Whether the two can be the same: a route to a step that is new or gone can have led anywhere, or not have been there."""
+        pairs = [[(None in (here, there) or here == there) and ("condition" not in e or _says(e) == _says(r)) for there, r in saved_ways(saved)] for here, e in spec_ways(ns)]
+        return (_one_each([[j for j, fit in enumerate(row) if fit] for row, (here, _) in zip(pairs, spec_ways(ns)) if here])
+                and _one_each([[i for i, row in enumerate(pairs) if row[j]] for j, (there, _) in enumerate(saved_ways(saved)) if there]))
+
+    def known(ns, saved):
+        return len(ns.get("edges") or []) == len(saved.get("childEdges") or []) and not {None, "open"} & {way for way, _ in spec_ways(ns) + saved_ways(saved)}
+
+    def named(ns):
+        return [n for n in old if _objective(n) and _objective(n) == _objective(ns)]
+
+    while True:
+        maybe = {ns["key"]: [n for n in named(ns) or old if can_be(ns, n)] for ns in new}
+        clear = {ns["key"]: some[0] for ns in new for some in [maybe[ns["key"]]]
+                 if len(some) == 1 and known(ns, some[0]) and sum(some[0] in others for others in maybe.values()) == 1}
+        if new and only_one:
+            clear = {new[0]["key"]: old[0]}
+        if not clear:
+            break
+        for key, saved in clear.items():
+            match({"key": key}, saved)
+            ends[key] = saved["id"]
+        new, old = [ns for ns in new if ns["key"] not in clear], [n for n in old if n["id"] not in ends.values()]
+
+    def related(ns, saved):
+        """Whether it can be the saved one after all. If not, it is a new step: it takes nothing over, and says all its conditions."""
+        here, there = ({way for way, _ in some} for some in (spec_ways(ns), saved_ways(saved)))
+        in_doubt = any(e["target"] in doubt for e in ns.get("edges") or []) and any(r.get("targetAgentGraphNodeId") in old_doubt for r in saved.get("childEdges") or [])
+        return in_doubt or saved in named(ns) or bool(here & there - {None}) or any(not _says(e) and not e.get("condition_groups") for e in ns.get("edges") or [])
+
+    doubt, old_doubt = {ns["key"] for ns in new} | loops, {n["id"] for n in old} | old_loops
+    unclear = [ns for ns in new if any(related(ns, n) for n in old)]
+    if unclear:
+        names = [_objective(n) for n in old]
+        raise BeamError(
+            f"It isn't clear which condition step is which. In the spec: {_quoted(sorted(unclear, key=_objective))}. In Beam: {_quoted(sorted(old, key=_objective))}. Nothing was changed.",
+            code="validation_error", next_step="Ask the user which one is which. This way always works: keep the objectives Beam has and rename one step at a time, with an update for each. "
+            "If their next steps stay the same, you can also write the condition of every route in the spec exactly as Beam has it, if that tells them apart. If one is new and takes the place of an old one, first take out the old one with beam agent-builder remove-node."
+            + (" Steps with the same objective or none need different ones in Beam first: read each step with beam agent-builder get-node --full, change only its objective "
+               "and save the whole step with beam agent-builder update-node." if "" in names or len(set(names)) < len(names) else ""))
+
+
+def _with_tool(saved, tool, criteria=None):
+    """A step with this tool, on top of what is saved. tool has only what the user's file says.
+
+    The account and the values belong to the tool, so they stay only if it is the same one. The model belongs to the step.
+    """
+    was = saved.get("toolConfiguration") or {}
+    base = was if was.get("toolFunctionName") == tool["toolFunctionName"] else {k: was[k] for k in ("preferredModel", "fallbackModels") if k in was}
+    description = tool.get("description", base.get("description") or "")
+    return {
+        "isAttachmentDataPulledIn": saved.get("isAttachmentDataPulledIn", True),
+        "evaluationCriteria": criteria if criteria is not None else saved.get("evaluationCriteria") or [],
+        "toolConfiguration": {
+            "iconSrc": None, "preferredModel": None, "requiresConsent": False, "isMemoryTool": False, "isBackgroundTool": False,
+            "isBatchExecutionEnabled": False, "inputParams": [], "outputParams": [], **base,
+            "shortDescription": description, "description": description, **{k: v for k, v in tool.items() if v is not None},
+        },
+    }
+
+
+def _integration_tool(integ, step=None):
+    """What an integration in a spec says about its tool, in Beam's names. What it leaves out isn't here."""
+    tool = {name: integ[key] for key, name in (("tool_function_name", "toolFunctionName"), ("tool_name", "toolName"), ("description", "description"),
+                                               ("icon_src", "iconSrc"), ("requires_consent", "requiresConsent"), ("output_params", "outputParams")) if key in integ}
+    if "input_params" in integ:
+        tool["inputParams"] = [_clean_integration_param(ip) for ip in integ["input_params"] or []]
+    tool["preferredModel"] = integ.get("preferred_model") or (step or {}).get("model")
+    if (step or {}).get("fallback_models"):
+        tool["fallbackModels"] = _coerce_fallback_models(step["fallback_models"])
+    return tool
+
+
+def _update_changes(spec, integrations, existing, payload):
+    """What an update does to the agent, for the dry run and the result."""
+    lines, attached = [], {i["node_key"]: i for i in integrations}
+    saved = {n["id"]: n for n in existing["graph"]["nodes"]}
+    said = [k for k in ("agentDescription", "prompts", "personality", "restrictions") if k in spec]
+    if said:
+        lines.append(("ok", "Set to what the spec says: " + ", ".join(said)))
+    gone = [n for n in saved.values() if n["id"] not in {b["id"] for b in payload["nodes"]} and not n.get("isEntryNode")]
+    if gone:
+        lines.append(("warning", f"Not in the spec, so removed: {_quoted(gone)}"))
+    ends = {n["id"]: _objective(n) for n in [*saved.values(), *payload["nodes"]]}
+    for node, built in zip(spec["nodes"], payload["nodes"]):
+        for old_route in (saved.get(built["id"]) or {}).get("childEdges") or []:
+            end = old_route.get("targetAgentGraphNodeId")
+            routes = built.get("childEdges") or []
+            now = next((r.get("conditionGroups") for r in [r for r in routes if r["targetAgentGraphNodeId"] == end] or [r for r in routes if ends.get(end) == ends.get(r["targetAgentGraphNodeId"])]), None)
+            replaced = now != old_route.get("conditionGroups") and any(e.get("condition_groups") for e in node.get("edges") or [])
+            if old_route.get("conditionGroups") and (replaced or not now):
+                lines.append(("warning", f"{_quoted([built])}: the saved rules of its route to {json.dumps(ends.get(end), ensure_ascii=False)} {'are replaced' if now else 'go'}"))
+        was, name = saved.get(built["id"]), json.dumps(_objective(built), ensure_ascii=False)
+        if node.get("is_entry"):
+            continue
+        if was is None:
+            lines.append(("ok", f"New step: {name}"))
+            continue
+        old = was.get("toolConfiguration") or {}
+        if node["key"] in attached:
+            new = _with_tool(was, _integration_tool(attached[node["key"]], node))["toolConfiguration"]
+            if _tool(was) != new["toolFunctionName"]:
+                lines.append(("warning", f"{name}: the tool changes from {_tool(was)} to {new['toolFunctionName']}. The old one's account and values go with it"))
+            else:
+                different = [k for k in new if k != "shortDescription" and (new[k] or None) != (old.get(k) or None)]
+                lines += [("ok", f"{name}: changes {', '.join(different)}")] if different else []
+            if _objective(node) != _objective(was):
+                lines.append(("ok", f"{_quoted([was])}: now called {json.dumps(_objective(node), ensure_ascii=False)}"))
+            continue
+        if _objective(built) != _objective(was):
+            lines.append(("ok", f"{_quoted([was])}: now called {name}"))
+        if built.get("nodeType") not in ("executionNode", "waitingNode"):
+            continue
+        ignored = [key for key, value, now in (("prompt", node.get("prompt"), old.get("prompt")), ("model", node.get("model"), old.get("preferredModel")),
+                                                ("fallback_models", _coerce_fallback_models(node.get("fallback_models")), old.get("fallbackModels")),
+                                                ("objective", node.get("objective"), was.get("objective")), ("node_type", node.get("node_type"), was.get("nodeType")),
+                                                ("evaluation_criteria", node.get("evaluation_criteria"), was.get("evaluationCriteria")), ("on_error", node.get("on_error"), was.get("onError")),
+                                                ("input_params", [_param_name(p) for p in node.get("input_params") or []], [p.get("paramName") for p in old.get("inputParams") or []]),
+                                                ("output_params", [_param_name(p) for p in node.get("output_params") or []], [p.get("paramName") for p in old.get("outputParams") or []]))
+                   if value and value != now]
+        if ignored:
+            lines.append(("warning", f"{name} keeps what Beam has, so the spec's {', '.join(ignored)} is not used. Change it with update-node-prompt, update-node-params or update-node"))
+    return [{"step": "changes", "status": status, "detail": text} for status, text in lines]
 
 
 # ===========================================================================
@@ -1772,8 +2106,95 @@ def _check_consent(agent_id, graph_id, node_id, expected, saved_node):
             code="validation_error",
             extra={"agentId": agent_id, "graphId": graph_id, "nodeId": node_id,
                    "expectedConsent": expected, "savedConsent": saved},
-            next_step=f"Review the saved draft and correct the setting with beam agent-builder "
-                      f"update-node-consent {agent_id} {node_id} {str(expected).lower()}. Verify before continuing.")
+            next_step=f"Review the saved draft and correct the setting with beam agent-builder update-node-consent {agent_id} {node_id} true. Verify before continuing." if expected else
+                      f"The step still asks a person first. Look at it with beam agent-builder get-node {agent_id} {node_id} --full, and ask the user if that has to go off.")
+
+
+def _save_step(api, agent_id, graph_id, node, asks=None):
+    """Save one step and read it back. asks: whether it has to ask a person first, None if nobody said.
+
+    For a tool that is new on the step Beam doesn't take the approval from what is sent. It does for the tool the step
+    has, so the approval is saved after it, on the step as Beam has it then. Returns Beam's answer and the saved step.
+    Until the approval is known to be saved it stays in _DONE, so that any error after this names it. toolSaved: None
+    until the step is read back, because an approval is only right on the tool it is meant for."""
+    expected = (node.get("toolConfiguration") or {}).get("toolFunctionName")
+    path, wanted = f"/agent-graphs/{agent_id}/nodes/{node['id']}", _DONE["approvals"]
+
+    def save(one, before):
+        """before: whether the step asks, if this change is surely not made. None for the first change, which has the tool."""
+        if isinstance(asks, bool):
+            wanted[node["id"]] = {"nodeId": node["id"], "step": _objective(node), "expectedTool": expected, "toolSaved": None if before is None else True,
+                                  "expectedConsent": asks, "savedConsent": None}
+        try:
+            return api.patch_with_body("/agent-graphs/update-node", {"agentId": agent_id, "graphId": graph_id, "node": one})
+        except BeamError as exc:
+            if isinstance(asks, bool) and exc.extra.get("outcome") != "unknown":
+                if before is None:
+                    del wanted[node["id"]]
+                else:
+                    wanted[node["id"]]["savedConsent"] = before
+            raise
+
+    def read():
+        now = api.get(path)
+        if isinstance(asks, bool):
+            wanted[node["id"]].update(savedConsent=_asks(now), toolSaved=not expected or _tool(now) == expected or _is_copy_of(api, expected, now))
+            if _asks(now) is asks:
+                del wanted[node["id"]]
+        return now
+
+    data = save(node, None)
+    now = read()
+    if not isinstance(asks, bool) or _asks(now) is asks or not _tool(now):
+        return data, now
+    if not wanted[node["id"]]["toolSaved"]:
+        _check_tool(api, agent_id, graph_id, node["id"], expected, now)
+    # Beam sets the account of a new tool after its answer, so one that isn't there yet is left out, not cleared.
+    tool = {k: v for k, v in now["toolConfiguration"].items() if k != "integrationProviderId" or v}
+    rules = {p.get("paramName"): p["linkedOutputParamRulesData"] for p in node["toolConfiguration"].get("inputParams") or [] if p.get("linkedOutputParamRulesData")}
+    data = save({**{k: v for k, v in now.items() if k != "agentGraph"}, "toolConfiguration": {**tool, "requiresConsent": asks, "inputParams": [
+        {**p, **({"linkedOutputParamRulesData": rules[p["paramName"]]} if p.get("paramName") in rules else {})} for p in tool.get("inputParams") or []]}}, _asks(now))
+    return data, read()
+
+
+def _check_approval_said(steps, field):
+    """An approval that nobody wrote down goes only as far as this command. If it stopped after the new tool and before
+    the approval, the same command again would find a step that doesn't ask, and go on without it."""
+    if steps:
+        raise BeamError(f"{_quoted(steps)}: a person is asked first now, and the tool is new on the step. Beam doesn't take the approval over to it. Nothing was changed.", code="validation_error",
+                        next_step=f"Ask the user if each of these steps still has to ask a person first, and set {field} to true or false on it.",
+                        extra={"setRequiresConsentOn": [step["key"] for step in steps]} if all("key" in step for step in steps) else None)
+
+
+_PROMPT_ONLY = ("custom_gpt_tool", "gpt_tool")
+
+
+def _is_prompt_only(api, name):
+    try:
+        found = (api.get("/tool/active-tools", params={"type": "custom_integration_tool", "searchKeyword": name}) or {}).get("tools") or []
+    except BeamError:
+        return False
+    return any(t.get("toolFunctionName") == name and t.get("type") in _PROMPT_ONLY for t in found)
+
+
+def _is_copy_of(api, asked, saved_node):
+    """Beam saves a prompt-only tool as a copy with a name of its own. An integration keeps its name.
+
+    The saved tool has to be known as prompt-only too, and has no account. If not, it can be the one from before the change."""
+    tool = saved_node.get("toolConfiguration") or {}
+    name, kind = _tool(saved_node), (tool.get("originalTool") or {}).get("type")
+    if not name or tool.get("integrationProviderId") or tool.get("testIntegrationProviderId"):
+        return False
+    return (kind in _PROMPT_ONLY if kind else _is_prompt_only(api, name)) and _is_prompt_only(api, asked)
+
+
+def _check_tool(api, agent_id, graph_id, node_id, expected, saved_node):
+    """Beam can answer that it saved a tool while the step still has another one, which would then run."""
+    if _tool(saved_node) != expected and not _is_copy_of(api, expected, saved_node):
+        raise BeamError(
+            f"Step {_objective(saved_node) or node_id!r} should have the tool {expected}, but Beam has {_tool(saved_node) or 'no tool'} on it. Stop before testing or publishing.",
+            code="validation_error", extra={"agentId": agent_id, "graphId": graph_id, "nodeId": node_id, "expectedTool": expected, "savedTool": _tool(saved_node)},
+            next_step=f"Look at the step with beam agent-builder get-node {agent_id} {node_id}. Attach the tool with beam agent-builder attach-tool.")
 
 
 def _objective(node):
@@ -1789,72 +2210,151 @@ def _asks(node):
 
 
 def _reused_approvals(integrations, spec, payload):
-    """The steps that have no integration in the spec, and that the update reuses with their approval."""
+    """The steps that have no integration in the spec, and that ask a person first."""
     attached = {i.get("node_key") for i in integrations}
     return {n["key"]: built for n, built in zip(spec["nodes"], payload["nodes"]) if n["key"] not in attached and _asks(built)}
 
 
-def _check_one_step_each(keys, spec, payload):
+def _check_one_step_each(keys, spec, payload, text=_objective):
     """After the update, a step is found again by its objective, so a second step with the same one could be taken for it."""
-    objectives = [_objective(built) for built in payload["nodes"]]
-    for node, objective in zip(spec["nodes"], objectives):
+    objectives = [text(built) for built in payload["nodes"]]
+    for node, objective in sorted(zip(spec["nodes"], objectives), key=lambda pair: pair[0]["key"]):
         if node["key"] in keys and objectives.count(objective) > 1:
             raise BeamError(f"Step {node['key']!r} has the same objective as another step: {objective!r}. Nothing was changed.",
                             code="validation_error", next_step="Give each step its own objective. A step that exists already keeps "
                                                                "the one it has in Beam, so change it there or rename the step in the spec.")
 
 
-def _keep_approvals(integrations, spec, existing, reused):
-    """An update that leaves requires_consent out keeps the approval its step has now.
+def _integrations(spec):
+    """The integrations of a spec. One without requires_consent takes it from its step."""
+    steps = {n["key"]: n for n in spec["nodes"]}
+    integrations = spec.get("integrations") or []
+    for integ in integrations:
+        node = steps.get(integ.get("node_key"), {})
+        if "requires_consent" in node:
+            integ.setdefault("requires_consent", node["requires_consent"])
+    return integrations
 
-    The update rewrites the graph under new node ids, so a step is recognised by its objective or, when
-    that was reworded, by its tool. Each existing step counts for one step of the spec. Returns what was
-    kept, what the spec turns off and what has no step in the spec any more, by objective.
+
+def _one_each(fits):
+    """Whether everyone can have one to themselves. fits: for each, the ones that fit."""
+    owner = {}
+
+    def place(index, tried):
+        for other in fits[index]:
+            if other not in tried:
+                tried.add(other)
+                if other not in owner or place(owner[other], tried):
+                    owner[other] = index
+                    return True
+        return False
+
+    return all(place(index, set()) for index in range(len(fits)))
+
+
+def _keep_approvals(integrations, spec, existing, payload):
+    """An update that leaves requires_consent out keeps the approval its step has now, or stops.
+
+    The same objective and tool together make it the same step. Only one of the two, or an existing step that the
+    update reuses, is a hint: another step can have taken it over. Hints decide only when they leave no step that
+    asks without an owner and no changed step unexplained. Otherwise only the user knows, so this stops before
+    anything is written. Returns what was kept, what the spec turns off and what the spec no longer has.
     """
-    left = [n for n in (existing.get("graph") or {}).get("nodes") or [] if n.get("toolConfiguration")]
-    names = [_objective(n) for n in left]
-    unclear = []
-
-    def take(objective, tool):
-        same = [n for n in left if _objective(n) == objective]
-        taken = [n for n in same if _tool(n) == tool] or same
-        if len(taken) == 1:
-            left[:] = [n for n in left if n is not taken[0]]
-        elif taken:
-            unclear.append(taken)  # which one it was is settled last, so that a reworded step still finds its own
-        return same
-
-    for built in reused.values():
-        take(_objective(built), _tool(built))
-    objectives = {n["key"]: _objective(n) for n in spec["nodes"]}
-    found = [(i, objectives[i["node_key"]], i.get("tool_function_name")) for i in integrations if i.get("node_key") in objectives]
-    found = [(i, objective, tool, take(objective, tool)) for i, objective, tool in found]
-    kept, turned_off = [], []
-    for integ, objective, tool, same in found:
-        if not any(_asks(n) for n in same or [n for n in left if _tool(n) == tool]):
+    old = [n for n in (existing.get("graph") or {}).get("nodes") or [] if n.get("toolConfiguration")]
+    attached = {i.get("node_key"): i for i in integrations}
+    kept, turned_off, new = [], [], []
+    for node, built in zip(spec["nodes"], payload["nodes"]):
+        says = attached.get(node["key"], node)
+        custom = not node.get("is_entry") and (node.get("node_type") or "executionNode") == built.get("nodeType") == "executionNode" and built.get("toolConfiguration")
+        if node["key"] not in attached and not custom:
+            if built.get("toolConfiguration"):  # goes on as it is
+                old = [n for n in old if n.get("id") != built.get("id")]
+                if _asks(built) and not node.get("is_entry"):
+                    (turned_off if says.get("requires_consent") is False else kept).append(node)
             continue
-        if "requires_consent" not in integ:
-            integ["requires_consent"] = True
-            kept.append(objective)
-        elif not integ["requires_consent"]:
-            turned_off.append(objective)
-    # Which of several steps with one tool was reworded is not known, so all of them are named.
-    reworded = [tool for _, _, tool, same in found if not same]
-    for several in unclear:
-        taken = min(several, key=lambda n: (_tool(n) in reworded, not _asks(n)))
-        left = [n for n in left if n is not taken]
-    gone = [n for n in left if _asks(n)]
-    gone = [n for n in gone if reworded.count(_tool(n)) < sum(_tool(n) == _tool(other) for other in gone)]
-    return {"kept": kept, "turnedOff": turned_off,
-            "gone": [_objective(n) + (f" ({_tool(n)})" if names.count(_objective(n)) > 1 else "") for n in gone]}
+        tool = says.get("tool_function_name") if says is not node else _tool_function_name(node.get("tool_name") or node.get("name") or "")
+        new.append({"node": node, "built": built, "says": says, "tool": tool})
+
+    def settle(step, asks):
+        says = step["says"]
+        if asks and says.get("requires_consent") is False:
+            turned_off.append(step["node"])
+        elif asks and "requires_consent" not in says:
+            says["requires_consent"] = True
+            kept.append(step["node"])
+        elif not asks and says is step["node"] and "requires_consent" not in says:
+            step["built"]["toolConfiguration"]["requiresConsent"] = False
+
+    for text in (lambda n: n.get("objective") or "", _objective):
+        for step in list(new):
+            same = [n for n in old if text(n) == text(step["node"]) and _tool(n) == step["tool"]]
+            if same and len({_asks(n) for n in same}) == 1:
+                settle(step, _asks(same[0]))
+                new.remove(step)
+                old = [n for n in old if n is not same[0]]
+
+    asking, silent = [n for n in old if _asks(n)], [n for n in old if not _asks(n)]
+    if asking:
+        def hints(step, nodes):
+            return [i for i, n in enumerate(nodes) if _tool(n) == step["tool"] or n.get("id") == step["built"].get("id")
+                    or (_objective(n) and _objective(n) == _objective(step["node"]))]
+        for step in new:
+            step["asking"], step["silent"] = hints(step, asking), hints(step, silent)
+        unsaid = [step for step in new if "requires_consent" not in step["says"]]
+        quiet = [step for step in unsaid if not step["asking"]]
+        owners = [[i for i, step in enumerate(new) if place in step["asking"] and step["says"].get("requires_consent") is not False] for place in range(len(asking))]
+        clear = not any(step["asking"] and step["silent"] for step in unsaid) and _one_each([step["asking"] for step in unsaid if step["asking"]])
+        if quiet:  # one of these could be a step that asks, unless each step that asks and each of these has its own
+            clear = clear and _one_each(owners) and _one_each([step["silent"] for step in quiet])
+        if unsaid and not clear:
+            raise BeamError(
+                f"These steps ask a person first now: {_quoted(asking)}. In the spec, these steps are new or changed: {_quoted(s['node'] for s in new)}. "
+                "It isn't clear which of them is the same step, so nothing was changed.", code="validation_error",
+                next_step=f"Ask the user which steps have to ask a person first. Then set requires_consent to true or false on: {_quoted(s['node'] for s in unsaid)}",
+                extra={"asksNow": [_objective(n) for n in asking], "setRequiresConsentOn": [s["node"]["key"] for s in unsaid]})
+        for step in new:
+            settle(step, bool(step["asking"]) and not step["silent"])
+        found = [[i for i, step in enumerate(new) if place in step["asking"] and (step["says"].get("requires_consent") is True or step["node"] in turned_off)]
+                 for place in range(len(asking))]
+        gone = [n for n, fits in zip(asking, found) if not fits] if _one_each([f for f in found if f]) else asking
+    else:
+        for step in new:
+            settle(step, False)
+        gone = []
+    # A new approval can look like an old one that moved. With all that will ask in the list, one that is gone can be missed there.
+    if any(_asks(n) for n in (existing.get("graph") or {}).get("nodes") or []):
+        said = [node for node in spec["nodes"] if attached.get(node["key"], node).get("requires_consent") is True and node not in kept]
+    else:
+        said = []
+    return {"kept": kept, "said": said, "turnedOff": turned_off, "gone": gone}
 
 
-def _saved_approval(api, agent_id, node_id):
-    node = api.get(f"/agent-graphs/{agent_id}/nodes/{node_id}")
-    return (node.get("toolConfiguration") or {}).get("requiresConsent") is True
+def _quoted(nodes):
+    """Objectives in a list. An objective can have any punctuation in it."""
+    return ", ".join(json.dumps(_objective(n), ensure_ascii=False) for n in nodes)
 
 
-def do_verify(api, agent_id, node_list=None, *, consent=None, graph_id=None):
+def _write_approvals(spec, integrations, payload):
+    """Put what is known about approvals in the update itself, so that no saved draft lacks one.
+
+    The step has its old tool until the new one is attached. An approval that is off for the new one stays on until then."""
+    attached = {i.get("node_key"): i for i in integrations}
+    for node, built in zip(spec["nodes"], payload["nodes"]):
+        says = attached.get(node["key"], node)
+        other_tool = says is not node and says.get("tool_function_name") != _tool(built)
+        if built.get("toolConfiguration") and "requires_consent" in says and not (_asks(built) and other_tool):
+            built["toolConfiguration"]["requiresConsent"] = says["requires_consent"]
+
+
+def _approval_steps(approvals):
+    return [{"step": "approvals", "status": status, "detail": f"{text}: {_quoted(approvals[name])}"} for name, status, text in (
+        ("kept", "ok", "Still ask a person first"),
+        ("said", "ok", "The spec says requires_consent true. Ask a person first"),
+        ("turnedOff", "warning", "The spec says requires_consent false. No longer ask a person first"),
+        ("gone", "warning", "These steps asked a person first and are not in the spec")) if approvals[name]]
+
+
+def do_verify(api, agent_id, node_list=None, *, consent=None, tools=None, graph_id=None):
     """Verify every input param across the graph is wired: linked params have a
     source, and static params have a non-empty value.
 
@@ -1865,25 +2365,28 @@ def do_verify(api, agent_id, node_list=None, *, consent=None, graph_id=None):
         node_list = api.get(f"/agent-graphs/{agent_id}/nodes/lite").get("nodes", []) or []
     details = _parallel(
         lambda n: api.get(f'/agent-graphs/{agent_id}/nodes/{n["id"]}'), node_list)
-    if consent:
-        # Reuse the post-relink reads so a later patch cannot silently undo approval.
-        saved = {node["id"]: node for node in details}
-        for node_id, expected in consent.items():
-            _check_consent(agent_id, graph_id, node_id, expected, saved.get(node_id, {}))
+    # Reuse the post-relink reads so a later patch cannot silently undo a tool or an approval.
+    saved = {node["id"]: node for node in details if node.get("id")}
+    for node_id, expected in (tools or {}).items():
+        _check_tool(api, agent_id, graph_id, node_id, expected, saved.get(node_id, {}))
+    for node_id, expected in (consent or {}).items():
+        _check_consent(agent_id, graph_id, node_id, expected, saved.get(node_id, {}))
     all_ok = True
     links = []
+    outputs = {op.get("id") for detail in details for op in (detail.get("toolConfiguration") or {}).get("outputParams") or []}
     for detail in details:
         tc = detail.get("toolConfiguration") or {}
         for ip in tc.get("inputParams", []) or []:
             ft = ip.get("fillType")
             if ft == "linked":
                 link_id = ip.get("linkParamOutputId")
-                ok = bool(link_id)
+                ok = bool(link_id) and link_id in outputs
                 links.append({
                     "status": "OK" if ok else "BROKEN", "fillType": "linked",
                     "nodeName": detail.get("objective", "?"),
                     "paramName": ip.get("paramName"),
-                    "detail": link_id or "linked param has no source (linkParamOutputId is null)",
+                    "detail": link_id if ok else f"linked param leads to {link_id}, and no step of this graph has that output" if link_id
+                    else "linked param has no source (linkParamOutputId is null)",
                 })
             elif ft == "static":
                 val = ip.get("staticValue")
@@ -2066,7 +2569,7 @@ def _docs_url(ref):
         url = urllib.parse.urlsplit(urllib.parse.urljoin(DOCS_BASE_URL + "/", ref.strip()))
     except ValueError:
         return None
-    if url[:2] != base[:2] or not (base.scheme == "https" or _is_loopback_url(DOCS_BASE_URL)):
+    if url[:2] != base[:2] or not (base.scheme == "https" or (base.scheme == "http" and _is_loopback_url(DOCS_BASE_URL))):
         return None
     return urllib.parse.urlunsplit(url[:3] + ("", ""))
 
@@ -2187,7 +2690,7 @@ def cmd_search_tools(api, args):
         # keeping every real beam_tool - including Beam-native tools like web
         # search that carry no integrationProvider. Filtering on the provider
         # instead would wrongly hide those real tools.
-        if args.managed_only and t.get("type") in ("custom_gpt_tool", "gpt_tool"):
+        if args.managed_only and t.get("type") in _PROMPT_ONLY:
             continue
         # Only the fields the agent needs to pick and configure a tool. The
         # tool's own preferredModel / iconSrc are intentionally omitted - the
@@ -2266,7 +2769,7 @@ def _node_summary(detail):
         ],
         "childEdges": [
             {"id": e.get("id"), "target": e.get("targetAgentGraphNodeId"),
-             "condition": e.get("condition", "")}
+             "condition": e.get("condition", ""), **({"conditionGroups": e["conditionGroups"]} if e.get("conditionGroups") else {})}
             for e in detail.get("childEdges", []) or []
         ],
         "parentEdges": [
@@ -2329,22 +2832,38 @@ def cmd_readiness(api, args):
 # Commands - create / deploy
 # ===========================================================================
 
+def _whole_graph(api, agent_id):
+    """The agent's draft. An update sends all steps back, so an answer without them must not count as an agent without steps."""
+    data = api.get(f"/agent-graphs/{agent_id}")
+    graph = data.get("graph") if isinstance(data, dict) else None
+    nodes = graph.get("nodes") if isinstance(graph, dict) else None
+    if not isinstance(nodes, list) or any(not isinstance(n, dict) or not n.get("id") for n in nodes):
+        raise BeamError("Beam's answer doesn't have the steps of this agent. Nothing was changed.", code="api_error",
+                        next_step=f"Check the agent with beam agent-builder get-graph {agent_id}")
+    return data
+
+
 def cmd_create(api, args):
     spec = _read_json_file(args.spec_file, "Spec file")
     _validate_spec(spec)
     _prepare_models(api, spec)
     if args.agent_id:
-        existing = api.get(f"/agent-graphs/{args.agent_id}")
-        payload = build_payload_update(spec, existing)
+        existing = _whole_graph(api, args.agent_id)
+        payload = build_payload_update(spec, existing, integrations=_integrations(spec))
+        integrations = _integrations(spec)
+        steps = _approval_steps(_keep_approvals(integrations, spec, existing, payload))
+        _write_approvals(spec, integrations, payload)
+        steps += _update_changes(spec, integrations, existing, payload)
     else:
         payload = build_payload(spec)
+        steps = []
     if args.dry_run and getattr(args, "summary", False):
         return {"dryRun": True, "summary": True, "nodeCount": len(payload["nodes"]),
-                "nodes": _payload_summary(payload)}
+                "nodes": _payload_summary(payload), "steps": steps}
     if args.dry_run:
-        return {"dryRun": True, "nodeCount": len(payload["nodes"]), "payload": payload}
+        return {"dryRun": True, "nodeCount": len(payload["nodes"]), "payload": payload, "steps": steps}
     if args.agent_id:
-        result = api.put(f"/agent-graphs/{args.agent_id}", payload)
+        result = _send_graph(api, args, payload, existing["graph"]["nodes"], steps=steps)
     else:
         result = api.post("/agent-graphs/complete", payload)
     return {
@@ -2352,6 +2871,7 @@ def cmd_create(api, args):
         "agentName": result.get("agentName"),
         "draftGraphId": result.get("draftGraphId"),
         "activeGraphId": result.get("activeGraphId"),
+        "steps": steps,
         "note": "Saved as a DRAFT. Not live until published.",
     }
 
@@ -2361,7 +2881,7 @@ def cmd_deploy(api, args):
     spec = _read_json_file(args.spec_file, "Spec file")
     _validate_spec(spec)
     _prepare_models(api, spec)
-    integrations = spec.get("integrations", []) or []
+    integrations = _integrations(spec)
     # Output-param names each integration declares - lets a downstream node
     # `link` to an integration output (resolved by the relink step post-attach).
     integ_outputs = {
@@ -2372,33 +2892,42 @@ def cmd_deploy(api, args):
     spec_no_integ = {k: v for k, v in spec.items() if k != "integrations"}
     spec_no_integ["integrations"] = []
     steps = []
-    reused = {}
 
     def progress(msg):
         print(f"[beam.deploy] {msg}", file=sys.stderr)
 
+    def tool_step(integ, sources):
+        """The step with its tool. sources: by key, the steps whose outputs it can use."""
+        step, built = next((sn, built) for sn, built in zip(spec["nodes"], payload["nodes"]) if sn["key"] == integ["node_key"])
+        tool = _integration_tool(integ, step)
+        for ip, p in zip(integ.get("input_params") or [], tool.get("inputParams") or []):
+            if (ip.get("fillType") or ip.get("fill_type")) == "linked" and ip.get("linked_from_key"):
+                for op in ((sources.get(ip["linked_from_key"]) or {}).get("toolConfiguration") or {}).get("outputParams", []) or []:
+                    if op.get("paramName") == ip.get("linked_from_param"):
+                        p["linkParamOutputId"] = op["id"]
+                        break
+        return {"objective": step["objective"], **_with_tool(built, tool, step.get("evaluation_criteria"))}
+
     # Step 1 - create or update --------------------------------------------
     if args.agent_id:
-        existing = api.get(f"/agent-graphs/{args.agent_id}")
-        payload = build_payload_update(spec_no_integ, existing, integ_outputs)
-        reused = _reused_approvals(integrations, spec, payload)
-        approvals = _keep_approvals(integrations, spec, existing, reused)
-        # A parallel loop can't hold a step that asks, also when the spec leaves out that it does.
-        _validate_spec({**spec, "integrations": integrations + [{"node_key": key, "requires_consent": True} for key in reused]})
-        if approvals["kept"]:
-            steps.append({"step": "approvals", "status": "ok",
-                          "detail": "Still ask a person first: " + "; ".join(approvals["kept"])})
-        if approvals["turnedOff"]:
-            steps.append({"step": "approvals", "status": "warning",
-                          "detail": "The spec says requires_consent false. No longer ask a person first: "
-                                    + "; ".join(approvals["turnedOff"])})
-        if approvals["gone"]:
-            steps.append({"step": "approvals", "status": "warning",
-                          "detail": "These steps ask a person first and are not in the spec: " + "; ".join(approvals["gone"])
-                                    + ". If one of them is now another step, set requires_consent true on it."})
+        existing = _whole_graph(api, args.agent_id)
+        payload = build_payload_update(spec_no_integ, existing, integ_outputs, integrations)
+        approvals, tools = _keep_approvals(integrations, spec, existing, payload), {i.get("node_key"): i.get("tool_function_name") for i in integrations}
+        _check_approval_said([sn for sn, built in zip(spec["nodes"], payload["nodes"]) if sn in approvals["kept"] and tools.get(sn["key"], _tool(built)) != _tool(built)], "requires_consent")
+        steps += _approval_steps(approvals)
+        _write_approvals(spec, integrations, payload)
+        steps += _update_changes(spec, integrations, existing, payload)
     else:
         payload = build_payload(spec_no_integ, integ_outputs)
+    reused = _reused_approvals(integrations, spec, payload)
+    # A parallel loop can't hold a step that asks, also when the spec leaves out that it does.
+    _validate_spec({**spec, "integrations": integrations}, also_ask=reused)
+    # With an integration, the values that go from step to step are linked again after its tool is on.
+    linked = [(n["key"], ip.get("linked_node")) for n in spec["nodes"] for ip in n.get("input_params") or [] if ip.get("fill_type") == "linked"]
+    linked += [(i.get("node_key"), ip.get("linked_from_key")) for i in integrations for ip in i.get("input_params") or [] if ip.get("linked_from_key")]
     _check_one_step_each({i.get("node_key") for i in integrations} | set(reused), spec, payload)
+    if integrations:
+        _check_one_step_each({key for pair in linked for key in pair}, spec, payload, text=lambda n: n.get("objective") or "")
 
     if args.dry_run and getattr(args, "summary", False):
         return {"dryRun": True, "summary": True,
@@ -2412,32 +2941,36 @@ def cmd_deploy(api, args):
         return {"dryRun": True, "nodeCount": len(payload["nodes"]),
                 "integrationCount": len(integrations), "payload": payload,
                 "integrationsToAttach": integrations, "steps": steps,
-                "note": ("'payload' is POSTed to create the agent. Integration "
+                "note": (f"'payload' is {'PUT to update' if args.agent_id else 'POSTed to create'} the agent. Integration "
                          "tool configs are NOT inside it by design - after "
-                         "creation each 'integrationsToAttach' entry is PATCHed "
+                         f"the {'update' if args.agent_id else 'creation'} each 'integrationsToAttach' entry is PATCHed "
                          "onto its node_key and links are re-resolved.")}
 
     if args.agent_id:
-        result = api.put(f"/agent-graphs/{args.agent_id}", payload)
+        by_key = {sn["key"]: built for sn, built in zip(spec["nodes"], payload["nodes"])}
+        after = {i["node_key"]: tool_step(i, by_key) for i in integrations}
+        result = _send_graph(api, args, payload, existing["graph"]["nodes"], [{**built, **after.get(key, {})} for key, built in by_key.items()], steps)
     else:
         result = api.post("/agent-graphs/complete", payload)
     agent_id = result.get("agentId")
     graph_id = result.get("draftGraphId")
     if not agent_id or not graph_id:
-        raise BeamError(f"Create/update did not return agentId/draftGraphId. Response: {result}")
+        raise BeamError(f"Beam's answer to the {'update' if args.agent_id else 'new agent'} has no agentId or draftGraphId, so the rest was not done. Answer: {json.dumps(result)[:300]}",
+                        code="network_error", extra={"outcome": "unknown"})
     verb = "Updated" if args.agent_id else "Created"
     progress(f"{verb} agent {agent_id} ({len(payload['nodes'])} nodes), draft graph {graph_id}")
     steps.append({"step": "create_or_update", "status": "ok",
                   "detail": f"{verb} agent with {len(payload['nodes'])} nodes."})
 
     def map_nodes(node_list):
-        # By the objective that was sent. A reused step can keep another one than the spec has.
+        # By the objective that was sent. A reused step can keep another one than the spec has. Two can differ
+        # in a space only, so the exact text goes first.
         ids = {}
-        for sn, built in zip(spec["nodes"], payload["nodes"]):
-            for nn in node_list:
-                if _objective(nn) == _objective(built):
-                    ids[sn["key"]] = nn["id"]
-                    break
+        for text in (lambda n: n.get("objective") or "", _objective):
+            for sn, built in zip(spec["nodes"], payload["nodes"]):
+                found = next((nn["id"] for nn in node_list if nn["id"] not in ids.values() and text(nn) == text(built)), None)
+                if sn["key"] not in ids and found:
+                    ids[sn["key"]] = found
         return ids
 
     def approvals_to_verify(ids):
@@ -2456,10 +2989,9 @@ def cmd_deploy(api, args):
                       "detail": "All links OK" if all_ok else "Some linked params are broken."})
         published = False
         if args.publish:
-            readiness = _require_publish_ready(api, agent_id, graph_id)
+            readiness, _ = _publish(api, agent_id, graph_id)
             steps.append({"step": "readiness", "status": "ok",
                           "detail": readiness["summary"]})
-            api.patch(f"/agent-graphs/{graph_id}/publish")
             published = True
             steps.append({"step": "publish", "status": "ok", "detail": f"Published {graph_id}"})
             progress("Published.")
@@ -2472,6 +3004,10 @@ def cmd_deploy(api, args):
                   "detail": f"Mapped {len(key_to_id)} node keys to IDs."})
     progress(f"Mapped {len(key_to_id)} nodes.")
 
+    lost = [i["node_key"] for i in integrations if i["node_key"] not in key_to_id]
+    if lost:
+        raise BeamError(f"The draft was saved, but these steps could not be found in it: {lost}. No tool was attached and nothing was published.",
+                        extra={"agentId": agent_id, "graphId": graph_id})
     consent = approvals_to_verify(key_to_id)
 
     # Step 3 - attach integration tools (parallel) -------------------------
@@ -2491,50 +3027,8 @@ def cmd_deploy(api, args):
 
     def attach(integ):
         node_key = integ["node_key"]
-        node_id = key_to_id.get(node_key)
-        if not node_id:
-            return {"step": "attach_tool", "status": "warning",
-                    "detail": f"node_key '{node_key}' not in graph, skipped."}
-        clean_params = []
-        for ip in integ.get("input_params", []) or []:
-            p = _clean_integration_param(ip)
-            ft = ip.get("fillType") or ip.get("fill_type")
-            if ft == "linked" and ip.get("linked_from_key"):
-                sid = key_to_id.get(ip["linked_from_key"])
-                src = source_details.get(sid) if sid else None
-                if src:
-                    for op in (src.get("toolConfiguration") or {}).get("outputParams", []) or []:
-                        if op.get("paramName") == ip.get("linked_from_param"):
-                            p["linkParamOutputId"] = op["id"]
-                            break
-            clean_params.append(p)
-        objective = next((sn["objective"] for sn in spec["nodes"]
-                          if sn["key"] == node_key), "")
-        node_model = next(((sn.get("model") or default_node_model()) for sn in spec["nodes"]
-                           if sn["key"] == node_key), default_node_model())
-        node_payload = {
-            "id": node_id, "objective": objective,
-            "isAttachmentDataPulledIn": True, "evaluationCriteria": [],
-            "toolConfiguration": {
-                "toolFunctionName": integ["tool_function_name"],
-                "toolName": integ["tool_name"],
-                "shortDescription": integ.get("description", ""),
-                "description": integ.get("description", ""),
-                "iconSrc": integ.get("icon_src"),
-                # The integration's model is optional. Preserve the model
-                # chosen on the graph node instead of overwriting it with null.
-                "preferredModel": integ.get("preferred_model") or node_model,
-                "requiresConsent": integ.get("requires_consent", False),
-                "isMemoryTool": False, "isBackgroundTool": False,
-                "isBatchExecutionEnabled": False,
-                "inputParams": clean_params,
-                "outputParams": integ.get("output_params", []) or [],
-            },
-        }
-        api.patch_body = None
-        _http("PATCH", api.base + "/agent-graphs/update-node",
-              api._headers_for("/agent-graphs/update-node"),
-              body={"agentId": agent_id, "graphId": graph_id, "node": node_payload})
+        node_payload = {"id": key_to_id[node_key], **tool_step(integ, {key: source_details.get(sid) for key, sid in key_to_id.items()})}
+        _save_step(api, agent_id, graph_id, node_payload, integ.get("requires_consent"))
         return {"step": "attach_tool", "status": "ok",
                 "detail": f"Attached {integ['tool_function_name']} to '{node_key}'."}
 
@@ -2577,7 +3071,7 @@ def cmd_deploy(api, args):
         updated_params = []
         for ip in tc.get("inputParams", []) or []:
             spec_ip = next((s for s in sn.get("input_params", []) or []
-                            if s["name"] == ip.get("paramName")), None)
+                            if _param_name(s) == ip.get("paramName")), None)
             if spec_ip and spec_ip.get("fill_type") == "linked" and spec_ip.get("linked_node"):
                 src = detail_cache.get(key_to_id.get(spec_ip["linked_node"]))
                 if src:
@@ -2609,7 +3103,8 @@ def cmd_deploy(api, args):
 
     # Step 5 - verify (reuse the node list fetched in step 2) --------------
     all_ok, links = do_verify(api, agent_id, nodes_data.get("nodes", []) or [],
-                              consent=consent, graph_id=graph_id)
+                              consent=consent, graph_id=graph_id,
+                              tools={key_to_id[i["node_key"]]: i["tool_function_name"] for i in integrations})
     if consent:
         steps.append({"step": "verify_consent", "status": "ok",
                       "detail": f"Verified {len(consent)} saved approval setting(s)."})
@@ -2621,10 +3116,9 @@ def cmd_deploy(api, args):
     # Step 6 - publish -----------------------------------------------------
     published = False
     if args.publish:
-        readiness = _require_publish_ready(api, agent_id, graph_id)
+        readiness, _ = _publish(api, agent_id, graph_id)
         steps.append({"step": "readiness", "status": "ok",
                       "detail": readiness["summary"]})
-        api.patch(f"/agent-graphs/{graph_id}/publish")
         published = True
         steps.append({"step": "publish", "status": "ok", "detail": f"Published {graph_id}"})
         progress("Published.")
@@ -2645,42 +3139,195 @@ def _deploy_result(agent_id, graph_id, published, verified, steps):
 # Commands - graph mutation
 # ===========================================================================
 
+def _check_is_draft(api, agent_id, graph_id=None, node_id=None, edge_id=None):
+    """Refuse an id that belongs to the live version. If that can't be read, Beam itself has to decide."""
+    try:
+        live, draft = _agent_graph_ids(api, agent_id)
+        if not live or live == draft:
+            return
+        wrong = graph_id == live
+        if not wrong and (node_id or edge_id):
+            def ids(graph):
+                nodes = (_load_graph(api, agent_id, graph) or {}).get("nodes") or []
+                return {n["id"] for n in nodes} if node_id else {e.get("id") for n in nodes for e in (n.get("childEdges") or []) + (n.get("parentEdges") or [])}
+            wrong = (node_id or edge_id) in ids(live) - ids(draft)
+    except BeamError:
+        return
+    if wrong:
+        raise BeamError(f"{graph_id if graph_id == live else node_id or edge_id} belongs to the live version of the agent. Edits go to the draft. Nothing was changed.",
+                        code="validation_error", extra={"liveGraphId": live, "draftGraphId": draft},
+                        next_step=f"Take the ids of the draft from beam agent-builder get-nodes {agent_id}")
+
+
+# Beam's bookkeeping, which is another one in each version. parentEdges repeats the childEdges of the step before.
+_BOOKKEEPING = {"createdAt", "updatedAt", "xCoordinate", "yCoordinate", "isEdited", "agentGraph", "agentGraphId", "parentEdges"}
+# What gets a new id in each version, and the field that says what it is. Any other id, such as an account's, is compared.
+_OWN_IDS = {"inputParams": "paramName", "outputParams": "paramName", "childEdges": "targetAgentGraphNodeId", "toolConfiguration": "toolFunctionName",
+            "agentGraphNodeTools": "toolFunctionName", "agentGraphNodeMcpIntegrations": "integrationId", "tools": "toolId"}
+# Lists whose order says nothing. Every other one is compared in the order Beam returned it: of a step's routes, the first that fits is taken.
+_ANY_ORDER = {"inputParams", "outputParams", "agentGraphNodeTools", "agentGraphNodeMcpIntegrations", "tools"}
+_FIELD_NAMES = {"childEdges": "routes", "agentGraphNodeMcpIntegrations": "MCP tools", "agentGraphNodeTools": "tools", "toolFunctionName": "tool",
+                "integrationProviderId": "account", "inputParams": "inputs", "outputParams": "outputs"}
+
+
+def _as_text(value):
+    return json.dumps(value, sort_keys=True)
+
+
+def _comparable(nodes):
+    """Each step under its name, with all its fields. Ids differ between versions, so a link has the name of what it leads to."""
+    steps, names, count = {}, {}, {}
+    for node in nodes:
+        name = _objective(node) or str(node.get("nodeType") or "step")
+        count[name] = count.get(name, 0) + 1
+        steps[name if count[name] == 1 else f"{name} #{count[name]}"] = node
+    for name, node in steps.items():
+        names[node["id"]] = name
+        tool = node.get("toolConfiguration") or {}
+        if isinstance(tool.get("id"), str):
+            names.setdefault(tool["id"], name + "/tool")
+        for side in ("inputParams", "outputParams"):
+            for place, param in enumerate(tool.get(side) or []):
+                if isinstance(param.get("id"), str):
+                    same = [p for p in (tool.get(side) or [])[:place] if p.get("paramName") == param.get("paramName")]
+                    names.setdefault(param["id"], f"{name}/{side}/{param.get('paramName')}/{len(same)}")
+
+    def plain(value, key=""):
+        if isinstance(value, dict):
+            fields = {k: plain(v, k) for k, v in value.items() if k not in _BOOKKEEPING and not (k == "id" and value.get(_OWN_IDS.get(key)))}
+            return {k: v for k, v in fields.items() if v not in (None, "", [], {})}
+        if isinstance(value, list):
+            values = [plain(v, key) for v in value]
+            return sorted(values, key=_as_text) if key in _ANY_ORDER else values
+        return names.get(value, value) if isinstance(value, str) and (key.endswith(("Id", "Ids")) or _is_uuid(value)) else value
+
+    return {name: plain({k: v for k, v in node.items() if k != "id"}) for name, node in steps.items()}
+
+
+def _changes(live, nodes):
+    """How these steps differ from the live ones: each step that does, with every field that does. There is no list of
+    fields that count, so one that is new in Beam is named too. The one comparison for all previews and results."""
+    def different(was, now):
+        fields = []
+        for key in sorted({*was, *now}):
+            old, new = was.get(key), now.get(key)
+            if old == new:
+                continue
+            if key in ("toolConfiguration", "nodeConfigurations") and isinstance(old or {}, dict) and isinstance(new or {}, dict):
+                fields += different(old or {}, new or {})
+            elif key == "requiresConsent":
+                fields += [] if bool(old) == bool(new) else ["asks a person first now" if new else "no longer asks a person first"]
+            elif key == "childEdges" and sorted(old or [], key=_as_text) == sorted(new or [], key=_as_text):
+                fields.append("routes, now in this order: " + ", ".join(str(route.get("targetAgentGraphNodeId")) for route in new))
+            else:
+                fields.append(_FIELD_NAMES.get(key, key))
+        return fields
+
+    live, nodes = _comparable(live), _comparable(nodes)
+    said = [(name, "new" if name not in live else ", ".join(different(live[name], now))) for name, now in nodes.items()]
+    return [f"{name} ({what})" for name, what in said if what] + [f"{name} (removed)" for name in live if name not in nodes]
+
+
+def _draft_changes(api, agent_id, nodes=None):
+    """What differs from the live version in the draft, or in the steps it is about to get. None if that can't be read."""
+    try:
+        live, draft = _agent_graph_ids(api, agent_id)
+        live = (_load_graph(api, agent_id, live) or {}).get("nodes") or []
+        return _changes(live, nodes if nodes is not None else (_load_graph(api, agent_id, draft) or {}).get("nodes") or [])
+    except (BeamError, AttributeError, KeyError, TypeError):  # also an answer in another form than expected
+        return None
+
+
+def _publish(api, agent_id, graph_id):
+    """The one way to make a draft live. Returns the readiness report and what went live."""
+    readiness = _require_publish_ready(api, agent_id, graph_id)
+    changes = _draft_changes(api, agent_id)
+    api.patch(f"/agent-graphs/{graph_id}/publish")
+    return readiness, changes
+
+
+def _need_yes(given, expected, effect, extra=None):
+    if given != expected:
+        raise BeamError(f"{effect}. Nothing was changed.", code="confirmation_required", extra=extra,
+                        next_step="Show the user what will change and get an explicit yes. "
+                                  f"Then repeat the command with --confirm {expected}")
+
+
+def _triggers_at_stake(api, agent_id, nodes):
+    """The titles of the agent's triggers, which Beam deletes when the whole graph is sent. None if they can't be read."""
+    entry = next((n for n in nodes if n.get("isEntryNode")), None)
+    try:
+        data = api.t_get(f"/agent-trigger/{agent_id}", params={"agentGraphNodeId": entry["id"]} if entry else None)
+    except BeamError as exc:
+        return [] if exc.status == 404 else None
+    found = data if isinstance(data, list) else (data or {}).get("triggers", [data])
+    return [str(t.get("title") or t["id"]) for t in found if isinstance(t, dict) and t.get("id")]
+
+
+def _trigger_loss(titles):
+    if titles is None:
+        return "The agent's triggers could not be read, and Beam deletes a trigger when the whole graph is sent again, as this does"
+    return "This sends the whole graph again, and Beam then deletes the agent's trigger, which has to be made again after it: " + ", ".join(json.dumps(t, ensure_ascii=False) for t in titles)
+
+
+def _goes_live(changes, edited):
+    """edited: the changes include the ones of this command."""
+    if changes is None:
+        return "The whole draft goes live with it, and what else is in it could not be read"
+    if not changes:
+        return "The whole draft goes live with it. " + ("All its steps are the same as in the live version" if edited else "Apart from this change its steps are the same as in the live version")
+    return ("The whole draft goes live. " if edited else "The whole draft goes live with it. ") + "Different from the live version: " + ", ".join(
+        json.dumps(one, ensure_ascii=False) for one in changes)
+
+
+def _send_graph(api, args, payload, saved, after=None, steps=None):
+    """The one way to send the whole graph of an agent. Its question names everything the yes is for: the removed
+    step, the triggers that go with it, and with --publish all that goes live. after: the steps once all is done."""
+    expected = args.node_id if args.command == "remove-node" else args.agent_id
+    if args.confirm != expected:
+        effects, told = [], {}
+        if args.command == "remove-node":
+            effects.append("This removes the step " + _quoted([n for n in saved if n["id"] == args.node_id]))
+        titles = _triggers_at_stake(api, args.agent_id, saved)
+        if titles != []:
+            effects.append(_trigger_loss(titles))
+            told["triggers"] = titles
+        if getattr(args, "publish", False):
+            told["alsoLive"] = _draft_changes(api, args.agent_id, after if after is not None else payload["nodes"])
+            effects.append("--publish makes this live at once. " + _goes_live(told["alsoLive"], True))
+        if effects:
+            _need_yes(args.confirm, expected, ". ".join(effects), {**told, **({"steps": steps} if steps else {})})
+    return api.put(f"/agent-graphs/{args.agent_id}", payload)
+
+
 def cmd_publish(api, args):
-    readiness = _require_publish_ready(api, args.agent_id, args.graph_id)
-    api.patch(f"/agent-graphs/{args.graph_id}/publish")
-    return {"published": True, "graphId": args.graph_id, "readiness": readiness}
+    readiness, changes = _publish(api, args.agent_id, args.graph_id)
+    return {"published": True, "agentId": args.agent_id, "graphId": args.graph_id, "wentLive": changes, "readiness": readiness}
+
+
+def _validate_tool_file(tool, *fields):
+    for field in fields:
+        if not isinstance(tool, dict) or not isinstance(tool.get(field), str) or not tool[field].strip():
+            raise BeamError(f"The tool file has no {field}. Nothing was changed.", code="validation_error")
 
 
 def cmd_attach_tool(api, args):
     tc = _read_json_file(args.toolconfig_file, "Tool-config file")
-    if tc.get("requiresConsent") is None and _saved_approval(api, args.agent_id, args.node_id):
+    _validate_tool_file(tc, "toolFunctionName", "toolName")
+    _check_is_draft(api, args.agent_id, args.graph_id, args.node_id)
+    saved = api.get(f"/agent-graphs/{args.agent_id}/nodes/{args.node_id}")
+    if tc.get("requiresConsent") is None and _asks(saved):
+        _check_approval_said([saved] if _tool(saved) != tc["toolFunctionName"] else [], "requiresConsent")
         tc["requiresConsent"] = True
-    node_payload = {
-        "id": args.node_id,
-        "objective": args.objective or "",
-        "isAttachmentDataPulledIn": True,
-        "evaluationCriteria": [],
-        "toolConfiguration": {
-            "toolFunctionName": tc["toolFunctionName"],
-            "toolName": tc["toolName"],
-            "shortDescription": tc.get("description", ""),
-            "description": tc.get("description", ""),
-            "iconSrc": tc.get("iconSrc"),
-            "preferredModel": tc.get("preferredModel"),
-            "requiresConsent": tc.get("requiresConsent", False),
-            "isMemoryTool": False, "isBackgroundTool": False,
-            "isBatchExecutionEnabled": False,
-            "inputParams": [_clean_integration_param(ip)
-                            for ip in tc.get("inputParams", []) or []],
-            "outputParams": tc.get("outputParams", []) or [],
-        },
-    }
-    data = api.patch_with_body("/agent-graphs/update-node", {
-        "agentId": args.agent_id, "graphId": args.graph_id, "node": node_payload})
+    tool = {k: tc[k] for k in ("toolFunctionName", "toolName", "description", "iconSrc", "preferredModel", "requiresConsent", "outputParams") if k in tc}
+    if "inputParams" in tc:
+        tool["inputParams"] = [_clean_integration_param(ip) for ip in tc["inputParams"] or []]
+    node_payload = {"id": args.node_id, "objective": args.objective or saved.get("objective") or "", **_with_tool(saved, tool)}
+    data, now = _save_step(api, args.agent_id, args.graph_id, node_payload, tc.get("requiresConsent"))
+    _check_tool(api, args.agent_id, args.graph_id, args.node_id, tc["toolFunctionName"], now)
     if "requiresConsent" in tc:
-        _check_consent(args.agent_id, args.graph_id, args.node_id, tc["requiresConsent"],
-                       api.get(f"/agent-graphs/{args.agent_id}/nodes/{args.node_id}"))
-    return {"attached": True, "agentId": args.agent_id, "node": data}
+        _check_consent(args.agent_id, args.graph_id, args.node_id, tc["requiresConsent"], now)
+    return {"attached": True, "agentId": args.agent_id, "requiresConsent": _asks(now), "node": data}
 
 
 def cmd_attach_mcp_tools(api, args):
@@ -2700,12 +3347,17 @@ def cmd_attach_mcp_tools(api, args):
     for attachment in attachments:
         if not isinstance(attachment, dict) or not attachment.get("integrationId"):
             raise BeamError("Each MCP attachment requires integrationId.", code="validation_error")
-        tools = attachment.get("tools") or []
-        if not tools or any(not t.get("toolId") for t in tools):
+        for field in ("integrationId", "integrationProviderId"):
+            if attachment.get(field) is not None and not (isinstance(attachment[field], str) and _ID.fullmatch(attachment[field])):
+                raise BeamError(f"{attachment[field]!r} is not an id ({field}). Nothing was changed.", code="validation_error")
+        tools = attachment.get("tools")
+        if not isinstance(tools, list) or not tools or any(
+                not isinstance(t, dict) or not isinstance(t.get("toolId"), str) or not re.fullmatch(r"[!-~]+", t["toolId"]) for t in tools):
             raise BeamError(
-                "Each MCP attachment requires at least one tools[].toolId.",
+                "Each MCP attachment requires at least one tools[].toolId, without spaces.",
                 code="validation_error",
             )
+    _check_is_draft(api, args.agent_id, node_id=args.node_id)
     node = api.get(f"/agent-graphs/{args.agent_id}/nodes/{args.node_id}")
     node.pop("agentGraph", None)
     if not node.get("toolConfiguration"):
@@ -2728,33 +3380,34 @@ def cmd_attach_mcp_tools(api, args):
 def cmd_update_node(api, args):
     payload = _read_json_file(args.node_file, "Node file")
     node_obj = payload.get("node", payload) if isinstance(payload, dict) else payload
-    if isinstance(node_obj, dict) and node_obj.get("nodeType") == "loopingNode":
-        _check_loop_run_settings(node_obj.get("objective") or node_obj.get("id"),
-                                 node_obj.get("nodeConfigurations") or {})
-    if isinstance(node_obj, dict) and node_obj.get("toolConfiguration") and node_obj.get("id"):
-        if (node_obj["toolConfiguration"].get("requiresConsent") is None
-                and _saved_approval(api, args.agent_id, node_obj["id"])):
-            node_obj["toolConfiguration"]["requiresConsent"] = True
-    data = api.patch_with_body("/agent-graphs/update-node", {
-        "agentId": args.agent_id, "graphId": args.graph_id, "node": node_obj})
-    tc = (node_obj.get("toolConfiguration") or {}) if isinstance(node_obj, dict) else {}
+    node_id = node_obj.get("id") if isinstance(node_obj, dict) else None
+    if not isinstance(node_id, str) or not _ID.fullmatch(node_id):
+        raise BeamError("The node file needs the id of the step. Nothing was changed.", code="validation_error",
+                        next_step="Copy the id from beam agent-builder get-nodes.")
+    if node_obj.get("nodeType") == "loopingNode":
+        _check_loop_run_settings(node_obj.get("objective") or node_id, node_obj.get("nodeConfigurations") or {})
+    _check_is_draft(api, args.agent_id, args.graph_id, node_id)
+    tc = node_obj.get("toolConfiguration") or {}
+    if tc and tc.get("requiresConsent") is None:
+        saved = api.get(f"/agent-graphs/{args.agent_id}/nodes/{node_id}")
+        if _asks(saved):
+            _check_approval_said([saved] if tc.get("toolFunctionName", _tool(saved)) != _tool(saved) else [], "requiresConsent")
+            tc["requiresConsent"] = True
+    _DONE["ids"]["nodeId"] = node_id
+    data, now = _save_step(api, args.agent_id, args.graph_id, node_obj, tc.get("requiresConsent"))
+    if tc.get("toolFunctionName") and now.get("nodeType") not in ("waitingNode", "loopingNode"):  # Beam gives those a tool of its own
+        _check_tool(api, args.agent_id, args.graph_id, node_id, tc["toolFunctionName"], now)
+    result = {"updated": True, "agentId": args.agent_id, "node": data}
     if "requiresConsent" in tc:
-        node_id = node_obj["id"]
-        _check_consent(args.agent_id, args.graph_id, node_id, tc["requiresConsent"],
-                       api.get(f"/agent-graphs/{args.agent_id}/nodes/{node_id}"))
-    return {"updated": True, "agentId": args.agent_id, "node": data}
+        _check_consent(args.agent_id, args.graph_id, node_id, tc["requiresConsent"], now)
+        result["requiresConsent"] = tc["requiresConsent"]
+    return result
 
 
 def cmd_update_node_prompt(api, args):
-    """Update a node's prompt via the full-node update path, then verify it stuck.
-
-    The dedicated /nodes/:id/prompt endpoint only updates the tool *template*
-    (originalTool.prompt), not toolConfiguration.prompt - the per-graph prompt
-    the node actually runs - so it appears to succeed while changing nothing.
-    This fetches the node, sets the prompt on the tool configuration, PATCHes
-    via update-node, and re-reads to confirm the change persisted.
-    """
+    """Set the prompt the step runs with, which is the one in its toolConfiguration, and read it back."""
     prompt = _read_text_file(args.prompt_file, "Prompt file")
+    _check_is_draft(api, args.agent_id, node_id=args.node_id)
     node = api.get(f"/agent-graphs/{args.agent_id}/nodes/{args.node_id}")
     node.pop("agentGraph", None)
     tc = node.get("toolConfiguration")
@@ -2779,13 +3432,11 @@ def cmd_update_node_prompt(api, args):
     saved = (check.get("toolConfiguration") or {}).get("prompt")
     if saved != prompt:
         raise BeamError(
-            "Prompt update did not persist - toolConfiguration.prompt still "
-            "differs after the update. No change was made."
+            "The prompt in Beam is not the one that was sent, so check it before anything else."
         )
     published = False
     if args.publish:
-        readiness = _require_publish_ready(api, args.agent_id, graph_id)
-        api.patch(f"/agent-graphs/{graph_id}/publish")
+        _publish(api, args.agent_id, graph_id)
         published = True
     return {"updated": True, "verified": True, "nodeId": args.node_id,
             "agentId": args.agent_id, "graphId": graph_id, "published": published}
@@ -2798,6 +3449,7 @@ def cmd_update_node_consent(api, args):
     does not add a graph node, edge, branch, or separate approval step.
     """
     requires_consent = args.requires_consent == "true"
+    _check_is_draft(api, args.agent_id, node_id=args.node_id)
     node = api.get(f"/agent-graphs/{args.agent_id}/nodes/{args.node_id}")
     node.pop("agentGraph", None)
     tc = node.get("toolConfiguration")
@@ -2830,6 +3482,7 @@ def cmd_update_node_params(api, args):
         body["outputParams"] = _read_json_file(args.output_params_file, "Output-params file")
     if not body:
         raise BeamError("Provide --input-params-file and/or --output-params-file.")
+    _check_is_draft(api, args.agent_id, node_id=args.node_id)
     api.patch(f"/agent-graphs/{args.agent_id}/nodes/{args.node_id}/input-output-params",
               body=body)
     graph_id = _maybe_publish(api, args)
@@ -2844,12 +3497,13 @@ def cmd_update_edge(api, args):
     if args.condition_groups_file:
         body["conditionGroups"] = _read_json_file(
             args.condition_groups_file, "Condition-groups file")
+    _check_is_draft(api, args.agent_id, edge_id=args.edge_id)
     api.put(f"/agent-graphs/update-edge/{args.edge_id}", body)
     return {"updated": True, "agentId": args.agent_id, "edgeId": args.edge_id}
 
 
 def cmd_update_metadata(api, args):
-    data = api.get(f"/agent-graphs/{args.agent_id}")
+    data = _whole_graph(api, args.agent_id)
     graph = data.get("graph") or {}
     agent = graph.get("agent") or {}
     # Only send the metadata fields being changed; nodes are required by the
@@ -2868,7 +3522,7 @@ def cmd_update_metadata(api, args):
         if args.restrictions is not None:
             settings["agentRestrictions"] = args.restrictions
         payload["settings"] = settings
-    result = api.put(f"/agent-graphs/{args.agent_id}", payload)
+    result = _send_graph(api, args, payload, payload["nodes"])
     graph_id = result.get("draftGraphId")
     # Beam may materialize a fresh draft-node set for a whole-graph update.
     # Return the authoritative IDs so a CLI caller can safely issue its next
@@ -2878,11 +3532,17 @@ def cmd_update_metadata(api, args):
                      for n in nodes_data.get("nodes", []) or []]
     published = False
     if args.publish and graph_id:
-        _require_publish_ready(api, args.agent_id, graph_id)
-        api.patch(f"/agent-graphs/{graph_id}/publish")
+        _publish(api, args.agent_id, graph_id)
         published = True
     return {"updated": True, "agentId": args.agent_id, "agentName": payload["agentName"],
             "graphId": graph_id, "nodes": current_nodes, "published": published}
+
+
+def _check_steps_exist(nodes, *ids):
+    for one in ids:
+        if one and one not in {n["id"] for n in nodes}:
+            raise BeamError(f"The agent has no step with the id {one}. Nothing was changed.", code="validation_error",
+                            next_step="Copy the id from beam agent-builder get-nodes.")
 
 
 def cmd_add_node(api, args):
@@ -2890,8 +3550,27 @@ def cmd_add_node(api, args):
     _prepare_models(api, {"nodes": [ns]})
     integration = (_read_json_file(args.integration_file, "Integration file")
                    if args.integration_file else None)
-    existing = api.get(f"/agent-graphs/{args.agent_id}")
+    _check_step_consent(ns, integration)
+    if integration:
+        _validate_tool_file(integration, "tool_function_name", "tool_name")
+    if integration and "requires_consent" in ns:
+        integration.setdefault("requires_consent", ns["requires_consent"])
+    existing = _whole_graph(api, args.agent_id)
     existing_nodes = (existing.get("graph") or {}).get("nodes", []) or []
+    if not isinstance(ns, dict) or not _objective(ns):
+        raise BeamError("The new step needs an objective. Nothing was changed.", code="validation_error")
+    there = [n for n in existing_nodes if _objective(n) == _objective(ns)]
+    if there:
+        wanted, asks, finish = (integration or {}).get("tool_function_name", _tool(there[0])), (integration or ns).get("requires_consent"), None
+        if _tool(there[0]) != wanted and not _is_copy_of(api, wanted, there[0]):
+            finish = f"attach its tool with beam agent-builder attach-tool, because it has {_tool(there[0]) or 'none'} and not {wanted}"
+            finish += f". Put requiresConsent {str(asks).lower()} in the tool file" if isinstance(asks, bool) else ""
+        elif isinstance(asks, bool) and _asks(there[0]) is not asks:
+            finish = f"set its approval with beam agent-builder update-node-consent {args.agent_id} {there[0]['id']} true" if asks else "it still asks a person first. Ask the user if that has to go off"
+        raise BeamError(f"The agent already has a step with the objective {_objective(ns)!r}. Nothing was changed.", code="validation_error",
+                        next_step="If an earlier try added the step, " + (f"it isn't finished: {finish}." if finish else "use it as it is.") + " Otherwise give the new step its own objective.")
+    _check_steps_exist(existing_nodes, args.source_node_id, args.target_node_id)
+    before = {n["id"] for n in existing_nodes}
 
     new_node_id, new_tc_id = _g(), _g()
     new_ops = {_param_name(op): _g() for op in ns.get("output_params", []) or []}
@@ -2944,7 +3623,7 @@ def cmd_add_node(api, args):
             "description": ns.get("tool_description", ""), "prompt": ns.get("prompt", ""),
             "preferredModel": (ns.get("model") or default_node_model()),
             "fallbackModels": _coerce_fallback_models(ns.get("fallback_models")), "accuracyScore": None,
-            "requiresConsent": False, "isMemoryTool": False,
+            "requiresConsent": ns.get("requires_consent") is True, "isMemoryTool": False,
             "memoryLookupInstruction": "", "isBackgroundTool": False,
             "isBatchExecutionEnabled": False, "isCodeExecutionEnabled": False,
             "isAvailableToWorkspace": False, "dynamicPropsId": None,
@@ -2998,51 +3677,46 @@ def cmd_add_node(api, args):
     # update DTO, so omitting them keeps the agent's existing metadata (the GET
     # response nests agentName under graph.agent.name, so sending the top-level
     # value would send null and blank the agent).
-    result = api.put(f"/agent-graphs/{args.agent_id}", {"nodes": existing_nodes})
+    result = _send_graph(api, args, {"nodes": existing_nodes}, existing_nodes)
     graph_id = result.get("draftGraphId")
     # Do not report the client-generated ID as authoritative: Beam can replace
     # IDs when it writes a draft graph. Resolve the node we just added by its
     # distinctive objective from the active draft.
     current_nodes_data = api.get(f"/agent-graphs/{args.agent_id}/nodes/lite")
-    actual_new_node_id = next(
-        (n.get("id") for n in current_nodes_data.get("nodes", []) or []
-         if n.get("objective") == ns["objective"]),
-        new_node_id,
-    )
+    added = [n["id"] for n in current_nodes_data.get("nodes", []) or [] if _objective(n) == _objective(ns)]
+    if len(added) != 1 or not graph_id or added[0] in before:
+        raise BeamError("The draft was saved, but the new step could not be found in it. No tool was attached and nothing was published.",
+                        extra={"agentId": args.agent_id, "graphId": graph_id or current_nodes_data.get("graphId")})
+    actual_new_node_id = added[0]
     steps = [{"step": "add_node", "status": "ok", "detail": f"Added node '{ns['objective']}'."}]
 
-    if integration and graph_id:
-        actual_id = actual_new_node_id
-        if actual_id:
-            clean = [_clean_integration_param(ip)
-                     for ip in integration.get("input_params", []) or []]
-            api.patch_with_body("/agent-graphs/update-node", {
-                "agentId": args.agent_id, "graphId": graph_id,
-                "node": {"id": actual_id, "objective": ns["objective"],
-                         "isAttachmentDataPulledIn": True, "evaluationCriteria": [],
-                         "toolConfiguration": {
-                             "toolFunctionName": integration["tool_function_name"],
-                             "toolName": integration["tool_name"],
-                             "shortDescription": integration.get("description", ""),
-                             "description": integration.get("description", ""),
-                             "iconSrc": integration.get("icon_src"),
-                             "preferredModel": integration.get("preferred_model"),
-                             "requiresConsent": integration.get("requires_consent", False),
-                             "isMemoryTool": False, "isBackgroundTool": False,
-                             "isBatchExecutionEnabled": False,
-                             "inputParams": clean,
-                             "outputParams": integration.get("output_params", []) or []}}})
-            steps.append({"step": "attach_integration", "status": "ok",
-                          "detail": f"Attached {integration['tool_function_name']}."})
+    if integration:
+        _save_step(api, args.agent_id, graph_id,
+                   {"id": actual_new_node_id, "objective": ns["objective"],
+                     "isAttachmentDataPulledIn": True, "evaluationCriteria": ns.get("evaluation_criteria", []) or [],
+                     "toolConfiguration": {
+                         "toolFunctionName": integration["tool_function_name"],
+                         "toolName": integration["tool_name"],
+                         "shortDescription": integration.get("description", ""),
+                         "description": integration.get("description", ""),
+                         "iconSrc": integration.get("icon_src"),
+                         "preferredModel": integration.get("preferred_model") or ns.get("model") or default_node_model(),
+                         "requiresConsent": integration.get("requires_consent", False),
+                         "isMemoryTool": False, "isBackgroundTool": False,
+                         "isBatchExecutionEnabled": False,
+                         "inputParams": [_clean_integration_param(ip) for ip in integration.get("input_params", []) or []],
+                         "outputParams": integration.get("output_params", []) or []}}, integration.get("requires_consent"))
+        steps.append({"step": "attach_integration", "status": "ok",
+                      "detail": f"Attached {integration['tool_function_name']}."})
 
-    consent = ({actual_new_node_id: integration["requires_consent"]}
-               if integration and "requires_consent" in integration else None)
-    all_ok, _ = do_verify(api, args.agent_id, consent=consent, graph_id=graph_id)
+    says = integration or ns
+    consent = {actual_new_node_id: says["requires_consent"]} if "requires_consent" in says else None
+    all_ok, _ = do_verify(api, args.agent_id, consent=consent, graph_id=graph_id,
+                          tools={actual_new_node_id: integration["tool_function_name"]} if integration else None)
     steps.append({"step": "verify", "status": "ok" if all_ok else "warning"})
     published = False
     if args.publish and graph_id:
-        _require_publish_ready(api, args.agent_id, graph_id)
-        api.patch(f"/agent-graphs/{graph_id}/publish")
+        _publish(api, args.agent_id, graph_id)
         published = True
     return {"added": True, "agentId": args.agent_id, "graphId": graph_id,
             "newNodeId": actual_new_node_id, "verificationPassed": all_ok,
@@ -3050,15 +3724,20 @@ def cmd_add_node(api, args):
 
 
 def cmd_remove_node(api, args):
-    existing = api.get(f"/agent-graphs/{args.agent_id}")
+    existing = _whole_graph(api, args.agent_id)
     existing_nodes = (existing.get("graph") or {}).get("nodes", []) or []
     removed = next((n for n in existing_nodes if n["id"] == args.node_id), None)
     if not removed:
         raise BeamError(f"Node {args.node_id} not found in this agent.")
+    # The rule of a branch is on the route into the removed step, so it goes on to the next one.
+    rules = {e["sourceAgentGraphNodeId"]: {k: e[k] for k in ("condition", "conditionGroups") if e.get(k)} for e in removed.get("parentEdges") or []}
     parent_ids = [e["sourceAgentGraphNodeId"] for e in removed.get("parentEdges", []) or []]
     child_ids = [e["targetAgentGraphNodeId"] for e in removed.get("childEdges", []) or []]
 
     nodes = [n for n in existing_nodes if n["id"] != args.node_id]
+    _check_steps_exist(nodes, args.rewire_to)
+    # The first route that fits is taken, so the new route takes the place of the old one.
+    place = {n["id"]: i for n in nodes for i, e in enumerate(n.get("childEdges") or []) if e["targetAgentGraphNodeId"] == args.node_id}
     for n in nodes:
         n["childEdges"] = [e for e in n.get("childEdges", []) or []
                            if e["targetAgentGraphNodeId"] != args.node_id]
@@ -3078,10 +3757,11 @@ def cmd_remove_node(api, args):
             ):
                 return
         edge = {"sourceAgentGraphNodeId": src, "targetAgentGraphNodeId": tgt,
-                "condition": "", "isAttachmentDataPulledIn": True}
+                "condition": "", "isAttachmentDataPulledIn": True, **rules.get(src, {})}
         for n in nodes:
             if n["id"] == src:
-                n.setdefault("childEdges", []).append(edge)
+                n["childEdges"].insert(place.get(src, len(n["childEdges"])), edge)
+                place[src] = place.get(src, len(n["childEdges"])) + 1
             if n["id"] == tgt:
                 n.setdefault("parentEdges", []).append(edge)
 
@@ -3094,12 +3774,11 @@ def cmd_remove_node(api, args):
                 link(pid, cid)
 
     # PUT only the nodes - keeps the agent's existing metadata (see cmd_add_node).
-    result = api.put(f"/agent-graphs/{args.agent_id}", {"nodes": nodes})
+    result = _send_graph(api, args, {"nodes": nodes}, existing_nodes)
     graph_id = result.get("draftGraphId")
     published = False
     if args.publish and graph_id:
-        _require_publish_ready(api, args.agent_id, graph_id)
-        api.patch(f"/agent-graphs/{graph_id}/publish")
+        _publish(api, args.agent_id, graph_id)
         published = True
     return {"removed": True, "agentId": args.agent_id, "graphId": graph_id,
             "removedNodeId": args.node_id, "published": published}
@@ -3415,6 +4094,7 @@ def cmd_create_trigger(api, args):
         if field not in spec:
             raise BeamError(f"Trigger file is missing required field '{field}'.")
     _require_trigger_preflight(spec)
+    _need_yes(args.confirm, spec["agentId"], "This adds a trigger. Once active, the agent starts runs by itself")
     body = {
         "title": spec["title"],
         "prompt": spec["prompt"],
@@ -3531,8 +4211,8 @@ def cmd_delete_webhook(api, args):
 MIN_TEST_RUNS = 2
 MAX_TEST_RUNS = 200
 DEFAULT_TEST_RUNS = 2
-MCP_TEST_NOTE = "not settable yet (INT-11779)"
-TEST_MODE_WARNING = ("Test runs can still reach real integrations until INT-11779 enforces "
+MCP_TEST_NOTE = "not settable yet"
+TEST_MODE_WARNING = ("Test runs can still reach real integrations until Beam enforces "
                      "test-only connections; a step whose test connection is missing may use its live one.")
 
 
@@ -3817,7 +4497,7 @@ def _tool_row(agent_id, mode, node, tool_config, kind, connections, tool_id=None
                                            else "no test connection set")
         if missing and (live or kind == "llm_tool"):
             row["usesLiveInTest"] = True
-            reason = "falls back to live until INT-11779"
+            reason = "falls back to live for now"
     return _finish_row(row, agent_id, mode, connections, missing, reason)
 
 
@@ -4037,7 +4717,7 @@ def _connection_report(api, agent_id, modes):
     rows += _trigger_rows(agent_id, live_triggers, test_triggers, status["testMode"] == "on",
                           connections, [m for m in ("live", "test") if m in modes])
     if any(r["kind"] == "mcp_integration" for r in rows):
-        notes.append("MCP integrations on LLM steps have no test connection yet (INT-11779); "
+        notes.append("MCP integrations on LLM steps have no test connection yet; "
                      "test runs use their live connection and they are not counted as missing.")
     notes.append("Use separate test connections. Accounts used live are flagged across the agent.")
     _add_setup_links(api, rows)
@@ -4149,10 +4829,14 @@ def cmd_connections_authorize(api, args):
         raise BeamError("No verified app URL. Open Integrations in the selected workspace.",
                         code="validation_error")
     if args.open and not args.resume and os.environ.get("BEAM_MANAGED_CONTEXT") != "1":
+        key = os.environ.pop("BEAM_API_KEY", None)  # The browser would inherit it.
         try:
             report["browserOpened"] = bool(webbrowser.open(url, new=2))
         except (OSError, webbrowser.Error):
             pass  # The copyable link is also the fallback on a headless machine.
+        finally:
+            if key is not None:
+                os.environ["BEAM_API_KEY"] = key
     return {**report, "status": "timed_out" if args.resume else "authorization_required",
             "nextStep": f"beam connections authorize {agent} {integration} --resume {setup_id}"}
 
@@ -4489,9 +5173,9 @@ def cmd_agent_first_test(api, args):
         task = api.post("/agent-tasks", {"agentId": agent, "taskQuery": {"query": query}, "isTestTask": True})
     except (BeamError, OSError) as exc:
         raise BeamError("Could not verify submission. The test may already have started.",
-                        code=getattr(exc, "code", "network_error"), next_step=reconcile) from exc
+                        code=getattr(exc, "code", "network_error"), next_step=reconcile, extra=getattr(exc, "extra", None)) from exc
     if not isinstance(task, dict) or not task.get("id"):
-        raise BeamError("Could not verify task creation.", code="api_error", next_step=reconcile)
+        raise BeamError("Could not verify task creation.", code="api_error", next_step=reconcile, extra={"outcome": "unknown"})
     return {"agentId": agent, "graphId": draft["id"], "status": "started", "taskId": task["id"],
             "taskStatus": task.get("status"), "nextStep": f"beam tasks get {task['id']}"}
 
@@ -4538,7 +5222,7 @@ def _resolve_target(graphs, agent_id, mode, node_id, tool_id):
         tool = next((t for t in node.get("agentGraphNodeTools") or [] if t.get("id") == tool_id), None)
         if tool is None:
             if any(m.get("id") == tool_id for m in node.get("agentGraphNodeMcpIntegrations") or []):
-                raise BeamError("MCP integrations have no test connection yet (INT-11779), and their live "
+                raise BeamError("MCP integrations have no test connection yet, and their live "
                                 "connection is not set through this command.", code="validation_error",
                                 next_step=f"Open beam://agent.flow?agentId={agent_id} to change it.")
             raise BeamError(f"Tool {tool_id} is not attached to node {node_id}.", code="validation_error",
@@ -4664,6 +5348,9 @@ def _mirror_live_to_draft(api, agent_id, live_node, live_tool, tool_id, connecti
         _write_connection(api, agent_id, draft, draft_node["id"], draft_tool_id, "integrationProviderId",
                           connection_id)
     except BeamError as exc:
+        if (exc.extra or {}).get("outcome") == "unknown":
+            reverts.update(draftUpdated=None, nextPublishReverts=None, warning="It is unknown if the draft has the new connection. If not, the next publish reverts this change. "
+                           f"Look with beam connections summary {agent_id} before you publish.")
         return {**reverts, "draftError": str(exc)}
     return result
 
@@ -4766,10 +5453,10 @@ def _set_trigger_connection(api, args, draft, live_triggers, connections):
     try:
         api.t_post(f"/agents/{agent_id}/test-mode/start", body)
     except BeamError as exc:
-        raise BeamError(f"Test mode was stopped but could not be started again: {exc}",
-                        code=_translate_api_error(exc, agent_id).code, extra={"restartBody": body},
-                        next_step=f"Test mode is now off. Start it again with `beam test-mode start {agent_id}` "
-                                  "and the same --trigger-connection values.") from exc
+        raise BeamError(f"Test mode was stopped, and starting it again failed: {exc}",
+                        code=_translate_api_error(exc, agent_id).code, extra={**exc.extra, "restartBody": body},
+                        next_step=f"See if it is on with `beam test-mode status {agent_id}`. If it is off, start it with "
+                                  f"`beam test-mode start {agent_id}` and the same --trigger-connection values.") from exc
     after = _test_mode_status(api, agent_id)
     return {"updated": True, "restarted": True, "agentId": agent_id, "triggerId": args.trigger, "mode": "test",
             "connection": {"id": connection["id"], "name": connection["name"]},
@@ -4901,11 +5588,12 @@ def _start_test_tasks(api, agent_id, task_queries, row, started_key, pending):
                                              "isTestTask": True})
         except BeamError as exc:
             translated = _translate_api_error(exc, agent_id)
-            translated.extra = {**translated.extra, started_key: started, "notStarted": pending[index:]}
+            lost = "outcome" in translated.extra
+            translated.extra = {**translated.extra, started_key: started, "notStarted": pending[index + lost:], **({"unknown": pending[index]} if lost else {})}
             raise translated from exc
         if not isinstance(task, dict) or not task.get("id"):
-            raise BeamError("Beam did not create the test task; the agent may have no draft graph.",
-                            code="api_error", extra={started_key: started, "notStarted": pending[index:]},
+            raise BeamError("Beam's answer has no task id, so it is unknown if this test run started. The agent may have no draft graph.",
+                            code="api_error", extra={"outcome": "unknown", started_key: started, "unknown": pending[index], "notStarted": pending[index + 1:]},
                             next_step=f"Check the draft with `beam agents get {agent_id}`.")
         started.append(row(index, task))
     return started
@@ -5044,9 +5732,9 @@ def _maybe_publish(api, args):
         return None
     nodes_data = api.get(f"/agent-graphs/{args.agent_id}/nodes/lite")
     graph_id = nodes_data.get("graphId")
-    if graph_id:
-        _require_publish_ready(api, args.agent_id, graph_id)
-        api.patch(f"/agent-graphs/{graph_id}/publish")
+    if not graph_id:
+        raise BeamError("Beam's answer has no draft to publish.", code="api_error")
+    _publish(api, args.agent_id, graph_id)
     return graph_id
 
 
@@ -5073,7 +5761,8 @@ def build_parser():
                "carry a 'code' and usually a 'next'. Do not merge stderr into stdout "
                "with 2>&1 before parsing.",
     )
-    sub = p.add_subparsers(dest="command", metavar="<command>")
+    # A shortened or misspelt flag stops the command, instead of standing for a longer one.
+    sub = p.add_subparsers(dest="command", metavar="<command>", parser_class=functools.partial(argparse.ArgumentParser, allow_abbrev=False))
 
     s = sub.add_parser("validate", help="Check that credentials reach the Beam API.")
 
@@ -5339,8 +6028,8 @@ def build_parser():
     s.add_argument("--mode", choices=["live", "test"])
 
     for name, command in sub.choices.items():
-        if name in _CONFIRM or any(action.dest == "publish" for action in command._actions):
-            command.add_argument("--confirm", metavar="ID", help="Repeat the id, after the user has said yes.")
+        if name in _CONFIRM or name in _MAY_CONFIRM or any(action.dest == "publish" for action in command._actions):
+            command.add_argument("--confirm", nargs="?", metavar="ID", help="Repeat the id, after the user has said yes.")
     return p
 
 
@@ -5523,15 +6212,21 @@ COMMANDS = {
 # What each of these does, and the argument whose value --confirm has to repeat.
 _CONFIRM = {
     "publish": ("graph_id", "Publishing makes this draft live"),
-    "remove-node": ("node_id", "This removes the step and any trigger the agent has"),
     "delete-trigger": ("trigger_id", "This deletes the trigger"),
+    "update-trigger": ("trigger_id", "This changes when the agent starts runs by itself"),
+    "create-webhook": ("agent_id", "This makes a URL. Anyone who has it can start runs of the agent"),
     "toggle-trigger": ("trigger_id", "This turns the trigger on or off. When on, the agent starts runs by itself"),
     "delete-webhook": ("agent_id", "This deletes the webhook. Its URL stops working"),
 }
 
 
-def _check_confirmed(args):
-    if getattr(args, "dry_run", False):
+# These send the whole graph of an agent and ask right before that, when they know what it changes.
+_WHOLE_GRAPH = ("deploy", "create", "add-node", "update-metadata", "remove-node")
+_MAY_CONFIRM = (*_WHOLE_GRAPH, "create-trigger")
+
+
+def _check_confirmed(args, api=None):
+    if getattr(args, "dry_run", False) or args.command in _WHOLE_GRAPH and getattr(args, "agent_id", None):
         return
     if args.command in _CONFIRM:
         name, effect = _CONFIRM[args.command]
@@ -5540,12 +6235,76 @@ def _check_confirmed(args):
         expected, effect = args.agent_id or "publish", "--publish makes the change live at once"
     else:
         return
-    if getattr(args, "publish", False) and args.command in _CONFIRM:
-        effect += ", and --publish makes that live at once"
-    if args.confirm != expected:
-        raise BeamError(f"{effect}. Nothing was changed.", code="confirmation_required",
-                        next_step="Show the user what will change and get an explicit yes. "
-                                  f"Then repeat the command with --confirm {expected}")
+    extra = {}
+    if args.confirm != expected and api and getattr(args, "agent_id", None) and (args.command == "publish" or getattr(args, "publish", False)):
+        extra["alsoLive"] = _draft_changes(api, args.agent_id)
+        effect += ". " + _goes_live(extra["alsoLive"], args.command == "publish")
+    _need_yes(args.confirm, expected, effect, extra)
+
+
+def _how_to_check(command, agent_id, publishes, node_id=None):
+    if "trigger" in command:
+        return f"beam agent-builder get-triggers {agent_id or '<agentId>'} <entryNodeId>"
+    if not agent_id:
+        return "beam agents list"
+    if command.startswith("test-mode") and command not in ("test-mode-run", "test-mode-replay"):
+        return f"beam test-mode status {agent_id}"
+    if command in ("test-mode-run", "test-mode-replay", "agent-first-test", "test-node"):
+        return f"beam tasks list --agent-id {agent_id}"
+    if command == "connections-set":
+        return f"beam connections summary {agent_id}"
+    if "webhook" in command:
+        return f"beam agent-builder get-webhook {agent_id}"
+    if publishes:
+        return f"beam agents history {agent_id}"
+    if node_id and command.startswith(("attach-", "update-node")):  # the graph doesn't show a step's approval
+        return f"beam agent-builder get-node {agent_id} {node_id} --full"
+    return f"beam agent-builder get-graph {agent_id}"
+
+
+def _tell_what_was_done(payload, args):
+    """Add to an error what this command changed before it. Then the way on is to look, and not to run the same command again.
+
+    Only for an approval that is open it is the same command again, because that sends the tool and its approval together. What
+    is said here has to be right whether the last change arrived or not. So it never names a command that turns an approval off."""
+    unknown = payload.get("outcome") == "unknown"
+    if not unknown and not _DONE["saved"]:
+        return
+    lost = (_DONE["lost"] or _DONE["sending"]) if unknown else None
+    # null: nobody knows. false is only for what surely did not happen.
+    payload["saved"] = _DONE["saved"] or None
+    payload["published"] = None if _publishes(lost) else _DONE["published"]
+    known = {name: getattr(args, field, None) for name, field in (("agentId", "agent_id"), ("graphId", "graph_id"), ("nodeId", "node_id"), ("triggerId", "trigger_id"))}
+    for name, value in {**known, **_DONE["ids"]}.items():
+        if isinstance(value, str) and value:
+            payload.setdefault(name, value)
+    if _DONE["saved"]:
+        payload["error"] += f" What this command did before that is saved{' and live' if _DONE['published'] else ''}."
+    agent, missing = payload.get("agentId"), list(_DONE["approvals"].values())
+    if missing and not ("expectedConsent" in payload and [payload.get("nodeId")] == [one["nodeId"] for one in missing]):
+        payload["approvals"] = missing
+        for one in missing:
+            if not one["toolSaved"]:
+                payload["error"] += f" It isn't known if {json.dumps(one['step'], ensure_ascii=False)} has the new tool and its approval." if one["toolSaved"] is None else (
+                    f" {json.dumps(one['step'], ensure_ascii=False)} doesn't have the new tool, and {'asks' if one['savedConsent'] else 'does not ask'} a person first now.")
+                continue
+            has = "and it isn't known if the draft has that" if one["savedConsent"] is None else f"but the draft has that {'on' if one['savedConsent'] else 'off'} now"
+            payload["error"] += f" {_quoted([{'objective': one['step']}])} {'has' if one['expectedConsent'] else 'is not'} to ask a person first, {has}."
+        if all(one["toolSaved"] and one["expectedConsent"] for one in missing):
+            payload["next"] = "Don't publish before the approval is right. First set it, which also reads it back: " + ", then ".join(
+                f"beam agent-builder update-node-consent {agent} {one['nodeId']} true" for one in missing)
+        else:
+            payload["next"] = "Don't publish before the approval is right. Look at what Beam has now: " + ", then ".join(
+                f"beam agent-builder get-node {agent} {one['nodeId']} --full" for one in missing) + ". Then run the same command again: " + (
+                "it adds nothing twice, and says what the step still needs" if args.command == "add-node" else "it sends the tool and the approval together")
+        look = True
+    else:
+        look = not payload.get("next") or payload.get("code") in ("network_error", "auth_error", "api_error") and args.command not in ("agent-first-test", "connections-set")
+        if look:
+            payload["next"] = f"Look at what Beam has now, before anything else: {_how_to_check(args.command, agent, args.command == 'publish' or getattr(args, 'publish', False), payload.get('nodeId'))}"
+    if look:
+        if args.command in ("deploy", "create") and agent and not getattr(args, "agent_id", None):
+            payload["next"] += f". The agent exists, so go on with it: --agent-id {agent}. The same command without it makes a second agent"
 
 
 def main(argv=None):
@@ -5558,7 +6317,6 @@ def main(argv=None):
     handler = COMMANDS[args.command]
     try:
         _check_ids(args)
-        _check_confirmed(args)
         # A new-agent `deploy --dry-run` builds purely locally and does not need
         # credentials.  An update dry-run (`--agent-id`) must first read the
         # current graph in order to merge and verify the proposed patch, so it
@@ -5578,6 +6336,7 @@ def main(argv=None):
                     pass
         else:
             api = Api(*resolve_creds())
+        _check_confirmed(args, api)
         result = handler(api, args)
         if args.command in ("deploy", "create", "add-node"):
             result.update(_model_report())
@@ -5593,7 +6352,10 @@ def main(argv=None):
         if args.command in graph_mutations and not getattr(args, "dry_run", False):
             agent_id = result.get("agentId") or getattr(args, "agent_id", None)
             if agent_id:
-                result["readiness"] = _draft_readiness(api, agent_id)
+                try:
+                    result["readiness"] = _draft_readiness(api, agent_id)
+                except BeamError as exc:  # the change itself is made
+                    result["readiness"] = {"ready": False, "unverified": True, "error": str(exc), "next": f"beam agent-builder readiness {agent_id}"}
         print(json.dumps({"ok": True, "command": args.command, **result}, indent=2))
         return 0
     except BeamError as exc:
@@ -5602,6 +6364,7 @@ def main(argv=None):
         payload.update(getattr(exc, "extra", None) or {})
         if getattr(exc, "next_step", None):
             payload["next"] = exc.next_step
+        _tell_what_was_done(payload, args)
         print(json.dumps(payload, indent=2))
         # stderr stays human; note that stdout carries the machine-readable copy,
         # so callers must not merge the streams with 2>&1 before parsing JSON.
@@ -5610,11 +6373,14 @@ def main(argv=None):
             print(f"[beam.py] NEXT: {payload['next']}", file=sys.stderr)
         return EXIT_CODES.get(payload["code"], 1)
     except KeyboardInterrupt:
-        print(json.dumps({"ok": False, "command": args.command, "error": "interrupted"}))
+        payload = {"ok": False, "command": args.command, "error": "interrupted", **({"outcome": "unknown"} if _DONE["sending"] else {})}
+        _tell_what_was_done(payload, args)
+        print(json.dumps(payload))
         return 130
     except Exception as exc:  # noqa: BLE001 - surface unexpected errors as JSON too
-        print(json.dumps({"ok": False, "command": args.command,
-                          "error": f"Unexpected {type(exc).__name__}: {exc}"}, indent=2))
+        payload = {"ok": False, "command": args.command, "error": f"Unexpected {type(exc).__name__}: {exc}", **({"outcome": "unknown"} if _DONE["sending"] else {})}
+        _tell_what_was_done(payload, args)
+        print(json.dumps(payload, indent=2))
         print(f"[beam.py] UNEXPECTED ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
 

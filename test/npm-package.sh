@@ -23,6 +23,8 @@ cmp -s "$ROOT/LICENSE" "$ROOT/beam/LICENSE" || fail "beam/LICENSE differs from L
 ok "$VERSION"
 
 say "what is in the package"
+# Nobody's own npm settings: they can hold a sign-in, and a folder of their own for installs.
+NPM_CONFIG_USERCONFIG="$SCRATCH/npmrc"; : > "$NPM_CONFIG_USERCONFIG"; export NPM_CONFIG_USERCONFIG
 (cd "$SCRATCH/out" && npm pack "$ROOT/beam" --silent >/dev/null)
 tgz="$(ls "$SCRATCH"/out/*.tgz)"; tar -tzf "$tgz" | sort > "$SCRATCH/files"
 for file in bin/beam bin/beam-launcher bin/login_listener.py bin/mcp_proxy.py VERSION LICENSE README.md contracts/operations.yaml internal/agent-builder/scripts/beam.py skills/beam/SKILL.md playbooks/get-oriented.md; do
